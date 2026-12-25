@@ -292,20 +292,36 @@ Or switch interactively inside a running Pi session with `/model`, or set it as 
 
 #### OpenCode (`~/.config/opencode/opencode.json`)
 
+Add your Mind2 / RK3588 server as a custom OpenAI-compatible provider in `~/.config/opencode/opencode.json` (or `opencode.json` in a project root):
+
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
-  "provider": {
+  "model": "mind2/Qwen/Qwen3.5-9B",
+  "small_model": "mind2/Qwen/Qwen3.5-9B",
+  "providers": {
     "mind2": {
-      "npm": "@ai-sdk/openai-compatible",
       "name": "Jolla Mind2 (RKLLM)",
-      "options": {
+      "package": "@ai-sdk/openai-compatible",
+      "settings": {
         "baseURL": "https://mind2.<your-tailnet>.ts.net/v1",
-        "apiKey": "-"
+        "apiKey": "-",
+        "timeout": 600000,
+        "headerTimeout": 300000,
+        "chunkTimeout": 300000
+      },
+      "compatibility": {
+        "reasoningField": "reasoning_content",
+        "maxTokensField": "max_tokens",
+        "streamUsage": true
       },
       "models": {
         "Qwen/Qwen3.5-9B": {
           "name": "Qwen3.5 9B (RK3588 NPU)",
+          "capabilities": {
+            "tools": true,
+            "temperature": true
+          },
           "limit": {
             "context": 16384,
             "output": 4096
@@ -315,6 +331,19 @@ Or switch interactively inside a running Pi session with `/model`, or set it as 
     }
   }
 }
+```
+
+Notes for OpenCode:
+- **`apiKey`**: Use `"-"` when `rkllm serve` is running without `--api-key`, or `"{env:RKLLM_API_KEY}"` if you enabled `--api-key` / `RKLLM_API_KEY`.
+- **Timeouts & `--checkpoint`**: OpenCode sends a large system prompt + tool definitions on every turn. Run `rkllm serve` with `--checkpoint` (for Qwen3.5 prefix reuse) and keep generous `timeout` / `headerTimeout` / `chunkTimeout` values (or `false`) so long RK3588 prefills and FIFO-queued background requests don't time out.
+- **`limit.context`**: Match `--max-context-len` passed to `rkllm serve` (e.g. `16384`) so OpenCode compacts context before hitting the NPU limit.
+- **`small_model`**: Pointing `small_model` at the same local model keeps title/summary generation on your Mind2; `rkllm serve` serializes any concurrent requests cleanly in FIFO order.
+- **Older OpenCode versions**: If your OpenCode release uses the older deprecated `provider` key instead of `providers`, rename `providers` → `provider`, `package` → `npm`, and `settings` → `options`.
+
+Launch OpenCode with the Mind2 model (or switch inside OpenCode with `/models`):
+
+```bash
+opencode -m mind2/Qwen/Qwen3.5-9B
 ```
 
 #### Other Mobile & Web Clients (Maid, ChatterUI, Chatbox, Hollama, Open WebUI)
