@@ -342,9 +342,57 @@ max_context_len = 8192
     run_with_engine(engine, scenario)
 
 
+def test_auto_checkpoint_and_thinking_sampling_overrides_in_config(tmp_path):
+    cfg_file = tmp_path / "auto.toml"
+    cfg_file.write_text(
+        """
+[defaults]
+temperature = 0.4
+presence_penalty = 0.0
+thinking_temperature = 0.7
+thinking_top_p = 0.9
+thinking_top_k = 30
+thinking_presence_penalty = 1.5
+
+[models."Qwen/Qwen3.5-4B"]
+model = "./qwen35-4b.rkllm"
+
+[models."ornith-ai/Ornith-1.5-9B"]
+model = "./ornith-9b.rkllm"
+
+[models."Qwen/Qwen3.5-9B"]
+model = "./qwen35-9b.rkllm"
+checkpoint = false
+thinking_presence_penalty = 1.2
+
+[models."google/gemma-4-12B-it"]
+model = "./gemma4.rkllm"
+""",
+        encoding="utf-8",
+    )
+    cfg = load_serve_config(cfg_file)
+    # Qwen3.5 and Ornith auto-enable checkpointing unless explicitly disabled
+    assert cfg.models["Qwen/Qwen3.5-4B"].checkpoint is True
+    assert cfg.models["ornith-ai/Ornith-1.5-9B"].checkpoint is True
+    assert cfg.models["Qwen/Qwen3.5-9B"].checkpoint is False
+    # Non-Qwen3.5 models stay False by default
+    assert cfg.models["google/gemma-4-12B-it"].checkpoint is False
+
+    q4 = cfg.models["Qwen/Qwen3.5-4B"]
+    assert q4.temperature == pytest.approx(0.4)
+    assert q4.presence_penalty == pytest.approx(0.0)
+    assert q4.thinking_temperature == pytest.approx(0.7)
+    assert q4.thinking_top_p == pytest.approx(0.9)
+    assert q4.thinking_top_k == 30
+    assert q4.thinking_presence_penalty == pytest.approx(1.5)
+    assert cfg.models["Qwen/Qwen3.5-9B"].thinking_presence_penalty == pytest.approx(1.2)
+
+
 def test_serve_cli_has_config_option():
     runner = CliRunner()
     res = runner.invoke(cli, ["serve", "--help"], env={"COLUMNS": "140"})
     assert res.exit_code == 0
     assert "--config" in res.output
     assert "-c" in res.output
+    assert "--thinking-presence-penalty" in res.output
+    assert "--thinking-temperature" in res.output

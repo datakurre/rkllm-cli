@@ -25,6 +25,7 @@ from rkllm.chat import prepare_chat_prompt
 from rkllm.chat import prepare_prompt_prefix
 from rkllm.chat import resolve_chat_template
 from rkllm.config import ModelProfile
+from rkllm.config import resolve_checkpoint_enabled
 from rkllm.jobs import ChatJob
 from rkllm.jobs import ChatJobManager
 from rkllm.jobs import DEFAULT_JOBS_MAX_COUNT
@@ -67,6 +68,9 @@ import uuid
 
 logger = logging.getLogger("rkllm.server")
 
+SSE_KEEPALIVE_INTERVAL_SECONDS = 10.0
+SSE_PREFILL_HEADER_WAIT_SECONDS = 5.0
+
 
 @dataclass
 class ServerConfig:
@@ -82,11 +86,15 @@ class ServerConfig:
     repeat_penalty: float = 1.0
     frequency_penalty: float = 0.0
     presence_penalty: float = 0.0
+    thinking_top_k: int | None = None
+    thinking_top_p: float | None = None
+    thinking_temperature: float | None = None
+    thinking_presence_penalty: float | None = None
     embed_flash: int = 1
     enabled_cpus_order: list[int] | None = None
     enable_thinking: bool = False
     prefix_cache: bool = True
-    checkpoint: bool = False
+    checkpoint: bool | None = None
     checkpoint_start_pos: int = 0
     checkpoint_interval: int = 128
     checkpoint_max_count: int = 4
@@ -282,6 +290,7 @@ def _resolve_enable_thinking(req: ChatCompletionRequest, default: bool) -> bool:
 def _build_sampling_params(
     config: ServerConfig,
     *,
+    enable_thinking: bool = False,
     temperature: float | None = None,
     top_p: float | None = None,
     top_k: int | None = None,
@@ -291,14 +300,34 @@ def _build_sampling_params(
 ) -> RKLLMSamplingParam:
     # OpenAI clients often pass temperature=0.0 for deterministic decoding.
     # Map temperature <= 0 to greedy top_k=1 with a tiny positive temperature.
-    eff_temp = config.temperature if temperature is None else float(temperature)
-    eff_top_k = config.top_k if top_k is None else int(top_k)
+    default_temp = (
+        config.thinking_temperature
+        if (enable_thinking and config.thinking_temperature is not None)
+        else config.temperature
+    )
+    default_top_k = (
+        config.thinking_top_k
+        if (enable_thinking and config.thinking_top_k is not None)
+        else config.top_k
+    )
+    default_top_p = (
+        config.thinking_top_p
+        if (enable_thinking and config.thinking_top_p is not None)
+        else config.top_p
+    )
+    default_presence = (
+        config.thinking_presence_penalty
+        if (enable_thinking and config.thinking_presence_penalty is not None)
+        else config.presence_penalty
+    )
+    eff_temp = default_temp if temperature is None else float(temperature)
+    eff_top_k = default_top_k if top_k is None else int(top_k)
     if eff_temp <= 0.0:
         eff_temp = 0.01
         eff_top_k = 1
     return RKLLMSamplingParam(
         top_k=max(1, eff_top_k),
-        top_p=float(config.top_p if top_p is None else top_p),
+        top_p=float(default_top_p if top_p is None else top_p),
         temperature=eff_temp,
         repeat_penalty=float(
             config.repeat_penalty if repeat_penalty is None else repeat_penalty
@@ -307,7 +336,7 @@ def _build_sampling_params(
             config.frequency_penalty if frequency_penalty is None else frequency_penalty
         ),
         presence_penalty=float(
-            config.presence_penalty if presence_penalty is None else presence_penalty
+            default_presence if presence_penalty is None else presence_penalty
         ),
         mirostat=0,
         mirostat_tau=5.0,
@@ -354,6 +383,10 @@ def _profile_from_server_config(config: ServerConfig) -> ModelProfile:
         repeat_penalty=config.repeat_penalty,
         frequency_penalty=config.frequency_penalty,
         presence_penalty=config.presence_penalty,
+        thinking_top_k=config.thinking_top_k,
+        thinking_top_p=config.thinking_top_p,
+        thinking_temperature=config.thinking_temperature,
+        thinking_presence_penalty=config.thinking_presence_penalty,
         embed_flash=config.embed_flash,
         enabled_cpus_order=config.enabled_cpus_order,
         enable_thinking=config.enable_thinking,
@@ -473,11 +506,18 @@ class RKLLMServerEngine:
         self.config.repeat_penalty = profile.repeat_penalty
         self.config.frequency_penalty = profile.frequency_penalty
         self.config.presence_penalty = profile.presence_penalty
+        self.config.thinking_top_k = profile.thinking_top_k
+        self.config.thinking_top_p = profile.thinking_top_p
+        self.config.thinking_temperature = profile.thinking_temperature
+        self.config.thinking_presence_penalty = profile.thinking_presence_penalty
         self.config.embed_flash = profile.embed_flash
         self.config.enabled_cpus_order = profile.enabled_cpus_order
         self.config.enable_thinking = profile.enable_thinking
         self.config.prefix_cache = profile.prefix_cache
-        self.config.checkpoint = profile.checkpoint
+        self._model_hint = f"{profile.model_name} {profile.model_path}"
+        self.config.checkpoint = resolve_checkpoint_enabled(
+            profile.checkpoint, self._model_hint
+        )
         self.config.checkpoint_start_pos = profile.checkpoint_start_pos
         self.config.checkpoint_interval = profile.checkpoint_interval
         self.config.checkpoint_max_count = profile.checkpoint_max_count
@@ -492,7 +532,6 @@ class RKLLMServerEngine:
         self.config.image_end = profile.image_end
         self.config.image_content = profile.image_content
 
-        self._model_hint = f"{profile.model_name} {profile.model_path}"
         self.chat_template = resolve_chat_template(
             profile.chat_template,
             self._model_hint,
@@ -853,7 +892,7 @@ class RKLLMServerEngine:
             (
                 f"on(start={profile.checkpoint_start_pos},interval={profile.checkpoint_interval},"
                 f"max={profile.checkpoint_max_count},tail_overwrite={profile.checkpoint_tail_overwrite})"
-                if profile.checkpoint
+                if self.config.checkpoint
                 else "off"
             ),
             "on" if self.config.auto_prompt_cache else "off",
@@ -2572,6 +2611,7 @@ def create_app(
 
                 sampling_params = _build_sampling_params(
                     engine.config,
+                    enable_thinking=enable_thinking,
                     temperature=req.temperature,
                     top_p=req.top_p,
                     top_k=req.top_k,
@@ -2854,11 +2894,13 @@ def create_app(
             last_sent_seq = eff_after
             last_q_pos = engine.get_waiter_position(job.job_id)
             last_q_depth = engine.queued
+            last_write_at = time.monotonic()
             try:
                 if needs_snapshot:
                     snap = _job_public_payload(job)
                     last_sent_seq = max(last_sent_seq, int(snap["seq"]))
                     yield _sse_line({"type": "snapshot", "job": snap})
+                    last_write_at = time.monotonic()
                     if job.is_terminal:
                         yield "data: [DONE]\n\n"
                         return
@@ -2868,6 +2910,7 @@ def create_app(
                         if ev_seq > last_sent_seq:
                             last_sent_seq = ev_seq
                             yield _sse_line(ev)
+                            last_write_at = time.monotonic()
                     if job.status == "queued":
                         yield _sse_line(
                             {
@@ -2880,6 +2923,7 @@ def create_app(
                                 "elapsed_ms": job.elapsed_ms(),
                             }
                         )
+                        last_write_at = time.monotonic()
 
                 while True:
                     if await request.is_disconnected():
@@ -2913,6 +2957,14 @@ def create_app(
                                     "elapsed_ms": job.elapsed_ms(),
                                 }
                             )
+                            last_write_at = time.monotonic()
+                        elif (
+                            SSE_KEEPALIVE_INTERVAL_SECONDS > 0
+                            and (time.monotonic() - last_write_at)
+                            >= SSE_KEEPALIVE_INTERVAL_SECONDS
+                        ):
+                            yield ": keepalive\n\n"
+                            last_write_at = time.monotonic()
                         continue
 
                     ev_type = ev.get("type")
@@ -2922,6 +2974,7 @@ def create_app(
                     if ev_seq > last_sent_seq:
                         last_sent_seq = ev_seq
                     yield _sse_line(ev)
+                    last_write_at = time.monotonic()
                     if ev_type in ("done", "error", "cancelled"):
                         yield "data: [DONE]\n\n"
                         return
@@ -3072,6 +3125,7 @@ def create_app(
                     )
                 sampling_params = _build_sampling_params(
                     engine.config,
+                    enable_thinking=enable_thinking,
                     temperature=req.temperature,
                     top_p=req.top_p,
                     top_k=req.top_k,
@@ -3083,6 +3137,8 @@ def create_app(
                     prefilled_thinking=prepared.prefilled_thinking,
                     parse_tools=parse_tools,
                     stop_sequences=stop_sequences,
+                    tool_schemas=req.tools,
+                    stream_xml_tool_calls=True,
                 )
                 req_log.on_start(
                     prompt_or_tokens=prepared.prompt_or_tokens,
@@ -3106,12 +3162,22 @@ def create_app(
                     prompt_cache_key=req.prompt_cache_key,
                 )
 
-                # Wait for the first worker event before committing HTTP 200 SSE headers
-                # so prefill/context-overflow errors return a proper HTTP 400/500 JSON error.
+                # Wait briefly for the first worker event before committing HTTP 200 SSE
+                # headers so immediate prefill/context-overflow errors return HTTP 400/500 JSON,
+                # while long prefills commit SSE headers and emit keepalives before proxy/client
+                # header timeouts fire.
                 first_event: tuple[str, Any] | None = None
+                prefill_deadline = time.monotonic() + max(
+                    0.0, SSE_PREFILL_HEADER_WAIT_SECONDS
+                )
                 while True:
+                    remaining = prefill_deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        break
                     try:
-                        first_event = await asyncio.wait_for(queue.get(), timeout=0.5)
+                        first_event = await asyncio.wait_for(
+                            queue.get(), timeout=min(0.5, remaining)
+                        )
                         break
                     except TimeoutError:
                         if await request.is_disconnected():
@@ -3119,7 +3185,7 @@ def create_app(
                             return JSONResponse(status_code=499, content={})
                         continue
 
-                if first_event[0] == "error":
+                if first_event is not None and first_event[0] == "error":
                     err_text = str(first_event[1])
                     final_stats = GenerationStats(error=err_text)
                     try:
@@ -3146,7 +3212,7 @@ def create_app(
                         err_status, err_msg, error_type=err_type, code=err_code
                     )
 
-                if first_event[0] == "done":
+                if first_event is not None and first_event[0] == "done":
                     done_stats: GenerationStats = first_event[1]
                     if done_stats.error:
                         err_status, err_msg, err_type, err_code = (
@@ -3234,10 +3300,12 @@ def create_app(
                 raise
 
             async def event_stream() -> AsyncIterator[str]:
-                tool_index = 0
+                emitted_tool_indices: set[int] = set()
                 stats = GenerationStats()
                 pending_event: tuple[str, Any] | None = first_event
                 disconnected = False
+                role_sent = False
+                last_write_at = time.monotonic()
 
                 def make_chunk(
                     delta_obj: dict[str, Any],
@@ -3261,7 +3329,15 @@ def create_app(
                     )
 
                 try:
-                    yield make_chunk({"role": "assistant", "content": ""})
+                    if pending_event is not None:
+                        yield make_chunk({"role": "assistant", "content": ""})
+                        role_sent = True
+                        last_write_at = time.monotonic()
+                    else:
+                        # Prefill is still running past the header grace window;
+                        # emit an SSE keepalive comment to flush response headers.
+                        yield ": keepalive\n\n"
+                        last_write_at = time.monotonic()
 
                     while True:
                         if pending_event is not None:
@@ -3277,28 +3353,59 @@ def create_app(
                                     disconnected = True
                                     engine.abort_current()
                                     break
+                                if (
+                                    SSE_KEEPALIVE_INTERVAL_SECONDS > 0
+                                    and (time.monotonic() - last_write_at)
+                                    >= SSE_KEEPALIVE_INTERVAL_SECONDS
+                                ):
+                                    yield ": keepalive\n\n"
+                                    last_write_at = time.monotonic()
                                 continue
 
                         if kind == "text":
                             req_log.on_raw_chunk(payload)
                             delta = parser.feed(payload)
+                            wrote_chunk = False
                             if delta.reasoning_content:
+                                if not role_sent:
+                                    yield make_chunk(
+                                        {"role": "assistant", "content": ""}
+                                    )
+                                    role_sent = True
                                 yield make_chunk(
                                     {"reasoning_content": delta.reasoning_content}
                                 )
+                                wrote_chunk = True
                             if delta.content:
+                                if not role_sent:
+                                    yield make_chunk(
+                                        {"role": "assistant", "content": ""}
+                                    )
+                                    role_sent = True
                                 yield make_chunk({"content": delta.content})
-                            for tc in delta.tool_calls:
-                                if not req.parallel_tool_calls and tool_index >= 1:
+                                wrote_chunk = True
+                            for tc_delta in delta.tool_call_deltas:
+                                if not req.parallel_tool_calls and tc_delta.index >= 1:
                                     continue
+                                if not role_sent:
+                                    yield make_chunk(
+                                        {"role": "assistant", "content": ""}
+                                    )
+                                    role_sent = True
+                                emitted_tool_indices.add(tc_delta.index)
                                 yield make_chunk(
-                                    {
-                                        "tool_calls": [
-                                            tc.to_openai_dict(index=tool_index)
-                                        ]
-                                    }
+                                    {"tool_calls": [tc_delta.to_openai_dict()]}
                                 )
-                                tool_index += 1
+                                wrote_chunk = True
+                            if wrote_chunk:
+                                last_write_at = time.monotonic()
+                            elif (
+                                SSE_KEEPALIVE_INTERVAL_SECONDS > 0
+                                and (time.monotonic() - last_write_at)
+                                >= SSE_KEEPALIVE_INTERVAL_SECONDS
+                            ):
+                                yield ": keepalive\n\n"
+                                last_write_at = time.monotonic()
                             if delta.stopped:
                                 stats.stopped_by_seq = True
                                 engine.abort_current(stopped_by_seq=True)
@@ -3339,22 +3446,25 @@ def create_app(
                         return
 
                     tail = parser.finish()
+                    if not role_sent:
+                        yield make_chunk({"role": "assistant", "content": ""})
+                        role_sent = True
                     if tail.reasoning_content:
                         yield make_chunk({"reasoning_content": tail.reasoning_content})
                     if tail.content:
                         yield make_chunk({"content": tail.content})
-                    for tc in tail.tool_calls:
-                        if not req.parallel_tool_calls and tool_index >= 1:
+                    for tc_delta in tail.tool_call_deltas:
+                        if not req.parallel_tool_calls and tc_delta.index >= 1:
                             continue
-                        yield make_chunk(
-                            {"tool_calls": [tc.to_openai_dict(index=tool_index)]}
-                        )
-                        tool_index += 1
+                        emitted_tool_indices.add(tc_delta.index)
+                        yield make_chunk({"tool_calls": [tc_delta.to_openai_dict()]})
                     if tail.stopped:
                         stats.stopped_by_seq = True
 
                     reason = _finish_reason(
-                        stats, max_new_tokens, has_tool_calls=(tool_index > 0)
+                        stats,
+                        max_new_tokens,
+                        has_tool_calls=bool(emitted_tool_indices),
                     )
                     req_log.on_finish(
                         stats,
@@ -3433,6 +3543,7 @@ def create_app(
                     )
                 sampling_params = _build_sampling_params(
                     engine.config,
+                    enable_thinking=enable_thinking,
                     temperature=req.temperature,
                     top_p=req.top_p,
                     top_k=req.top_k,
@@ -3653,6 +3764,7 @@ def create_app(
                     )
                 sampling_params = _build_sampling_params(
                     engine.config,
+                    enable_thinking=False,
                     temperature=req.temperature,
                     top_p=req.top_p,
                     top_k=req.top_k,
@@ -3683,9 +3795,17 @@ def create_app(
                 )
 
                 first_event: tuple[str, Any] | None = None
+                prefill_deadline = time.monotonic() + max(
+                    0.0, SSE_PREFILL_HEADER_WAIT_SECONDS
+                )
                 while True:
+                    remaining = prefill_deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        break
                     try:
-                        first_event = await asyncio.wait_for(queue.get(), timeout=0.5)
+                        first_event = await asyncio.wait_for(
+                            queue.get(), timeout=min(0.5, remaining)
+                        )
                         break
                     except TimeoutError:
                         if await request.is_disconnected():
@@ -3693,7 +3813,7 @@ def create_app(
                             return JSONResponse(status_code=499, content={})
                         continue
 
-                if first_event[0] == "error":
+                if first_event is not None and first_event[0] == "error":
                     err_text = str(first_event[1])
                     final_stats = GenerationStats(error=err_text)
                     try:
@@ -3720,7 +3840,7 @@ def create_app(
                         err_status, err_msg, error_type=err_type, code=err_code
                     )
 
-                if first_event[0] == "done":
+                if first_event is not None and first_event[0] == "done":
                     done_stats: GenerationStats = first_event[1]
                     if done_stats.error:
                         err_status, err_msg, err_type, err_code = (
@@ -3795,7 +3915,11 @@ def create_app(
                 stats = GenerationStats()
                 pending_event: tuple[str, Any] | None = first_event
                 disconnected = False
+                last_write_at = time.monotonic()
                 try:
+                    if pending_event is None:
+                        yield ": keepalive\n\n"
+                        last_write_at = time.monotonic()
                     while True:
                         if pending_event is not None:
                             kind, payload = pending_event
@@ -3810,6 +3934,13 @@ def create_app(
                                     disconnected = True
                                     engine.abort_current()
                                     break
+                                if (
+                                    SSE_KEEPALIVE_INTERVAL_SECONDS > 0
+                                    and (time.monotonic() - last_write_at)
+                                    >= SSE_KEEPALIVE_INTERVAL_SECONDS
+                                ):
+                                    yield ": keepalive\n\n"
+                                    last_write_at = time.monotonic()
                                 continue
                         if kind == "text":
                             req_log.on_raw_chunk(payload)
@@ -3831,6 +3962,14 @@ def create_app(
                                         ],
                                     }
                                 )
+                                last_write_at = time.monotonic()
+                            elif (
+                                SSE_KEEPALIVE_INTERVAL_SECONDS > 0
+                                and (time.monotonic() - last_write_at)
+                                >= SSE_KEEPALIVE_INTERVAL_SECONDS
+                            ):
+                                yield ": keepalive\n\n"
+                                last_write_at = time.monotonic()
                             if delta.stopped:
                                 stats.stopped_by_seq = True
                                 engine.abort_current(stopped_by_seq=True)
@@ -3962,6 +4101,7 @@ def create_app(
                     )
                 sampling_params = _build_sampling_params(
                     engine.config,
+                    enable_thinking=False,
                     temperature=req.temperature,
                     top_p=req.top_p,
                     top_k=req.top_k,

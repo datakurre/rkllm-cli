@@ -275,6 +275,10 @@ def repl(
         repeat_penalty=repeat_penalty,
         frequency_penalty=frequency_penalty,
         presence_penalty=presence_penalty,
+        thinking_top_k=thinking_top_k,
+        thinking_top_p=thinking_top_p,
+        thinking_temperature=thinking_temperature,
+        thinking_presence_penalty=thinking_presence_penalty,
         embed_flash=1 if embed_flash else 0,
         enabled_cpus_order=enabled_cpus_order,
     ) as rkllm_model:
@@ -411,6 +415,26 @@ def serve(
     presence_penalty: Annotated[
         float, typer.Option(help="Default presence penalty.")
     ] = 0.0,
+    thinking_temperature: Annotated[
+        float | None,
+        typer.Option(
+            help="Optional sampling temperature used when thinking mode is enabled."
+        ),
+    ] = None,
+    thinking_top_p: Annotated[
+        float | None,
+        typer.Option(help="Optional Top-P used when thinking mode is enabled."),
+    ] = None,
+    thinking_top_k: Annotated[
+        int | None,
+        typer.Option(help="Optional Top-K used when thinking mode is enabled."),
+    ] = None,
+    thinking_presence_penalty: Annotated[
+        float | None,
+        typer.Option(
+            help="Optional presence penalty used when thinking mode is enabled (keeps non-thinking coding at 0.0)."
+        ),
+    ] = None,
     cpu_order: Annotated[
         str | None,
         typer.Option(
@@ -439,12 +463,12 @@ def serve(
         ),
     ] = True,
     checkpoint: Annotated[
-        bool,
+        bool | None,
         typer.Option(
             "--checkpoint/--no-checkpoint",
-            help="Enable v2.0.0 in-memory prefix checkpointing (recommended for Qwen3.5 / linear-attention models).",
+            help="Enable v2.0.0 in-memory prefix checkpointing (defaults to auto: enabled for Qwen3.5 / Ornith models).",
         ),
-    ] = False,
+    ] = None,
     checkpoint_start_pos: Annotated[
         int,
         typer.Option(
@@ -808,6 +832,10 @@ def serve(
             repeat_penalty=selected_profile.repeat_penalty,
             frequency_penalty=selected_profile.frequency_penalty,
             presence_penalty=selected_profile.presence_penalty,
+            thinking_top_k=selected_profile.thinking_top_k,
+            thinking_top_p=selected_profile.thinking_top_p,
+            thinking_temperature=selected_profile.thinking_temperature,
+            thinking_presence_penalty=selected_profile.thinking_presence_penalty,
             embed_flash=selected_profile.embed_flash,
             enabled_cpus_order=selected_profile.enabled_cpus_order,
             enable_thinking=selected_profile.enable_thinking,
@@ -880,6 +908,10 @@ def serve(
         repeat_penalty=repeat_penalty,
         frequency_penalty=frequency_penalty,
         presence_penalty=presence_penalty,
+        thinking_top_k=thinking_top_k,
+        thinking_top_p=thinking_top_p,
+        thinking_temperature=thinking_temperature,
+        thinking_presence_penalty=thinking_presence_penalty,
         embed_flash=1 if embed_flash else 0,
         enabled_cpus_order=enabled_cpus_order,
         enable_thinking=thinking,

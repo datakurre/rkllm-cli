@@ -1,11 +1,23 @@
 from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
+from rkllm.chat import is_qwen3_5_model
 from rkllm.chat import resolve_chat_template
 from typing import Any
 import json
 import os
 import tomllib
+
+
+def resolve_checkpoint_enabled(requested: bool | None, model_hint: str) -> bool:
+    """Resolve effective in-memory prefix checkpointing setting.
+
+    When `requested` is None (auto), enables checkpointing for Qwen3.5 / Ornith
+    hybrid linear-attention models so multi-turn prompt prefixes are reused.
+    """
+    if requested is not None:
+        return bool(requested)
+    return is_qwen3_5_model(model_hint)
 
 
 class ConfigError(ValueError):
@@ -81,11 +93,15 @@ class ModelProfile:
     repeat_penalty: float = 1.0
     frequency_penalty: float = 0.0
     presence_penalty: float = 0.0
+    thinking_top_k: int | None = None
+    thinking_top_p: float | None = None
+    thinking_temperature: float | None = None
+    thinking_presence_penalty: float | None = None
     embed_flash: int = 1
     enabled_cpus_order: list[int] | None = None
     enable_thinking: bool = False
     prefix_cache: bool = True
-    checkpoint: bool = False
+    checkpoint: bool | None = None
     checkpoint_start_pos: int = 0
     checkpoint_interval: int = 128
     checkpoint_max_count: int = 4
@@ -192,6 +208,16 @@ def _parse_model_profile(
     prompt_cache_raw = _pick(entry, defaults, "prompt_cache_path", "prompt_cache")
     vision_raw = _pick(entry, defaults, "vision_model", "vision_model_path")
 
+    thinking_top_k_raw = _pick(entry, defaults, "thinking_top_k")
+    thinking_top_p_raw = _pick(entry, defaults, "thinking_top_p")
+    thinking_temp_raw = _pick(entry, defaults, "thinking_temperature")
+    thinking_pres_raw = _pick(entry, defaults, "thinking_presence_penalty")
+    raw_checkpoint = _pick(entry, defaults, "checkpoint")
+    resolved_checkpoint = resolve_checkpoint_enabled(
+        bool(raw_checkpoint) if raw_checkpoint is not None else None,
+        f"{model_id} {model_path}",
+    )
+
     return ModelProfile(
         model_name=model_id,
         model_path=model_path,
@@ -210,13 +236,25 @@ def _parse_model_profile(
         presence_penalty=float(
             _pick(entry, defaults, "presence_penalty", fallback=0.0)
         ),
+        thinking_top_k=(
+            int(thinking_top_k_raw) if thinking_top_k_raw is not None else None
+        ),
+        thinking_top_p=(
+            float(thinking_top_p_raw) if thinking_top_p_raw is not None else None
+        ),
+        thinking_temperature=(
+            float(thinking_temp_raw) if thinking_temp_raw is not None else None
+        ),
+        thinking_presence_penalty=(
+            float(thinking_pres_raw) if thinking_pres_raw is not None else None
+        ),
         embed_flash=_as_embed_flash(_pick(entry, defaults, "embed_flash", fallback=1)),
         enabled_cpus_order=cpus,
         enable_thinking=bool(
             _pick(entry, defaults, "thinking", "enable_thinking", fallback=False)
         ),
         prefix_cache=bool(_pick(entry, defaults, "prefix_cache", fallback=True)),
-        checkpoint=bool(_pick(entry, defaults, "checkpoint", fallback=False)),
+        checkpoint=resolved_checkpoint,
         checkpoint_start_pos=int(
             _pick(entry, defaults, "checkpoint_start_pos", fallback=0)
         ),

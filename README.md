@@ -16,7 +16,7 @@ The following RK3588 LLM (`.rkllm`) and matching vision encoder (`.rknn`) files 
 | `Qwen/Qwen3.5-9B` | `Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm` | `Qwen3.5-9B-vision-rk3588.rknn` |
 | `Qwen/Qwen3.5-4B` | `Qwen3.5-4B-rk3588-w8a8-opt-1-hybrid-ratio-0.0.rkllm` | `Qwen3.5-4B-vision-rk3588.rknn` |
 
-Start the OpenAI-compatible server with a single model (LLM + vision). All three models use the ChatML template, Qwen3.5 XML tool calling, and hybrid linear attention, so `--chat-template chatml` (auto-detected) and `--checkpoint` prefix reuse are recommended (omit `--vision-model` for text-only serving, or pass `--no-vision-keep-loaded` to load the `.rknn` encoder on demand and save RAM):
+Start the OpenAI-compatible server with a single model (LLM + vision). All three models use the ChatML template, Qwen3.5 XML tool calling, and hybrid linear attention, so `--chat-template chatml` and `--checkpoint` prefix reuse are auto-detected (omit `--vision-model` for text-only serving, or pass `--no-vision-keep-loaded` to load the `.rknn` encoder on demand and save RAM). For `Qwen/Qwen3.5-4B`, a `w4a8` (`opt-1`, keeping `lm_head` at W8A8) build trades minimal precision for ~58% faster decode (~10.2 vs ~6.4 tok/s on RK3588) and ~1.7 GiB lower RAM compared to `w8a8`:
 
 ```bash
 # Ornith-1.5-9B (default)
@@ -116,7 +116,8 @@ Key options:
 - `--max-context-len` (default `8192`) and `--max-new-tokens` (default `-1`, resolved to `max_context_len`).
 - `--chat-template auto|chatml|hf|runtime` — prompt template (`auto` selects `chatml` for `Qwen*` names or `hf` when `--tokenizer` is set; pass `chatml` explicitly for `ornith-ai/Ornith-1.5-9B`).
 - `--prefix-cache / --no-prefix-cache` — keeps the in-memory KV cache across text turns for automatic prefix reuse (enabled by default; multimodal turns still clear KV cache for safety).
-- `--checkpoint / --no-checkpoint`, `--checkpoint-start-pos`, `--checkpoint-interval`, `--checkpoint-max-count` (default `4`), `--checkpoint-tail-overwrite / --no-checkpoint-tail-overwrite` — enables and tunes RKLLM v2.0.0 in-memory prefix checkpointing (recommended for Ornith-1.5 and Qwen3.5 linear-attention models).
+- `--checkpoint / --no-checkpoint`, `--checkpoint-start-pos`, `--checkpoint-interval`, `--checkpoint-max-count` (default `4`), `--checkpoint-tail-overwrite / --no-checkpoint-tail-overwrite` — controls RKLLM v2.0.0 in-memory prefix checkpointing (enabled automatically for Ornith-1.5 and Qwen3.5 linear-attention models unless `--no-checkpoint` / `checkpoint = false` is set).
+- `--thinking-presence-penalty`, `--thinking-temperature`, `--thinking-top-p`, `--thinking-top-k` — optional sampling overrides applied only when thinking mode is active, so non-thinking coding requests can keep `presence_penalty = 0.0` (avoiding repeated-token corruption in filenames and indentation on smaller models like 4B) while thinking requests still use a higher penalty (e.g. `1.5`) to prevent reasoning loops.
 - `--auto-prompt-cache / --no-auto-prompt-cache` (`RKLLM_AUTO_PROMPT_CACHE`), `--prompt-cache-dir` (`RKLLM_PROMPT_CACHE_DIR`), `--prompt-cache-max-mb` (default `1024`), `--prompt-cache-min-chars` (default `1024`) — bounded LRU disk prompt cache that saves qualifying prefixes inline and restores them automatically after interleaved requests, images, model switches, or restarts. OpenAI `prompt_cache_key` hints are supported, and cache hits are reported in `usage.prompt_tokens_details.cached_tokens`, `/health`, `--perf`, WebUI stats, and `rkllm top`.
 - `--prompt-cache-path` — optional static `.bin` prompt cache file to reuse on every text request.
 - `--thinking / --no-thinking` — default thinking mode (can be overridden per request via `enable_thinking`, `chat_template_kwargs.enable_thinking`, or `reasoning_effort`).
@@ -147,9 +148,10 @@ chat_template = "chatml"
 prefix_cache = true
 checkpoint = true
 checkpoint_max_count = 4
-presence_penalty = 1.5     # recommended for Ornith-1.5 / Qwen3.5 to prevent thinking & repetition loops
+presence_penalty = 0.0            # keep 0.0 for non-thinking coding (avoids corrupted filenames/indentation on 4B)
+thinking_presence_penalty = 1.5   # applied automatically only when thinking mode is enabled
 vision_core_num = 3
-vision_keep_loaded = true  # set to false to load .rknn on demand and save RAM
+vision_keep_loaded = true         # set to false to load .rknn on demand and save RAM
 
 [models."ornith-ai/Ornith-1.5-9B"]
 model = "./Ornith-1.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm"
@@ -432,8 +434,8 @@ Register your Mind2 / RK3588 server as a custom `openai-completions` provider in
           "name": "Qwen3.5 4B (Mind2 NPU)",
           "reasoning": true,
           "input": ["text", "image"],
-          "contextWindow": 16384,
-          "maxTokens": 4096
+          "contextWindow": 12288,
+          "maxTokens": 2048
         }
       ]
     }
@@ -444,7 +446,7 @@ Register your Mind2 / RK3588 server as a custom `openai-completions` provider in
 Notes for Pi:
 - **`apiKey`**: Use `"-"` when `rkllm serve` is running without `--api-key`, or `"$RKLLM_API_KEY"` (env var reference) if you enabled `--api-key` / `RKLLM_API_KEY`.
 - **`thinkingFormat: "qwen-chat-template"`**: Lets Pi's thinking-level toggle (`Shift+Tab` / `--thinking`) dynamically switch `chat_template_kwargs.enable_thinking` per request without restarting `rkllm serve`. (If you omit `thinkingFormat`, `rkllm serve` also maps OpenAI `reasoning_effort`.)
-- **`contextWindow` & `maxTokens`**: Match `contextWindow` to `max_context_len` (`16384`) configured in `rkllm.toml` / `rkllm serve` (with `maxTokens` `<= contextWindow`) so Pi triggers auto-compaction before hitting the NPU runtime context limit.
+- **`contextWindow` & `maxTokens`**: Match `contextWindow` to `max_context_len` (`16384`, or `12288` with `maxTokens: 2048` on `Qwen/Qwen3.5-4B` so Pi compacts earlier and avoids long single-turn writes) configured in `rkllm.toml` / `rkllm serve` (with `maxTokens` `<= contextWindow`) so Pi triggers auto-compaction before hitting the NPU runtime context limit.
 - **`input: ["text", "image"]`**: Enables sending images when the matching `.rknn` vision encoder is configured (change to `["text"]` if running text-only).
 
 Select any registered model by its Server model ID:
@@ -465,6 +467,34 @@ Or switch interactively inside a running Pi session with `/model`, or set it as 
   "defaultThinkingLevel": "off"
 }
 ```
+
+##### Optional Pi Extension (`extensions/rkllm-local.ts`)
+
+This repository includes a Pi extension at [`extensions/rkllm-local.ts`](extensions/rkllm-local.ts) tuned for local RKLLM models (especially `Qwen/Qwen3.5-4B`):
+
+- Strips Pi's ~1 KB `<docs>` harness reference from the system prompt and appends concise small-model coding rules (small incremental `write` calls, no redundant `mkdir -p`/`find`, `node --check` verification) while keeping the prompt deterministic for prefix caching.
+- Sends a stable per-session `prompt_cache_key` so `rkllm serve`'s managed disk prompt cache keeps one up-to-date snapshot per Pi session.
+- Overrides `presence_penalty: 0.0` and `temperature: 0.4` when thinking is `off` (preventing high server-side `presence_penalty` from corrupting repeated tokens in filenames and indentation).
+- Blocks malformed trailing-dot `write` paths (such as `css/style.` or `js/sound.`) so the model immediately retries with the full filename.
+
+Install it using any of Pi's standard methods:
+
+```bash
+# Option 1: Install directly from GitHub as a Pi package
+pi install git:github.com/datakurre/rkllm-cli
+
+# Option 2: Install from a local clone of this repository
+pi install ./extensions/rkllm-local.ts
+
+# Option 3: Copy into your global Pi extensions directory (hot-reloads with /reload)
+mkdir -p ~/.pi/agent/extensions
+cp ./extensions/rkllm-local.ts ~/.pi/agent/extensions/rkllm-local.ts
+
+# Or try it for a single session without installing:
+pi -e ./extensions/rkllm-local.ts
+```
+
+The extension activates only when the active model's provider is `mind2` or `rkllm` (case-insensitive). If you registered your server under a different provider name in `~/.pi/agent/models.json`, set `RKLLM_PI_PROVIDERS` (comma-separated), for example `export RKLLM_PI_PROVIDERS=mind2,rkllm,my-rk3588`.
 
 #### OpenCode (`~/.config/opencode/opencode.json`)
 

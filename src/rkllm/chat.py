@@ -904,11 +904,68 @@ def parse_single_tool_call(body: str) -> ParsedToolCall | None:
     return calls[0] if calls else None
 
 
+def extract_string_tool_params(
+    tools: list[dict[str, Any]] | None,
+) -> dict[str, set[str]]:
+    """Return {tool_name: set_of_string_param_names} from OpenAI tool JSON schemas."""
+    result: dict[str, set[str]] = {}
+    if not tools:
+        return result
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+        name = fn.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        params = fn.get("parameters")
+        if not isinstance(params, dict):
+            continue
+        props = params.get("properties")
+        if not isinstance(props, dict):
+            continue
+        str_keys: set[str] = set()
+        for key, schema in props.items():
+            if not isinstance(key, str) or not isinstance(schema, dict):
+                continue
+            ptype = schema.get("type")
+            if ptype == "string":
+                str_keys.add(key)
+        if str_keys:
+            result[name.strip()] = str_keys
+    return result
+
+
+@dataclass
+class ToolCallStreamDelta:
+    index: int
+    id: str | None = None
+    name: str | None = None
+    arguments_delta: str = ""
+
+    def to_openai_dict(self, *, index: int | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "index": self.index if index is None else index,
+        }
+        if self.id is not None:
+            payload["id"] = self.id
+            payload["type"] = "function"
+        fn: dict[str, Any] = {}
+        if self.name is not None:
+            fn["name"] = self.name
+        if self.arguments_delta or self.id is not None:
+            fn["arguments"] = self.arguments_delta
+        if fn:
+            payload["function"] = fn
+        return payload
+
+
 @dataclass
 class StreamDelta:
     content: str = ""
     reasoning_content: str = ""
     tool_calls: list[ParsedToolCall] = field(default_factory=list)
+    tool_call_deltas: list[ToolCallStreamDelta] = field(default_factory=list)
     stopped: bool = False
 
 
@@ -924,6 +981,37 @@ def _longest_prefix_suffix_len(text: str, candidates: tuple[str, ...]) -> int:
     return best
 
 
+def _longest_prefix_suffix_len_ci(text: str, candidates: tuple[str, ...]) -> int:
+    """Case-insensitive variant of `_longest_prefix_suffix_len`."""
+    return _longest_prefix_suffix_len(
+        text.lower(), tuple(c.lower() for c in candidates)
+    )
+
+
+_XML_PARAM_STOP_RE = re.compile(
+    r"</parameter\s*>|<parameter(?:\s*=|\s+name\s*=)|</function\s*>|</tool_call>|"
+    r"</tool>",
+    re.IGNORECASE,
+)
+_XML_PARAM_STOP_PREFIXES = (
+    "</parameter",
+    "<parameter",
+    "</function",
+    "</tool_call>",
+    "</tool>",
+)
+_XML_FUNC_CLOSE_OR_END_RE = re.compile(
+    r"</function\s*>|</tool_call>|</tool>",
+    re.IGNORECASE,
+)
+
+
+def _json_escape_fragment(text: str) -> str:
+    if not text:
+        return ""
+    return json.dumps(text, ensure_ascii=False)[1:-1]
+
+
 class OutputStreamParser:
     """Incrementally separates reasoning blocks, tool calls, content, and stop sequences."""
 
@@ -933,15 +1021,32 @@ class OutputStreamParser:
         prefilled_thinking: bool = False,
         parse_tools: bool = True,
         stop_sequences: list[str] | None = None,
+        tool_schemas: list[dict[str, Any]] | None = None,
+        stream_xml_tool_calls: bool = False,
     ):
         self.in_thinking = prefilled_thinking
         self.in_tool_call = False
         self._strip_leading_newlines = False
         self.parse_tools = parse_tools
         self.stop_sequences = [s for s in (stop_sequences or []) if s]
+        self.stream_xml_tool_calls = bool(stream_xml_tool_calls)
+        self._string_tool_params = extract_string_tool_params(tool_schemas)
         self._buf = ""
         self._tool_buf = ""
         self._stopped = False
+
+        # Incremental XML tool-call streaming state
+        self._next_tool_index = 0
+        self._xml_state: str | None = None
+        self._xml_fn_id: str | None = None
+        self._xml_fn_name: str | None = None
+        self._xml_fn_index: int = 0
+        self._xml_fn_args: list[str] = []
+        self._xml_fn_param_count: int = 0
+        self._xml_param_key: str = ""
+        self._xml_param_leading_nl: bool = False
+        self._xml_param_tail: str = ""
+        self._xml_param_buf: list[str] = []
 
         self.full_content: list[str] = []
         self.full_reasoning: list[str] = []
@@ -956,11 +1061,513 @@ class OutputStreamParser:
     def finish(self) -> StreamDelta:
         return self._drain(final=True)
 
+    def _emit_buffered_tool_calls(
+        self, calls: list[ParsedToolCall], delta: StreamDelta
+    ) -> None:
+        for tc in calls:
+            idx = self._next_tool_index
+            self._next_tool_index += 1
+            self.tool_calls.append(tc)
+            delta.tool_calls.append(tc)
+            delta.tool_call_deltas.append(
+                ToolCallStreamDelta(
+                    index=idx,
+                    id=tc.id,
+                    name=tc.name,
+                    arguments_delta=tc.arguments,
+                )
+            )
+
+    def _emit_xml_arg_chunk(self, text: str, delta: StreamDelta) -> None:
+        if not text:
+            return
+        self._xml_fn_args.append(text)
+        delta.tool_call_deltas.append(
+            ToolCallStreamDelta(
+                index=self._xml_fn_index,
+                arguments_delta=text,
+            )
+        )
+
+    def _finish_active_xml_function(self, delta: StreamDelta) -> None:
+        if self._xml_fn_id is None or self._xml_fn_name is None:
+            return
+        self._emit_xml_arg_chunk("}", delta)
+        tc = ParsedToolCall(
+            id=self._xml_fn_id,
+            name=self._xml_fn_name,
+            arguments="".join(self._xml_fn_args),
+        )
+        self.tool_calls.append(tc)
+        delta.tool_calls.append(tc)
+        self._xml_fn_id = None
+        self._xml_fn_name = None
+        self._xml_fn_args = []
+        self._xml_fn_param_count = 0
+
+    def _reset_xml_state(self) -> None:
+        self._xml_state = None
+        self._xml_fn_id = None
+        self._xml_fn_name = None
+        self._xml_fn_args = []
+        self._xml_fn_param_count = 0
+        self._xml_param_key = ""
+        self._xml_param_leading_nl = False
+        self._xml_param_tail = ""
+        self._xml_param_buf = []
+
+    def _flush_xml_string_param_close(
+        self, trailing_text: str, delta: StreamDelta
+    ) -> None:
+        combined = self._xml_param_tail + trailing_text
+        self._xml_param_tail = ""
+        if self._xml_param_leading_nl:
+            if combined.startswith("\r\n"):
+                combined = combined[2:]
+            elif combined.startswith("\n"):
+                combined = combined[1:]
+            self._xml_param_leading_nl = False
+        if combined.endswith("\r\n"):
+            combined = combined[:-2]
+        elif combined.endswith("\n"):
+            combined = combined[:-1]
+        escaped = _json_escape_fragment(combined)
+        self._emit_xml_arg_chunk(escaped + '"', delta)
+        self._xml_fn_param_count += 1
+        self._xml_param_key = ""
+
+    def _flush_xml_buffered_param_close(
+        self, trailing_text: str, delta: StreamDelta
+    ) -> None:
+        if trailing_text:
+            self._xml_param_buf.append(trailing_text)
+        raw_val = "".join(self._xml_param_buf)
+        self._xml_param_buf = []
+        parsed_val = _parse_xml_param_value(raw_val)
+        encoded = json.dumps(parsed_val, ensure_ascii=False)
+        self._emit_xml_arg_chunk(encoded, delta)
+        self._xml_fn_param_count += 1
+        self._xml_param_key = ""
+
+    def _drain_xml_tool_call(self, *, final: bool, delta: StreamDelta) -> bool:
+        """Process `self._buf` while `self.in_tool_call` with incremental XML streaming.
+
+        Returns True if the outer `_drain` loop should `continue` (e.g. tool call closed
+        or switched to buffered mode with remaining text), or False to `break` and wait
+        for more input.
+        """
+        while True:
+            state = self._xml_state
+
+            if state == "detect":
+                stripped = self._buf.lstrip()
+                if not stripped:
+                    if final:
+                        raw = f"{_TOOL_OPEN_TAG}{self._buf}"
+                        self._buf = ""
+                        self.in_tool_call = False
+                        self._reset_xml_state()
+                        self.full_content.append(raw)
+                        delta.content += raw
+                        return False
+                    return False
+
+                lower = stripped.lower()
+                # Check if closed immediately with empty body
+                close_pos, close_tag = self._find_first(stripped, _TOOL_CLOSE_TAGS)
+                if close_pos == 0:
+                    raw = f"{_TOOL_OPEN_TAG}{self._buf[: len(self._buf) - len(stripped) + len(close_tag)]}"
+                    self._buf = stripped[len(close_tag) :]
+                    self.in_tool_call = False
+                    self._reset_xml_state()
+                    self.full_content.append(raw)
+                    delta.content += raw
+                    return True
+
+                # Only stream native <function=...> / <function name=...> blocks.
+                # JSON objects/arrays and <function-name> variants fall back to buffered parsing.
+                if lower.startswith("<function"):
+                    if len(stripped) < len("<function="):
+                        if final:
+                            self._xml_state = "buffered"
+                            return True
+                        return False
+                    next_ch = lower[len("<function")]
+                    if next_ch not in ("=", " ", "\t", "\n", "\r"):
+                        self._xml_state = "buffered"
+                        return True
+                    gt_pos = stripped.find(">")
+                    if gt_pos == -1:
+                        if final:
+                            self._xml_state = "buffered"
+                            return True
+                        return False
+                    m = _XML_FUNC_OPEN_RE.match(stripped)
+                    if not m:
+                        self._xml_state = "buffered"
+                        return True
+                    fn_name = m.group(1).strip()
+                    if not fn_name:
+                        self._xml_state = "buffered"
+                        return True
+                    self._buf = stripped[m.end() :]
+                    self._xml_fn_id = _make_tool_call_id()
+                    self._xml_fn_name = fn_name
+                    self._xml_fn_index = self._next_tool_index
+                    self._next_tool_index += 1
+                    self._xml_fn_args = ["{"]
+                    self._xml_fn_param_count = 0
+                    delta.tool_call_deltas.append(
+                        ToolCallStreamDelta(
+                            index=self._xml_fn_index,
+                            id=self._xml_fn_id,
+                            name=fn_name,
+                            arguments_delta="{",
+                        )
+                    )
+                    self._xml_state = "in_func"
+                    continue
+
+                if "<function".startswith(lower) and not final:
+                    return False
+
+                # Not an XML <function=...> call (e.g. JSON {...} or [...]); buffer normally.
+                self._xml_state = "buffered"
+                return True
+
+            if state == "in_func":
+                stripped = self._buf.lstrip()
+                if not stripped:
+                    if final:
+                        self._buf = ""
+                        self._finish_active_xml_function(delta)
+                        self.in_tool_call = False
+                        self._reset_xml_state()
+                        return False
+                    self._buf = ""
+                    return False
+
+                lower = stripped.lower()
+                # Check </function>
+                m_close_fn = _XML_FUNC_CLOSE_RE.match(stripped)
+                if m_close_fn:
+                    self._buf = stripped[m_close_fn.end() :]
+                    self._finish_active_xml_function(delta)
+                    self._xml_state = "between_funcs"
+                    continue
+                if "</function".startswith(lower) and not final:
+                    self._buf = stripped
+                    return False
+
+                # Check </tool_call> or </tool> directly (missing </function>)
+                tc_close_pos, tc_close_tag = self._find_first(
+                    stripped, _TOOL_CLOSE_TAGS
+                )
+                if tc_close_pos == 0:
+                    self._buf = stripped[len(tc_close_tag) :]
+                    self._finish_active_xml_function(delta)
+                    self.in_tool_call = False
+                    self._reset_xml_state()
+                    return True
+                if any(tag.startswith(lower) for tag in _TOOL_CLOSE_TAGS) and not final:
+                    self._buf = stripped
+                    return False
+
+                # Check <parameter=...>
+                if lower.startswith("<parameter"):
+                    gt_pos = stripped.find(">")
+                    if gt_pos == -1:
+                        if final:
+                            self._buf = ""
+                            self._finish_active_xml_function(delta)
+                            self.in_tool_call = False
+                            self._reset_xml_state()
+                            return False
+                        self._buf = stripped
+                        return False
+                    m_param = _XML_PARAM_OPEN_RE.match(stripped)
+                    if m_param:
+                        key = m_param.group(1).strip()
+                        self._buf = stripped[m_param.end() :]
+                        sep = "," if self._xml_fn_param_count > 0 else ""
+                        is_str = key in self._string_tool_params.get(
+                            self._xml_fn_name or "", ()
+                        )
+                        prefix = f"{sep}{json.dumps(key, ensure_ascii=False)}:"
+                        if is_str:
+                            self._emit_xml_arg_chunk(prefix + '"', delta)
+                            self._xml_param_key = key
+                            self._xml_param_leading_nl = True
+                            self._xml_param_tail = ""
+                            self._xml_state = "in_str_param"
+                        else:
+                            self._emit_xml_arg_chunk(prefix, delta)
+                            self._xml_param_key = key
+                            self._xml_param_buf = []
+                            self._xml_state = "in_buf_param"
+                        continue
+                    # e.g. <parameters>{...}</parameters> wrapper
+                    if self._xml_fn_param_count == 0:
+                        self._buf = stripped
+                        self._xml_param_buf = []
+                        self._xml_state = "in_func_fallback"
+                        continue
+                elif "<parameter".startswith(lower) and not final:
+                    self._buf = stripped
+                    return False
+
+                # Hybrid JSON body directly inside <function=...> (no <parameter> seen yet)
+                if self._xml_fn_param_count == 0:
+                    self._buf = stripped
+                    self._xml_param_buf = []
+                    self._xml_state = "in_func_fallback"
+                    continue
+
+                # Stray text after parameters before </function> or </tool_call>: skip to next tag
+                m_next = _XML_PARAM_STOP_RE.search(stripped)
+                if m_next:
+                    self._buf = stripped[m_next.start() :]
+                    continue
+                if final:
+                    self._buf = ""
+                    self._finish_active_xml_function(delta)
+                    self.in_tool_call = False
+                    self._reset_xml_state()
+                    return False
+                hold = _longest_prefix_suffix_len_ci(stripped, _XML_PARAM_STOP_PREFIXES)
+                self._buf = stripped[len(stripped) - hold :] if hold else ""
+                return False
+
+            if state == "in_func_fallback":
+                m_end = _XML_FUNC_CLOSE_OR_END_RE.search(self._buf)
+                if m_end:
+                    self._xml_param_buf.append(self._buf[: m_end.start()])
+                    end_text = m_end.group(0)
+                    self._buf = self._buf[m_end.end() :]
+                    args_dict = _parse_xml_function_args("".join(self._xml_param_buf))
+                    self._xml_param_buf = []
+                    args_json = json.dumps(args_dict, ensure_ascii=False)
+                    # Leading "{" was already emitted on <function=...>.
+                    rest = args_json[1:] if args_json.startswith("{") else "}"
+                    if rest:
+                        self._emit_xml_arg_chunk(rest, delta)
+                    tc = ParsedToolCall(
+                        id=self._xml_fn_id or _make_tool_call_id(),
+                        name=self._xml_fn_name or "",
+                        arguments="".join(self._xml_fn_args),
+                    )
+                    self.tool_calls.append(tc)
+                    delta.tool_calls.append(tc)
+                    self._xml_fn_id = None
+                    self._xml_fn_name = None
+                    self._xml_fn_args = []
+                    self._xml_fn_param_count = 0
+                    if end_text.lower().startswith("</function"):
+                        self._xml_state = "between_funcs"
+                        continue
+                    self.in_tool_call = False
+                    self._reset_xml_state()
+                    return True
+                if final:
+                    self._xml_param_buf.append(self._buf)
+                    self._buf = ""
+                    args_dict = _parse_xml_function_args("".join(self._xml_param_buf))
+                    self._xml_param_buf = []
+                    args_json = json.dumps(args_dict, ensure_ascii=False)
+                    rest = args_json[1:] if args_json.startswith("{") else "}"
+                    if rest:
+                        self._emit_xml_arg_chunk(rest, delta)
+                    tc = ParsedToolCall(
+                        id=self._xml_fn_id or _make_tool_call_id(),
+                        name=self._xml_fn_name or "",
+                        arguments="".join(self._xml_fn_args),
+                    )
+                    self.tool_calls.append(tc)
+                    delta.tool_calls.append(tc)
+                    self.in_tool_call = False
+                    self._reset_xml_state()
+                    return False
+                hold = _longest_prefix_suffix_len_ci(
+                    self._buf, ("</function", "</tool_call>", "</tool>")
+                )
+                emit_len = len(self._buf) - hold
+                if emit_len > 0:
+                    self._xml_param_buf.append(self._buf[:emit_len])
+                    self._buf = self._buf[emit_len:]
+                return False
+
+            if state == "in_str_param":
+                if self._xml_param_leading_nl:
+                    if not self._buf:
+                        if final:
+                            self._flush_xml_string_param_close("", delta)
+                            self._finish_active_xml_function(delta)
+                            self.in_tool_call = False
+                            self._reset_xml_state()
+                        return False
+                    if self._buf == "\r" and not final:
+                        return False
+                    if self._buf.startswith("\r\n"):
+                        self._buf = self._buf[2:]
+                    elif self._buf.startswith("\n"):
+                        self._buf = self._buf[1:]
+                    self._xml_param_leading_nl = False
+
+                m_stop = _XML_PARAM_STOP_RE.search(self._buf)
+                if m_stop:
+                    before = self._buf[: m_stop.start()]
+                    tag_text = m_stop.group(0)
+                    if tag_text.lower().startswith("</parameter"):
+                        self._buf = self._buf[m_stop.end() :]
+                    else:
+                        # Unclosed parameter before next <parameter>, </function>, or </tool_call>
+                        self._buf = self._buf[m_stop.start() :]
+                    self._flush_xml_string_param_close(before, delta)
+                    self._xml_state = "in_func"
+                    continue
+
+                if final:
+                    remaining = self._buf
+                    self._buf = ""
+                    self._flush_xml_string_param_close(remaining, delta)
+                    self._finish_active_xml_function(delta)
+                    self.in_tool_call = False
+                    self._reset_xml_state()
+                    return False
+
+                hold = _longest_prefix_suffix_len_ci(
+                    self._buf, _XML_PARAM_STOP_PREFIXES
+                )
+                safe_len = len(self._buf) - hold
+                if safe_len > 0:
+                    combined = self._xml_param_tail + self._buf[:safe_len]
+                    self._buf = self._buf[safe_len:]
+                    # Hold at most one trailing boundary newline (\r\n or \n) or lone \r
+                    # so we strip it cleanly if </parameter> immediately follows.
+                    if combined.endswith("\r\n"):
+                        emit_part, self._xml_param_tail = combined[:-2], "\r\n"
+                    elif combined.endswith("\n") or combined.endswith("\r"):
+                        emit_part, self._xml_param_tail = combined[:-1], combined[-1:]
+                    else:
+                        emit_part, self._xml_param_tail = combined, ""
+                    if emit_part:
+                        self._emit_xml_arg_chunk(
+                            _json_escape_fragment(emit_part), delta
+                        )
+                return False
+
+            if state == "in_buf_param":
+                m_stop = _XML_PARAM_STOP_RE.search(self._buf)
+                if m_stop:
+                    before = self._buf[: m_stop.start()]
+                    tag_text = m_stop.group(0)
+                    if tag_text.lower().startswith("</parameter"):
+                        self._buf = self._buf[m_stop.end() :]
+                    else:
+                        self._buf = self._buf[m_stop.start() :]
+                    self._flush_xml_buffered_param_close(before, delta)
+                    self._xml_state = "in_func"
+                    continue
+
+                if final:
+                    remaining = self._buf
+                    self._buf = ""
+                    self._flush_xml_buffered_param_close(remaining, delta)
+                    self._finish_active_xml_function(delta)
+                    self.in_tool_call = False
+                    self._reset_xml_state()
+                    return False
+
+                hold = _longest_prefix_suffix_len_ci(
+                    self._buf, _XML_PARAM_STOP_PREFIXES
+                )
+                emit_len = len(self._buf) - hold
+                if emit_len > 0:
+                    self._xml_param_buf.append(self._buf[:emit_len])
+                    self._buf = self._buf[emit_len:]
+                return False
+
+            if state == "between_funcs":
+                stripped = self._buf.lstrip()
+                if not stripped:
+                    if final:
+                        self._buf = ""
+                        self.in_tool_call = False
+                        self._reset_xml_state()
+                        return False
+                    self._buf = ""
+                    return False
+
+                lower = stripped.lower()
+                tc_close_pos, tc_close_tag = self._find_first(
+                    stripped, _TOOL_CLOSE_TAGS
+                )
+                if tc_close_pos == 0:
+                    self._buf = stripped[len(tc_close_tag) :]
+                    self.in_tool_call = False
+                    self._reset_xml_state()
+                    return True
+                if any(tag.startswith(lower) for tag in _TOOL_CLOSE_TAGS) and not final:
+                    self._buf = stripped
+                    return False
+
+                # Another <function=...> block inside the same <tool_call>
+                if lower.startswith("<function"):
+                    gt_pos = stripped.find(">")
+                    if gt_pos == -1:
+                        if final:
+                            self._buf = ""
+                            self.in_tool_call = False
+                            self._reset_xml_state()
+                            return False
+                        self._buf = stripped
+                        return False
+                    m = _XML_FUNC_OPEN_RE.match(stripped)
+                    if m and m.group(1).strip():
+                        fn_name = m.group(1).strip()
+                        self._buf = stripped[m.end() :]
+                        self._xml_fn_id = _make_tool_call_id()
+                        self._xml_fn_name = fn_name
+                        self._xml_fn_index = self._next_tool_index
+                        self._next_tool_index += 1
+                        self._xml_fn_args = ["{"]
+                        self._xml_fn_param_count = 0
+                        delta.tool_call_deltas.append(
+                            ToolCallStreamDelta(
+                                index=self._xml_fn_index,
+                                id=self._xml_fn_id,
+                                name=fn_name,
+                                arguments_delta="{",
+                            )
+                        )
+                        self._xml_state = "in_func"
+                        continue
+                elif "<function".startswith(lower) and not final:
+                    self._buf = stripped
+                    return False
+
+                # Skip stray text until next </tool_call> or <function
+                if tc_close_pos is not None:
+                    self._buf = stripped[tc_close_pos:]
+                    continue
+                if final:
+                    self._buf = ""
+                    self.in_tool_call = False
+                    self._reset_xml_state()
+                    return False
+                hold = _longest_prefix_suffix_len_ci(
+                    stripped, ("<function", "</tool_call>", "</tool>")
+                )
+                self._buf = stripped[len(stripped) - hold :] if hold else ""
+                return False
+
+            return True
+
     def _drain(self, *, final: bool) -> StreamDelta:
         delta = StreamDelta()
-        while self._buf:
+        while self._buf or (final and self.in_tool_call):
             # 1. Check stop sequences first (outside tool call buffering or anywhere)
-            if self.stop_sequences and not self._stopped:
+            if self.stop_sequences and not self._stopped and self._buf:
                 stop_idx = None
                 for seq in self.stop_sequences:
                     pos = self._buf.find(seq)
@@ -971,19 +1578,31 @@ class OutputStreamParser:
                     self._stopped = True
                     delta.stopped = True
                     final = True
-                    if not self._buf:
+                    if not self._buf and not self.in_tool_call:
                         break
 
             if self.in_tool_call:
+                if (
+                    self.stream_xml_tool_calls
+                    and self._xml_state is not None
+                    and self._xml_state != "buffered"
+                ):
+                    should_continue = self._drain_xml_tool_call(
+                        final=final, delta=delta
+                    )
+                    if should_continue:
+                        continue
+                    break
+
                 close_pos, close_tag = self._find_first(self._buf, _TOOL_CLOSE_TAGS)
                 if close_pos is not None:
                     self._tool_buf += self._buf[:close_pos]
                     self._buf = self._buf[close_pos + len(close_tag) :]
                     self.in_tool_call = False
+                    self._reset_xml_state()
                     parsed_calls = parse_tool_calls(self._tool_buf)
                     if parsed_calls:
-                        self.tool_calls.extend(parsed_calls)
-                        delta.tool_calls.extend(parsed_calls)
+                        self._emit_buffered_tool_calls(parsed_calls, delta)
                     else:
                         # Unparseable block: fall back to emitting raw content
                         raw = f"{_TOOL_OPEN_TAG}{self._tool_buf}{close_tag}"
@@ -996,10 +1615,10 @@ class OutputStreamParser:
                     self._tool_buf += self._buf
                     self._buf = ""
                     self.in_tool_call = False
+                    self._reset_xml_state()
                     parsed_calls = parse_tool_calls(self._tool_buf)
                     if parsed_calls:
-                        self.tool_calls.extend(parsed_calls)
-                        delta.tool_calls.extend(parsed_calls)
+                        self._emit_buffered_tool_calls(parsed_calls, delta)
                     else:
                         raw = f"{_TOOL_OPEN_TAG}{self._tool_buf}"
                         self.full_content.append(raw)
@@ -1063,6 +1682,7 @@ class OutputStreamParser:
                 if matched_tag == _TOOL_OPEN_TAG:
                     self.in_tool_call = True
                     self._tool_buf = ""
+                    self._xml_state = "detect" if self.stream_xml_tool_calls else None
                 else:
                     self.in_thinking = True
                 continue

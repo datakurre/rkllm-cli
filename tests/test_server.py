@@ -1548,6 +1548,437 @@ def test_health_token_stats_live_last_and_totals():
     run_with_engine(engine, scenario)
 
 
+def test_stream_parser_incremental_xml_tool_calls():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "write",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "offset": {"type": "integer"},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "edit",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "edits": {"type": "array"},
+                    },
+                },
+            },
+        },
+    ]
+
+    # 1. String params stream token-by-token BEFORE </tool_call> arrives,
+    #    preserving quotes, newlines, HTML tags, and stripping boundary newlines.
+    p = OutputStreamParser(
+        parse_tools=True,
+        tool_schemas=tools,
+        stream_xml_tool_calls=True,
+    )
+    chunks = [
+        "<tool_call>\n<fun",
+        "ction=write>\n<para",
+        "meter=path>\njs/game.js\n</para",
+        "meter>\n<parameter=content>\n",
+        'const title = "Pinball";\n',
+        "<h1>Score</h1>\n",
+        "console.log(title);\n\n",
+        "</parameter>\n</function>\n</tool_call>",
+    ]
+    deltas_by_idx: dict[int, dict[str, str]] = {}
+    saw_midstream_delta = False
+    for i, ch in enumerate(chunks):
+        d = p.feed(ch)
+        for td in d.tool_call_deltas:
+            entry = deltas_by_idx.setdefault(
+                td.index, {"id": "", "name": "", "args": ""}
+            )
+            if td.id:
+                entry["id"] = td.id
+            if td.name:
+                entry["name"] = td.name
+            entry["args"] += td.arguments_delta
+            if i < len(chunks) - 1:
+                saw_midstream_delta = True
+    tail = p.finish()
+    for td in tail.tool_call_deltas:
+        deltas_by_idx[td.index]["args"] += td.arguments_delta
+
+    assert saw_midstream_delta is True
+    assert len(p.tool_calls) == 1
+    assert deltas_by_idx[0]["name"] == "write"
+    expected = {
+        "path": "js/game.js",
+        "content": 'const title = "Pinball";\n<h1>Score</h1>\nconsole.log(title);\n',
+    }
+    assert json.loads(deltas_by_idx[0]["args"]) == expected
+    assert json.loads(p.tool_calls[0].arguments) == expected
+
+    # 2. Mixed string + integer/array params + multiple <function> blocks + missing </parameter>
+    p2 = OutputStreamParser(
+        parse_tools=True,
+        tool_schemas=tools,
+        stream_xml_tool_calls=True,
+    )
+    stream2 = (
+        "<tool_call>\n"
+        "<function=read>\n"
+        "<parameter=path>a.js\n"
+        "<parameter=offset>\n42\n</parameter>\n"
+        "</function>\n"
+        "<function=edit>\n"
+        "<parameter=path>\na.js\n</parameter>\n"
+        '<parameter=edits>\n[{"oldText": "x", "newText": "y"}]\n</parameter>\n'
+        "</function>\n"
+        "</tool_call>"
+    )
+    rebuilt: dict[int, dict[str, str]] = {}
+    # Feed 3 chars at a time to stress tag/newline boundary splitting
+    for pos in range(0, len(stream2), 3):
+        d = p2.feed(stream2[pos : pos + 3])
+        for td in d.tool_call_deltas:
+            e = rebuilt.setdefault(td.index, {"name": "", "args": ""})
+            if td.name:
+                e["name"] = td.name
+            e["args"] += td.arguments_delta
+    for td in p2.finish().tool_call_deltas:
+        rebuilt[td.index]["args"] += td.arguments_delta
+
+    assert len(p2.tool_calls) == 2
+    assert rebuilt[0]["name"] == "read"
+    assert json.loads(rebuilt[0]["args"]) == {"path": "a.js", "offset": 42}
+    assert rebuilt[1]["name"] == "edit"
+    assert json.loads(rebuilt[1]["args"]) == {
+        "path": "a.js",
+        "edits": [{"oldText": "x", "newText": "y"}],
+    }
+
+    # 3. Hybrid JSON inside <function=read> and unterminated <tool_call> at EOF
+    p3 = OutputStreamParser(
+        parse_tools=True,
+        tool_schemas=tools,
+        stream_xml_tool_calls=True,
+    )
+    acc3: dict[int, str] = {}
+    for ch in (
+        '<tool_call>\n<function=read>\n{"path": "m.py"}\n</function>\n</tool_call>',
+        "<tool_call><function=write><parameter=path>cut.js</parameter><parameter=content>const a = 1;",
+    ):
+        for td in p3.feed(ch).tool_call_deltas:
+            acc3[td.index] = acc3.get(td.index, "") + td.arguments_delta
+    for td in p3.finish().tool_call_deltas:
+        acc3[td.index] = acc3.get(td.index, "") + td.arguments_delta
+    assert json.loads(acc3[0]) == {"path": "m.py"}
+    assert json.loads(acc3[1]) == {"path": "cut.js", "content": "const a = 1;"}
+
+
+def test_chat_completions_streaming_incremental_xml_tool_calls_and_parallel_limit():
+    fake = MockStreamingRKLLMLib(
+        responses=[
+            [
+                b"<tool_call>\n<function=write>\n",
+                b"<parameter=path>\njs/game.js\n</parameter>\n",
+                b"<parameter=content>\nconst x = 1;\n",
+                b"const y = 2;\n</parameter>\n",
+                b"</function>\n",
+                b"<function=write>\n<parameter=path>extra.js</parameter><parameter=content>hi</parameter></function>\n",
+                b"</tool_call>",
+            ]
+        ]
+    )
+    cfg = ServerConfig(
+        model_path="/models/Qwen3.5-4B.rkllm",
+        model_name="Qwen/Qwen3.5-4B",
+    )
+    engine = RKLLMServerEngine(cfg, rkllm_lib=fake)
+
+    async def scenario(app):
+        status, _, body = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-4B",
+                "messages": [{"role": "user", "content": "Write game.js"}],
+                "stream": True,
+                "parallel_tool_calls": False,
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "write",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "path": {"type": "string"},
+                                    "content": {"type": "string"},
+                                },
+                            },
+                        },
+                    }
+                ],
+            },
+        )
+        assert status == 200
+        lines = [
+            line
+            for line in body.decode("utf-8").splitlines()
+            if line.startswith("data: ")
+        ]
+        assert lines[-1] == "data: [DONE]"
+        events = [json.loads(line[len("data: ") :]) for line in lines[:-1]]
+        tc_deltas = [
+            tc
+            for ev in events
+            if ev["choices"]
+            for tc in ev["choices"][0]["delta"].get("tool_calls", [])
+        ]
+        # Streamed across multiple incremental chunks, and parallel_tool_calls=False drops index >= 1
+        assert len(tc_deltas) > 2
+        assert {tc["index"] for tc in tc_deltas} == {0}
+        assert tc_deltas[0]["id"].startswith("call_")
+        assert tc_deltas[0]["function"]["name"] == "write"
+        assembled_args = "".join(
+            tc["function"].get("arguments", "") for tc in tc_deltas
+        )
+        assert json.loads(assembled_args) == {
+            "path": "js/game.js",
+            "content": "const x = 1;\nconst y = 2;",
+        }
+        assert events[-1]["choices"][0]["finish_reason"] == "tool_calls"
+
+    run_with_engine(engine, scenario)
+
+
+def test_streaming_sse_keepalives_and_bounded_prefill_header_wait(monkeypatch):
+    import rkllm.server as server_mod
+
+    monkeypatch.setattr(server_mod, "SSE_PREFILL_HEADER_WAIT_SECONDS", 0.04)
+    monkeypatch.setattr(server_mod, "SSE_KEEPALIVE_INTERVAL_SECONDS", 0.03)
+
+    # 1. Slow prefill / generation emits `: keepalive` comments and still delivers full stream
+    slow_fake = MockStreamingRKLLMLib(
+        responses=[[b"hello ", b"world"], [b"completed text"]],
+        chunk_delay=0.10,
+    )
+    engine = RKLLMServerEngine(
+        ServerConfig(
+            model_path="/models/Qwen3.5-4B.rkllm",
+            model_name="Qwen/Qwen3.5-4B",
+        ),
+        rkllm_lib=slow_fake,
+    )
+
+    async def scenario(app):
+        s1, headers1, b1 = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-4B",
+                "messages": [{"role": "user", "content": "Slow prefill"}],
+                "stream": True,
+            },
+        )
+        assert s1 == 200
+        assert "text/event-stream" in headers1["content-type"]
+        raw1 = b1.decode("utf-8")
+        assert ": keepalive" in raw1
+        data_lines = [
+            line[len("data: ") :]
+            for line in raw1.splitlines()
+            if line.startswith("data: ")
+        ]
+        assert data_lines[-1] == "[DONE]"
+        evs = [json.loads(line) for line in data_lines[:-1]]
+        content = "".join(
+            ev["choices"][0]["delta"].get("content", "") for ev in evs if ev["choices"]
+        )
+        assert content == "hello world"
+        assert evs[-1]["choices"][0]["finish_reason"] == "stop"
+
+        # /v1/completions streaming also emits keepalives on slow prefill
+        s2, _, b2 = await asgi_request(
+            app,
+            "POST",
+            "/v1/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-4B",
+                "prompt": "Slow completion",
+                "stream": True,
+            },
+        )
+        assert s2 == 200
+        raw2 = b2.decode("utf-8")
+        assert ": keepalive" in raw2
+        assert "completed text" in raw2
+
+    run_with_engine(engine, scenario)
+
+    # 2. Late prefill error AFTER SSE headers were committed emits SSE error frame without [DONE]
+    late_err_fake = MockStreamingRKLLMLib(error_on_run=True)
+    orig_run = late_err_fake.rkllm_run._impl
+
+    def delayed_err_run(*args, **kwargs):
+        import time as _time
+
+        _time.sleep(0.10)
+        return orig_run(*args, **kwargs)
+
+    late_err_fake.rkllm_run._impl = delayed_err_run
+    late_engine = RKLLMServerEngine(
+        ServerConfig(
+            model_path="/models/Qwen3.5-4B.rkllm",
+            model_name="Qwen/Qwen3.5-4B",
+        ),
+        rkllm_lib=late_err_fake,
+    )
+
+    async def err_scenario(app):
+        st, _, body = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-4B",
+                "messages": [{"role": "user", "content": "Boom later"}],
+                "stream": True,
+            },
+        )
+        assert st == 200
+        raw = body.decode("utf-8")
+        assert ": keepalive" in raw
+        assert "data: [DONE]" not in raw
+        evs = [
+            json.loads(line[len("data: ") :])
+            for line in raw.splitlines()
+            if line.startswith("data: ")
+        ]
+        assert any("error" in ev for ev in evs)
+        assert not any(ev.get("choices") for ev in evs)
+
+    run_with_engine(late_engine, err_scenario)
+
+
+def test_thinking_aware_sampling_and_auto_checkpoint():
+    # 1. Qwen3.5 auto-enables checkpointing when checkpoint=None, and applies
+    #    thinking_* sampling overrides only when enable_thinking=True
+    qwen_fake = MockStreamingRKLLMLib(
+        responses=[[b"code"], [b"thought</think>\nanswer"], [b"custom"]]
+    )
+    qwen_engine = RKLLMServerEngine(
+        ServerConfig(
+            model_path="/models/Qwen3.5-4B.rkllm",
+            model_name="Qwen/Qwen3.5-4B",
+            temperature=0.4,
+            presence_penalty=0.0,
+            thinking_temperature=0.75,
+            thinking_top_p=0.9,
+            thinking_top_k=40,
+            thinking_presence_penalty=1.5,
+        ),
+        rkllm_lib=qwen_fake,
+    )
+
+    async def qwen_scenario(app):
+        s_h, _, b_h = await asgi_request(app, "GET", "/health")
+        assert s_h == 200
+        assert json.loads(b_h)["checkpoint"] is True
+
+        # Thinking off -> uses base coding sampling (presence_penalty=0.0, temp=0.4)
+        s1, _, _ = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-4B",
+                "messages": [{"role": "user", "content": "Write css"}],
+                "enable_thinking": False,
+            },
+        )
+        assert s1 == 200
+        assert qwen_fake.runs[0]["has_checkpoint"] is True
+        assert qwen_fake.runs[0]["temperature"] == pytest.approx(0.4)
+        assert qwen_fake.runs[0]["presence_penalty"] == pytest.approx(0.0)
+        assert qwen_fake.runs[0]["top_k"] == 20
+
+        # Thinking on -> switches to thinking_* sampling overrides automatically
+        s2, _, _ = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-4B",
+                "messages": [{"role": "user", "content": "Reason"}],
+                "enable_thinking": True,
+            },
+        )
+        assert s2 == 200
+        assert qwen_fake.runs[1]["temperature"] == pytest.approx(0.75)
+        assert qwen_fake.runs[1]["top_p"] == pytest.approx(0.9)
+        assert qwen_fake.runs[1]["top_k"] == 40
+        assert qwen_fake.runs[1]["presence_penalty"] == pytest.approx(1.5)
+
+        # Explicit per-request sampling still overrides thinking_* defaults
+        s3, _, _ = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-4B",
+                "messages": [{"role": "user", "content": "Override"}],
+                "enable_thinking": True,
+                "temperature": 0.2,
+                "presence_penalty": 0.25,
+            },
+        )
+        assert s3 == 200
+        assert qwen_fake.runs[2]["temperature"] == pytest.approx(0.2)
+        assert qwen_fake.runs[2]["presence_penalty"] == pytest.approx(0.25)
+
+    run_with_engine(qwen_engine, qwen_scenario)
+
+    # 2. Non-Qwen3.5 models (e.g. Gemma 4) keep checkpoint=False by default
+    gemma_fake = MockStreamingRKLLMLib(responses=[[b"hi"]])
+    gemma_engine = RKLLMServerEngine(
+        ServerConfig(
+            model_path="/models/gemma-4-12b.rkllm",
+            model_name="google/gemma-4-12B-it",
+        ),
+        rkllm_lib=gemma_fake,
+    )
+
+    async def gemma_scenario(app):
+        s_h, _, b_h = await asgi_request(app, "GET", "/health")
+        assert s_h == 200
+        assert json.loads(b_h)["checkpoint"] is False
+
+    run_with_engine(gemma_engine, gemma_scenario)
+
+
 def test_serve_cli_help_does_not_require_librkllmrt():
     runner = CliRunner()
     res = runner.invoke(cli, ["serve", "--help"], env={"COLUMNS": "140"})
@@ -1558,6 +1989,8 @@ def test_serve_cli_help_does_not_require_librkllmrt():
     assert "--prefix-cache" in res.output
     assert "--checkpoint" in res.output
     assert "--checkpoint-start-pos" in res.output
+    assert "--thinking-presence-penalty" in res.output
+    assert "--thinking-temperature" in res.output
     assert "--auto-prompt-cache" in res.output
     assert "--prompt-cache-dir" in res.output
     assert "--max-context-len" in res.output
