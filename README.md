@@ -1,6 +1,6 @@
 # rkllm-cli
 
-CLI, OpenAI-compatible HTTP server, and local-first Elm PWA for Rockchip RKLLM Runtime v2.0.0 (`aarch64-linux`, e.g. RK3588 / Jolla Mind2).
+CLI, OpenAI-compatible HTTP server, live NPU monitor, and local-first web UI for Rockchip RKLLM Runtime v2.0.0 on `aarch64-linux` devices (such as RK3588 / Jolla Mind2).
 
 ## Commands
 
@@ -70,7 +70,7 @@ rkllm repl ./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
   --perf
 ```
 
-Or run directly via Nix on `aarch64-linux` (automatically wraps `LIBRKLLMRT_PATH` and `RKLLM_WEBUI_DIR`):
+Or run directly via Nix on `aarch64-linux` (bundles the RKLLM/RKNN runtimes and built-in web UI automatically):
 
 ```bash
 nix run github:datakurre/rkllm-cli -- repl ./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm --max-context-len 8192
@@ -86,7 +86,7 @@ Useful REPL options and commands:
 
 ### OpenAI-Compatible Server (`rkllm serve`)
 
-Serves `/v1/models`, `/v1/chat/completions` (streaming SSE, reasoning, tool calling), `/v1/completions`, `/v1/kv_cache/clear`, `/health`, and the built-in Elm PWA at `/` behind a strict single-worker FIFO queue so concurrent client requests never collide on the RK3588 NPU.
+Serves `/v1/models`, `/v1/chat/completions` (streaming SSE, reasoning, tool calling), `/v1/completions`, `/v1/kv_cache/clear`, `/health`, and the built-in web UI at `/` behind a strict single-worker FIFO queue so concurrent client requests never collide on the RK3588 NPU.
 
 ```bash
 rkllm serve ./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
@@ -117,10 +117,10 @@ Key options:
 - `--checkpoint / --no-checkpoint` — enables RKLLM v2.0.0 in-memory prefix checkpointing (recommended for Qwen3.5 / linear-attention models). When disabled, the KV cache is cleared between independent requests.
 - `--thinking / --no-thinking` — default thinking mode (can be overridden per request via `enable_thinking`, `chat_template_kwargs.enable_thinking`, or `reasoning_effort`).
 - `--api-key` (or `RKLLM_API_KEY`) — optional Bearer token required on `/v1/*`.
-- `--webui / --no-webui` & `--webui-dir` (or `RKLLM_WEBUI_DIR`) — serves the built-in Elm PWA at `/` (pre-wired automatically in the Nix `rkllm-cli` package).
-- `--web-fetch / --no-web-fetch` — enables the SSRF-hardened `POST /v1/tools/fetch` endpoint for the WebUI's `web_fetch` tool.
-- `--pyodide-cache / --no-pyodide-cache`, `--pyodide-cache-dir` (`RKLLM_PYODIDE_CACHE_DIR`), `--pyodide-max-cache-mb` — SHA-256 verified pull-through cache at `/vendor/pyodide/*` for browser Python WASM analysis.
-- `--vision-model` (`RKLLM_VISION_MODEL`), `--vision-core-num`, `--vision-keep-loaded / --no-vision-keep-loaded`, `--image-start`, `--image-end`, `--image-content` — optional matching `.rknn` vision encoder for multimodal photo/image input (automatically sets `base_domain_id=1` on RK3588 and enables OpenAI `image_url` data URIs + the WebUI **+ Photo** camera button).
+- `--webui / --no-webui` & `--webui-dir` (or `RKLLM_WEBUI_DIR`) — serves the built-in web UI at `/` (pre-wired automatically in the Nix `rkllm-cli` package).
+- `--web-fetch / --no-web-fetch` — enables the SSRF-hardened `POST /v1/tools/fetch` endpoint for the web UI's `web_fetch` tool.
+- `--pyodide-cache / --no-pyodide-cache`, `--pyodide-cache-dir` (`RKLLM_PYODIDE_CACHE_DIR`), `--pyodide-max-cache-mb` — SHA-256 verified pull-through cache at `/vendor/pyodide/*` for in-browser Python analysis.
+- `--vision-model` (`RKLLM_VISION_MODEL`), `--vision-core-num`, `--vision-keep-loaded / --no-vision-keep-loaded`, `--image-start`, `--image-end`, `--image-content` — optional matching `.rknn` vision encoder for multimodal photo/image input (enables OpenAI `image_url` base64 data URIs and the web UI **+ Photo** camera button).
 
 #### Configuration file & dynamic model switching (`--config`)
 
@@ -169,37 +169,19 @@ rkllm serve --config ./rkllm.toml --model-name Qwen/Qwen3.5-4B
 
 Because RK3588 shares unified RAM with the NPU, only one model is resident at a time: switching unloads the current `.rkllm` (and `.rknn` vision encoder) under the FIFO NPU lock before loading the requested model.
 
-### Built-in Elm PWA Web UI (`webui/`)
+### Built-in Web UI (PWA)
 
-`rkllm-cli` includes a local-first Progressive Web App written in Elm 0.19.2 (`webui/src/Main.elm`) and packaged reproducibly with Nix (`pkgs/webui.nix`):
+`rkllm serve` includes a local-first Progressive Web App served at `/` (pre-bundled in the Nix `rkllm-cli` package, or point `--webui-dir` at a built bundle):
 
-- **Zero backend state or telemetry:** conversations, system prompt, and settings stay in browser `localStorage`.
-- **Full streaming & reasoning support:** streams SSE tokens from `/v1/chat/completions`, renders collapsible thinking/reasoning blocks and fenced code blocks with copy buttons, supports aborting generation mid-stream, and shows token/speed stats.
+- **Private & local-first:** conversations, system prompt, API key, and settings stay in your browser's `localStorage` with zero backend state or telemetry.
+- **Streaming, reasoning & model switching:** streams responses in real time, renders collapsible thinking/reasoning blocks and fenced code blocks with copy buttons, supports stopping generation mid-stream, displays token/speed stats, and lets you switch configured models from the topbar.
 - **Safe everyday tools (opt-in toggles in the composer):**
-  - **Web Fetch (`web_fetch`):** runs server-side via `POST /v1/tools/fetch` with strict SSRF protection (ports 80/443 only, `ip.is_global` + IPv4-mapped IPv6 unwrap blocking loopback, LAN, and Tailscale `100.64.0.0/10` / `fc00::/7`, DNS-pinned sockets with TLS hostname verification, manual redirect re-validation, 1.5 MB cap, HTML→Markdown extraction) and click-to-approve URL confirmation in the UI for model-generated URLs.
-  - **JS WASM (`run_js`):** QuickJS-WASM bundled via Nix (`/vendor/quickjs/*`, ~540 KB total) executing in a null-origin `<iframe sandbox="allow-scripts">` (`CSP: connect-src 'none'`) + Web Worker with 32 MB memory cap and 10s timeout—0 MB Mind2 RAM.
-  - **Python WASM (`run_python`):** Pyodide 314.0.8 executed inside the same null-origin browser sandbox, backed by Mind2's SHA-256 verified `/vendor/pyodide/*` pull-through cache (`numpy`, `pandas`, inline `matplotlib` charts).
-  - **Local document & file attachments (`+ File`):** attach **PDF** (`.pdf`), **Office** (`.docx`, `.pptx`, `.xlsx`, `.xls`, `.odt`, `.ods`, `.odp` up to 15 MB), and `.csv`/`.json`/`.txt`/log/code files (up to 2 MB) in browser memory—parsed inside the null-origin sandbox via Nix-bundled `fflate` + `txml` + `unpdf` (`/vendor/docs/docs-parser.js`) and exposed via built-in `read_document` / `search_document` tools (plus `FILES[filename]` and raw binary `/files/<filename>` in Python WASM for `pandas.read_excel(..., engine="calamine")`).
-  - **Multimodal camera & photo input (`+ Photo`):** automatically enabled when `rkllm serve` is started with `--vision-model <encoder.rknn>`—supports taking a photo on mobile, picking images, or pasting from clipboard (resized client-side and sent as base64 `image_url` to RKNN + `RKLLM_INPUT_MULTIMODAL`).
-- **Mobile PWA ready:** includes `manifest.webmanifest`, `icon.svg`, and an offline-shell service worker (`sw.js`) that caches static/QuickJS assets while bypassing `/v1/*` and `/health` so SSE streams are never buffered.
-
-Build the Elm PWA standalone with Nix (works on both `x86_64-linux` and `aarch64-linux`):
-
-```bash
-nix build .#webui
-rkllm serve ./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm --webui-dir ./result
-```
-
-When running the packaged `aarch64-linux` flake output (`nix run github:datakurre/rkllm-cli -- serve ...`), `RKLLM_WEBUI_DIR` is wrapped automatically.
-
-To regenerate Nix Elm dependency metadata after editing `webui/elm.json`:
-
-```bash
-cd webui
-elm2nix convert > elm-srcs.nix
-nixfmt elm-srcs.nix
-elm2nix snapshot
-```
+  - **Web Fetch:** fetches public HTTP/HTTPS pages via your server with strict SSRF protection (blocks loopback, LAN, and Tailscale addresses, enforces a 1.5 MB size limit, extracts readable Markdown) and asks for click-to-approve confirmation before fetching model-generated URLs.
+  - **JS WASM:** runs JavaScript inside an isolated, network-free browser sandbox (32 MB memory cap, 10s timeout) with zero Mind2 RAM overhead.
+  - **Python WASM:** runs Python (`numpy`, `pandas`, inline `matplotlib` charts) inside the same isolated browser sandbox using packages cached and SHA-256 verified by your server (no direct third-party CDN requests from your browser).
+  - **Local document & file attachments (`+ File`):** attach **PDF** (`.pdf`), **Office** (`.docx`, `.pptx`, `.xlsx`, `.xls`, `.odt`, `.ods`, `.odp` up to 15 MB), and `.csv`/`.json`/`.txt`/log/code files (up to 2 MB) directly in browser memory so the model can search, read sections/sheets/slides/pages, or analyze them in JS/Python.
+  - **Multimodal camera & photo input (`+ Photo`):** automatically enabled when a matching `.rknn` vision encoder is configured—take a photo on mobile, pick images, or paste from the clipboard.
+- **Installable mobile PWA:** install to your phone or desktop home screen over Tailscale Serve HTTPS; offline shell caching never interferes with live streaming or authenticated API calls.
 
 ### Live Monitor Dashboard (`rkllm top`)
 
@@ -294,7 +276,7 @@ Clients then connect to `http://<MIND2_TAILSCALE_IP>:8080/v1` (note: browser PWA
 
 ### 3. Optional: Run as a systemd service
 
-To keep `rkllm serve` running in the background across reboots (adjust paths and `User` as needed; the Nix-built `rkllm` binary already sets default `LIBRKLLMRT_PATH` and `RKLLM_WEBUI_DIR`):
+To keep `rkllm serve` running in the background across reboots (adjust paths and `User` as needed; the Nix-built `rkllm` binary already bundles the runtime libraries and built-in web UI):
 
 ```ini
 # /etc/systemd/system/rkllm-serve.service
@@ -339,7 +321,7 @@ sudo journalctl -u rkllm-serve -f
 
 If you did not pass `--api-key` / `RKLLM_API_KEY`, use a placeholder API key such as `-` in clients that require a non-empty key field.
 
-#### Built-in Elm PWA (Mobile & Desktop Browser)
+#### Built-in Web UI (Mobile & Desktop Browser)
 
 1. Connect your phone or laptop to the same Tailscale tailnet.
 2. Open `https://mind2.<your-tailnet>.ts.net/` in Safari, Chrome, or Firefox.
@@ -474,19 +456,3 @@ opencode -m mind2/google/gemma-4-E4B-it
    - **API Key:** `-` (or your `RKLLM_API_KEY`)
    - **Model ID:** `Qwen/Qwen3.5-9B` (must match `/v1/models`)
 3. Because RK3588 prompt prefill on long contexts can take several seconds and concurrent requests are queued FIFO on the NPU, configure a generous HTTP timeout (180–300s) if your client exposes one.
-
----
-
-## Development & Testing
-
-Run the Python unit/integration test suite (uses an in-memory mock `librkllmrt.so`, so it runs on `x86_64-linux` without RK3588 hardware):
-
-```bash
-pytest -v
-```
-
-Build the Elm PWA with Nix:
-
-```bash
-nix build .#webui -L
-```

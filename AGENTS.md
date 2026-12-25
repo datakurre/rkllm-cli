@@ -1,6 +1,141 @@
 # AGENTS.md
 
-Workspace instructions and `agent-sandbox` configuration for `rkllm-cli`.
+Agent-driven development guide, architecture reference, verification rules, and `agent-sandbox` configuration for `rkllm-cli`.
+
+> Human usage, deployment, and client setup live in `README.md`. This file is strictly for agents developing, testing, building, and verifying the codebase.
+
+## Project Overview
+
+`rkllm-cli` is a Python 3.12 CLI, OpenAI-compatible HTTP server, live NPU monitor, and local-first Elm PWA for **Rockchip RKLLM Runtime v2.0.0** targeting `aarch64-linux` RK3588 devices (such as Jolla Mind2).
+
+- **CLI entry point (`rkllm` → `rkllm.cli:main`)** provides three subcommands:
+  - `rkllm repl`: interactive terminal chat over `.rkllm` models (local file or Hugging Face repo).
+  - `rkllm serve`: OpenAI-compatible FastAPI/Uvicorn server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/models/select`, `/v1/kv_cache/clear`, `/v1/tools/fetch`, `/health`) plus the built-in Elm PWA at `/`.
+  - `rkllm top`: live terminal dashboard for RAM/Swap, CPU, 3-core RK3588 NPU load/clock/governor, SoC thermals, `rkllm` process RSS/HWM, and `/health`.
+- **Cross-platform development**: runtime deployment targets `aarch64-linux` with `librkllmrt.so` and `librknnrt.so`, while development, Python tests (using in-memory `ctypes` mocks), and Elm WebUI builds (`nix build .#webui`) run directly on `x86_64-linux` without NPU hardware.
+
+## Repository Layout
+
+```text
+src/rkllm/
+  cli.py            # Typer CLI (repl, serve, top), CLI/config merge, HF model resolution
+  types.py          # RKLLM Runtime v2.0.0 ctypes structs, enums, callbacks, CDLL loader
+  RKLLM.py          # Safe Python wrapper over librkllmrt.so (lifecycle, run, KV cache, LoRA)
+  vision.py         # RKNN v2.0.0 ctypes wrapper (librknnrt.so), image preprocessing, LRU cache
+  chat.py           # Chat templates (chatml, gemma4, hf, runtime) & OutputStreamParser
+  config.py         # TOML/JSON multi-model serve config loader (ModelProfile, ServeFileConfig)
+  server.py         # RKLLMServerEngine (FIFO NPU lock, model switching) & FastAPI app/routes
+  web_fetch.py      # SSRF-hardened HTTP(S) fetcher + HTML-to-Markdown extractor
+  pyodide_cache.py  # SHA-256 verified /vendor/pyodide/* pull-through disk cache
+  monitor.py        # rkllm top collectors (/proc, /sys/kernel/debug/rknpu, devfreq, thermal)
+webui/
+  src/Main.elm      # Elm 0.19.2 PWA (state, UI, tool-call loop, localStorage persistence)
+  index.html        # App shell, CSS, Elm JS port bridge, SSE client, sandbox/file/photo glue
+  sandbox.html      # Null-origin iframe hosting QuickJS, Pyodide, and document parser Web Workers
+  quickjs-entry.mjs # esbuild entry bundling quickjs-emscripten-core + sync WASM loader
+  docs-entry.mjs    # esbuild entry bundling fflate + txml + unpdf (PDF & Office XML parsers)
+  sw.js             # Offline-shell service worker (bypasses /v1/*, /health, Authorization)
+  elm.json, elm-srcs.nix, registry.dat  # Elm dependencies and Nix lock metadata
+pkgs/
+  webui.nix         # Reproducible Nix build of Elm PWA + QuickJS/Docs bundles + pyodide-lock.json
+  librkllmrt.nix    # Pinned RKLLM Runtime v2.0.0 aarch64 shared library
+  librknnrt.nix     # Pinned RKNN Runtime v2.0.0 aarch64 shared library
+tests/
+  test_rkllm_v2.py  # RKLLM ctypes struct layout, wrapper, CPU affinity, REPL callbacks
+  test_server.py    # Chat templates, stream/tool parser, OpenAI endpoints, FIFO lock, abort
+  test_config.py    # TOML/JSON config parsing, validation, dynamic model switching
+  test_tools.py     # SSRF web_fetch, Pyodide SHA-256 cache, sandbox CSP, RKNN vision encoder
+  test_monitor.py   # /proc and /sys parsers and rkllm top dashboard rendering
+flake.nix           # Flake outputs: webui (x86_64 + aarch64), rkllm-cli (aarch64 wrapped binary)
+devenv.nix          # Dev shell combining uv2nix editable venv + airockchip libs + nixfmt hook
+pyproject.toml      # Python 3.12 dependencies, hatchling build, isort config
+overrides.nix       # uv2nix package build overrides (torch/cuda/hatchling/transformers)
+```
+
+## Architecture
+
+### 1. Native Runtime Layer (`types.py`, `RKLLM.py`, `vision.py`)
+
+- **RKLLM (`librkllmrt.so`)**: loaded lazily via `LIBRKLLMRT_PATH` (default `/lib/librkllmrt.so`). `RKLLM` configures `argtypes`/`restype`, resolves `max_new_tokens <= 0` to `max_context_len`, maps `enabled_cpus_order` to both CPU order array and bitmask, and keeps all Python/ctypes buffers alive for the duration of `rkllm_run` / `rkllm_run_async`.
+- **RKNN Vision (`librknnrt.so`)**: loaded lazily via `LIBRKNNRT_PATH` (default `/lib/librknnrt.so`). `RKNNImageEncoder` decodes only base64 `data:image/(jpeg|png|webp|gif)` URIs (blocking remote URLs and SVG), applies EXIF orientation, pads to square (`expand2square`, gray `(127, 127, 127)`), resizes bilinearly to the encoder's RGB NHWC uint8 input shape, runs NPU inference, interleaves DeepStack multi-output float32 tensors in token order, and caches embeddings in a SHA-256 LRU cache (default 8 entries). Supports `--no-vision-keep-loaded` to load/unload on demand.
+- **RK3588 NPU domain isolation**: when a profile includes a `.rknn` vision encoder, `RKLLMServerEngine` automatically sets `base_domain_id = 1` (unless overridden in config) so RKLLM and RKNN do not collide on NPU domain 0.
+
+### 2. Chat Templating & Streaming Output Parser (`chat.py`)
+
+- **Templates**: `resolve_chat_template()` maps `auto` → `hf` (if a HF tokenizer is provided), `gemma4` (Gemma 4 model names), `chatml` (Qwen models except Qwen3-ASR), or `runtime` (RKLLM built-in wrapper). For `chatml` and `gemma4`, the server calls `model.set_chat_template("", "", "")` at load time so RKLLM does not double-wrap pre-formatted multi-turn prompts.
+- **Tool formatting**: Qwen3.5 on `chatml` uses XML tool formatting (`<tool_call><function=...><parameter=...>`) placed *before* the user system prompt; other models use JSON inside `<tool_call>...</tool_call>`. `runtime` delegates to `rkllm_set_function_tools` and resets it in a `finally` block.
+- **Multimodal placeholders**: `extract_message_parts()` converts OpenAI `image_url` / `input_image` parts to `<image>` placeholders and sanitizes literal `<image>` strings in user text so placeholder count always matches the encoded image batch. Default vision tags are `<|vision_start|>`/`<|vision_end|>`/`<|image_pad|>` (Qwen) and `<|image>`/`<image|>`/`<|image|>` (Gemma 4).
+- **Incremental parsing (`OutputStreamParser`)**: separates streamed chunks into `reasoning_content` (`<think>`, `<|thought|>`, `<|channel>thought`), `content`, `tool_calls`, and `stop` sequences while holding back partial tag prefixes across chunk boundaries. `parse_tool_calls()` handles JSON objects/arrays with bracket/trailing-comma repair for quantized models, XML `<function=...><parameter=...>`, and hybrid XML/JSON fallbacks.
+
+### 3. Server Engine, Concurrency & Model Switching (`server.py`, `config.py`)
+
+- **Strict FIFO NPU serialization**: `RKLLMServerEngine` guards the single active NPU handle behind an `asyncio.Lock` (`acquire_slot()`) and executes blocking C calls on a single-worker `ThreadPoolExecutor(max_workers=1)`. Concurrent HTTP requests queue cleanly without colliding on the NPU.
+- **Streaming & cancellation invariant**: the C result callback pushes UTF-8-assembled `("text", ...)` / `("error", ...)` / `("done", stats)` events into an `asyncio.Queue` via `loop.call_soon_threadsafe`. On client disconnect or stop-sequence match, `engine.abort_current()` invokes `rkllm_abort()`. The `finally` block *always* runs `await asyncio.shield(future)` before releasing `self._lock` so the NPU worker thread has fully exited before the next queued request begins.
+- **KV cache & checkpointing**: every HTTP request runs statelessly (`keep_history=False`). With `--checkpoint`, RKLLM v2.0.0 in-memory prefix checkpointing reuses shared prefixes (recommended for Qwen3.5 / linear-attention models); without it, `clear_kv_cache(keep_system_prompt=False)` runs before each generation (or `load_prompt_cache` if configured).
+- **Dynamic model switching**: `--config <rkllm.toml|json>` defines `[server]`, `[defaults]`, and `[models.<id>]` (or `[[models]]`). Relative file paths resolve against the config file's parent directory, and explicit CLI flags override `[server]` keys. Because RK3588 shares unified RAM with the NPU, only one model stays resident: switching (via `POST /v1/models/select` or requesting another configured `"model"` ID on `/v1/chat/completions` or `/v1/completions`) acquires the FIFO lock, destroys the active `.rkllm` + `.rknn` encoder, and loads the target profile.
+- **Security boundaries**:
+  - Optional Bearer token (`--api-key` / `RKLLM_API_KEY`, constant-time `hmac.compare_digest`) enforced on `/v1/*` and `/vendor/pyodide/*`.
+  - `verify_same_origin` rejects `Sec-Fetch-Site: cross-site`, `Origin: null`, and cross-origin `Origin` headers on `/v1/models/select`, `/v1/tools/fetch`, and `/vendor/pyodide/*`.
+  - Strict `Content-Security-Policy` headers are served on `/` (`index.html`) and `/sandbox.html`.
+
+### 4. Server-Side Tools & Asset Caching (`web_fetch.py`, `pyodide_cache.py`)
+
+- **`web_fetch.py` (`POST /v1/tools/fetch`)**: blocks non-HTTP(S) schemes, embedded credentials, ports other than 80/443, internal hostnames/suffixes (`localhost`, `.local`, `.internal`, `.ts.net`, cloud metadata), and any resolved non-global IP (unwrapping IPv4-mapped IPv6 and explicitly blocking Tailscale CGNAT `100.64.0.0/10` and ULA `fd7a:115c:a1e0::/48`). Connects via DNS-pinned sockets with TLS SNI hostname verification, re-validates every redirect hop (max 4), enforces a total wall-clock deadline and 1.5 MB wire/decompressed gzip cap, extracts HTML to Markdown, and wraps output in `<untrusted_web_content url="...">` (escaping closing tags).
+- **`pyodide_cache.py` (`/vendor/pyodide/{filename}`)**: pull-through disk cache for pinned Pyodide `314.0.8`. Every core asset is checked against hardcoded `PYODIDE_CORE_SHA256`, and every wheel is checked against the verified `pyodide-lock.json` manifest (preferring the Nix-bundled lockfile in `webui/vendor/pyodide/`). Uses per-file locks, atomic temp-file renames, and mtime-based eviction under `--pyodide-max-cache-mb` (default 500 MiB, preserving core files).
+
+### 5. Elm PWA & Null-Origin WASM Sandbox (`webui/`, `pkgs/webui.nix`)
+
+- **Elm ↔ JS architecture**: `webui/src/Main.elm` owns UI state, settings, `localStorage` persistence, multi-round tool orchestration (`maxToolRounds = 5`), and click-to-approve URL confirmation cards for `web_fetch`. Side effects (SSE fetch/abort, tool execution, file/photo pickers, clipboard, transcript export, sandbox messaging) cross explicit Elm ports wired in `webui/index.html`.
+- **Null-origin sandbox (`webui/sandbox.html`)**: loaded in `<iframe sandbox="allow-scripts">` with `CSP: default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src blob:; connect-src 'none'; frame-ancestors 'self';`. Spawns three isolated Blob-URL Web Workers on demand:
+  - **QuickJS-WASM (`run_js`)**: assets fetched by the host page from `/vendor/quickjs/*` and transferred once; 32 MB memory cap, 512 KB stack, 10s interrupt timeout + watchdog worker termination, read-only `globalThis.FILES`.
+  - **Pyodide (`run_python`)**: overrides `self.fetch` inside the worker to accept only `https://pyodide.local/<safe-filename>` and proxies missing wheels through `postMessage` to the host page's same-origin `/vendor/pyodide/*` endpoint (capped at 64 asset requests per job, zero third-party CDN traffic from the browser). Mounts text and raw binary attachments under `/files/<name>`, runs with `MPLBACKEND=Agg`, and sanitizes up to 4 inline `data:image/png;base64,...` figures.
+  - **Document parser (`parse-doc`)**: uses Nix-bundled `fflate` + `txml` + `unpdf` (`/vendor/docs/docs-parser.js`) with zip-entry/size caps (500 entries, 25 MB uncompressed XML) to extract structured sections/sheets/slides/pages from PDF, DOCX, PPTX, XLSX, ODT, ODS, and ODP in browser memory. Exposed to the model via `read_document` and `search_document` (plus raw binary `/files/<name>` for `.xls`/`.xlsx` in Python WASM).
+- **Photos (`+ Photo`)**: enabled when `/health` reports `vision: true`; supports camera/file picker and clipboard paste, client-side resize (max 896px JPEG), and sends base64 `image_url` data URIs.
+- **Service Worker (`webui/sw.js`)**: caches core shell + QuickJS/docs assets, serves versioned `.whl` files cache-first, uses network-first for other same-origin GETs, and strictly bypasses `/v1/*`, `/health`, and requests with `Authorization`.
+
+## Agent Development Workflow & Invariants
+
+### Verification Gates
+
+Run the relevant checks before completing any change:
+
+- **Python changes (`src/rkllm/`, `tests/`)**: run the full mocked test suite on `x86_64-linux` (no RK3588 hardware required):
+  ```sh
+  devenv shell -- pytest -v
+  # or, if already inside the dev venv:
+  pytest -v
+  ```
+- **WebUI changes (`webui/`, `pkgs/webui.nix`)**: verify the reproducible Nix build compiles Elm (`--optimize`) and bundles QuickJS + Docs parsers cleanly:
+  ```sh
+  nix build .#webui -L
+  ```
+- **Full `aarch64-linux` package build** (wires `LIBRKLLMRT_PATH`, `LIBRKNNRT_PATH`, and `RKLLM_WEBUI_DIR` via `makeWrapper`):
+  ```sh
+  nix build .#rkllm-cli -L
+  ```
+- **Formatting**:
+  - Python: `black` and `isort` (single-line alphabetical imports with `from_first = true` and `no_sections = true` — see `[tool.isort]` in `pyproject.toml`).
+  - Nix: `nixfmt` (also configured as a `treefmt` git hook in `devenv.nix`).
+
+### Cross-File Sync Points
+
+When modifying one side of these boundaries, update all coupled files together:
+
+- **Adding/changing `rkllm serve` options**: update `src/rkllm/cli.py`, `src/rkllm/config.py` (`ModelProfile` / `ServeFileConfig`), `src/rkllm/server.py` (`ServerConfig`, `_profile_from_server_config`, `_apply_profile_metadata`), and tests (`tests/test_config.py`, `tests/test_server.py`, `tests/test_tools.py`).
+- **Changing `/health` or capability flags**: keep `server.py` (`_health_payload`), `webui/src/Main.elm` (health decoder & UI toggles), and `src/rkllm/monitor.py` in sync.
+- **Changing Elm ports or sandbox messages**: keep `webui/src/Main.elm` (`port` declarations), `webui/index.html` (JS port bridge), and `webui/sandbox.html` (`postMessage` handlers) in sync.
+- **Adding/renaming WebUI static or vendor assets**: update `pkgs/webui.nix`, `server.py` static/vendor routes, and bump `CACHE_NAME` in `webui/sw.js`.
+- **Editing `webui/elm.json`**: regenerate Nix Elm lock metadata:
+  ```sh
+  cd webui && elm2nix convert > elm-srcs.nix && nixfmt elm-srcs.nix && elm2nix snapshot
+  ```
+- **Updating Pyodide version**: keep `pyodideLockJson` in `pkgs/webui.nix` and `PYODIDE_VERSION` / `PYODIDE_CORE_SHA256` in `src/rkllm/pyodide_cache.py` in sync.
+
+### Non-Negotiable Engineering Invariants
+
+- **Lazy native library loading**: never load `librkllmrt.so` or `librknnrt.so` at import time or during CLI `--help`. Always keep `rkllm_lib=` / `rknn_lib=` dependency injection working so all tests run on `x86_64-linux` with in-memory `ctypes` mocks.
+- **NPU lock & cancellation safety**: in `server.py`, never release `self._lock` while the NPU worker thread is still running; always `await asyncio.shield(future)` in `finally` after calling `engine.abort_current()`.
+- **Security boundaries**: never weaken SSRF checks/DNS pinning in `web_fetch.py`, `verify_same_origin` in `server.py`, `data:image/*`-only decoding in `vision.py`, the null-origin `connect-src 'none'` CSP on `sandbox.html`, or `sw.js` bypassing `/v1/*`, `/health`, and `Authorization`.
 
 ## Sandbox Network Policy
 
@@ -52,10 +187,10 @@ When verifying a live `rkllm serve` WebUI over CDP (`http://127.0.0.1:9222`):
   - `[rkllm-webui] stream start` / `stream done` / `stream aborted` / `stream error`
   - `[rkllm-webui] tool start` / `tool done` / `web_fetch rejected/failed`
   - `[rkllm-webui] quickjs assets loaded` / `pyodide core loaded` / `pyodide asset fetched`
-  - `[rkllm-sandbox] ready` / `run-js start|done|timeout` / `run-python start|done|timeout`
+  - `[rkllm-sandbox] ready` / `run-js start|done|timeout` / `run-python start|done|timeout` / `parse-doc start|done|timeout`
 - Verify:
-  1. `GET /health` shows `webui: true`, `web_fetch: true`, `quickjs: true`, `pyodide: true`.
+  1. `GET /health` shows `webui: true`, `web_fetch: true`, `quickjs: true`, `pyodide: true`, `docs: true` (and `vision: true` when `--vision-model` is active).
   2. `GET /sandbox.html` serves `Content-Security-Policy` containing `default-src 'none'` and `connect-src 'none'`.
-  3. Attaching a local CSV/JSON file + enabling **JS WASM** executes `run_js` cleanly inside the null-origin iframe with `typeof fetch === "undefined"`.
+  3. Attaching a local CSV/JSON/Office/PDF file + enabling **JS WASM** executes `run_js` cleanly inside the null-origin iframe with `typeof fetch === "undefined"`.
   4. Enabling **Web Fetch** triggers the click-to-approve URL card for model-generated URLs and blocks SSRF targets (`127.0.0.1`, `100.64.0.1`) with HTTP 403.
   5. Enabling **Python WASM** loads Pyodide core/wheels exclusively via same-origin `/vendor/pyodide/*` (zero third-party CDN requests from the browser).
