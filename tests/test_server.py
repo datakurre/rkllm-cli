@@ -789,6 +789,7 @@ def test_chat_completions_non_streaming_thinking_and_parallel_tool_limit():
     cfg = ServerConfig(
         model_path="/models/Qwen3.5-9B-w4a8.rkllm",
         model_name="Qwen/Qwen3.5-9B",
+        prefix_cache=False,
         checkpoint=False,
     )
     engine = RKLLMServerEngine(cfg, rkllm_lib=fake)
@@ -831,6 +832,8 @@ def test_chat_completions_non_streaming_thinking_and_parallel_tool_limit():
             choice["message"]["tool_calls"][0]["function"]["arguments"]
         ) == {"path": "x.py"}
         assert data["usage"]["prompt_tokens"] >= 20
+        assert "prompt_tokens_details" in data["usage"]
+        assert isinstance(data["usage"]["prompt_tokens_details"]["cached_tokens"], int)
         assert data["usage"]["completion_tokens"] >= 3
 
         assert fake.cleared_kv == [0]
@@ -1547,12 +1550,16 @@ def test_health_token_stats_live_last_and_totals():
 
 def test_serve_cli_help_does_not_require_librkllmrt():
     runner = CliRunner()
-    res = runner.invoke(cli, ["serve", "--help"])
+    res = runner.invoke(cli, ["serve", "--help"], env={"COLUMNS": "140"})
     assert res.exit_code == 0
     assert "--host" in res.output
     assert "--port" in res.output
     assert "--chat-template" in res.output
+    assert "--prefix-cache" in res.output
     assert "--checkpoint" in res.output
+    assert "--checkpoint-start-pos" in res.output
+    assert "--auto-prompt-cache" in res.output
+    assert "--prompt-cache-dir" in res.output
     assert "--max-context-len" in res.output
     assert "--api-key" in res.output
     assert "--webui-dir" in res.output

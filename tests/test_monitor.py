@@ -173,6 +173,16 @@ def test_render_dashboard_token_stats_and_adaptive_polling(tmp_path):
     assert "Totals  14 reqs (1 abort)  in 18,420 tok  out 4,190 tok" in out
     assert "avg 88.2 / 11.9 tok/s" in out
 
+    # Cached tokens displayed in Last, Totals, and Server line
+    snap.server_health["prefix_cache"] = True
+    snap.server_health["prompt_cache"] = {"entries": 3}
+    snap.server_health["stats"]["last"]["cached_tokens"] = 768
+    snap.server_health["stats"]["totals"]["cached_tokens"] = 12300
+    out_cached = render_dashboard(snap, interval=1.0, color=False)
+    assert "cache=3" in out_cached
+    assert "Last    in 1,024 tok (768 cached, 92.4 tok/s, 11.1s)" in out_cached
+    assert "in 18,420 tok (12,300 cached, 67%)" in out_cached
+
     # Idle with no requests yet
     snap.server_health = {
         "status": "ok",

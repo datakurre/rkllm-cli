@@ -9,7 +9,6 @@ import os
 import sys
 import typer
 
-
 cli = typer.Typer(help="RKLLM Runtime v2.0.0 CLI")
 
 
@@ -196,6 +195,12 @@ def repl(
             help="Enable in-memory prefix checkpointing (for linear-attention models with --no-keep-history).",
         ),
     ] = False,
+    checkpoint_start_pos: Annotated[
+        int,
+        typer.Option(
+            help="Token start offset for prefix checkpoints (aligned to 128)."
+        ),
+    ] = 0,
     checkpoint_interval: Annotated[
         int,
         typer.Option(help="Token interval for prefix checkpoints (multiple of 128)."),
@@ -203,7 +208,14 @@ def repl(
     checkpoint_max_count: Annotated[
         int,
         typer.Option(help="Maximum number of in-memory prefix checkpoints to keep."),
-    ] = 2,
+    ] = 4,
+    checkpoint_tail_overwrite: Annotated[
+        bool,
+        typer.Option(
+            "--checkpoint-tail-overwrite/--no-checkpoint-tail-overwrite",
+            help="Roll the last checkpoint slot forward when all slots are full.",
+        ),
+    ] = True,
     use_hf_tokenizer: Annotated[
         bool,
         typer.Option(
@@ -243,10 +255,10 @@ def repl(
     checkpoint_params = None
     if checkpoint:
         checkpoint_params = RKLLMCheckpointParam(
-            checkpoint_start_pos=0,
-            checkpoint_interval=checkpoint_interval,
+            checkpoint_start_pos=max(0, checkpoint_start_pos),
+            checkpoint_interval=max(128, checkpoint_interval),
             max_checkpoint_count=checkpoint_max_count,
-            checkpoint_tail_overwrite=True,
+            checkpoint_tail_overwrite=checkpoint_tail_overwrite,
         )
 
     callback, response_chunks = make_stream_callback(show_perf=perf)
@@ -419,6 +431,13 @@ def serve(
             help="Default thinking mode for models that support it (can be overridden per request).",
         ),
     ] = False,
+    prefix_cache: Annotated[
+        bool,
+        typer.Option(
+            "--prefix-cache/--no-prefix-cache",
+            help="Preserve in-memory KV cache between text requests for automatic prefix reuse.",
+        ),
+    ] = True,
     checkpoint: Annotated[
         bool,
         typer.Option(
@@ -426,6 +445,12 @@ def serve(
             help="Enable v2.0.0 in-memory prefix checkpointing (recommended for Qwen3.5 / linear-attention models).",
         ),
     ] = False,
+    checkpoint_start_pos: Annotated[
+        int,
+        typer.Option(
+            help="Token start offset for prefix checkpoints (aligned to 128)."
+        ),
+    ] = 0,
     checkpoint_interval: Annotated[
         int,
         typer.Option(help="Token interval for prefix checkpoints (multiple of 128)."),
@@ -433,15 +458,51 @@ def serve(
     checkpoint_max_count: Annotated[
         int,
         typer.Option(help="Maximum number of in-memory prefix checkpoints to keep."),
-    ] = 2,
+    ] = 4,
+    checkpoint_tail_overwrite: Annotated[
+        bool,
+        typer.Option(
+            "--checkpoint-tail-overwrite/--no-checkpoint-tail-overwrite",
+            help="Roll the last checkpoint slot forward when all slots are full.",
+        ),
+    ] = True,
     lora_model_path: Annotated[
         str | None,
         typer.Option(help="Optional path to a LoRA adapter file."),
     ] = None,
     prompt_cache_path: Annotated[
         str | None,
-        typer.Option(help="Optional path to a saved prompt cache file to reuse."),
+        typer.Option(
+            help="Optional path to a static saved prompt cache file to reuse."
+        ),
     ] = None,
+    auto_prompt_cache: Annotated[
+        bool,
+        typer.Option(
+            "--auto-prompt-cache/--no-auto-prompt-cache",
+            envvar="RKLLM_AUTO_PROMPT_CACHE",
+            help="Automatically save and reuse matching prompt prefixes in the managed disk cache directory.",
+        ),
+    ] = True,
+    prompt_cache_dir: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_PROMPT_CACHE_DIR",
+            help="Directory for managed disk prompt caches (defaults to ~/.cache/rkllm/prompt_cache).",
+        ),
+    ] = None,
+    prompt_cache_max_mb: Annotated[
+        int,
+        typer.Option(
+            help="Maximum disk quota (MiB) for the managed prompt cache directory.",
+        ),
+    ] = 1024,
+    prompt_cache_min_chars: Annotated[
+        int,
+        typer.Option(
+            help="Minimum prompt character length before auto-saving a disk prompt cache.",
+        ),
+    ] = 1024,
     vision_model: Annotated[
         str | None,
         typer.Option(
@@ -641,6 +702,31 @@ def serve(
             )
             else file_cfg.pyodide_max_cache_mb
         )
+        eff_auto_prompt_cache = (
+            auto_prompt_cache
+            if (_from_cli("auto_prompt_cache") or file_cfg.auto_prompt_cache is None)
+            else file_cfg.auto_prompt_cache
+        )
+        eff_prompt_cache_dir = (
+            prompt_cache_dir
+            if (_from_cli("prompt_cache_dir") or file_cfg.prompt_cache_dir is None)
+            else file_cfg.prompt_cache_dir
+        )
+        eff_prompt_cache_max_mb = (
+            prompt_cache_max_mb
+            if (
+                _from_cli("prompt_cache_max_mb") or file_cfg.prompt_cache_max_mb is None
+            )
+            else file_cfg.prompt_cache_max_mb
+        )
+        eff_prompt_cache_min_chars = (
+            prompt_cache_min_chars
+            if (
+                _from_cli("prompt_cache_min_chars")
+                or file_cfg.prompt_cache_min_chars is None
+            )
+            else file_cfg.prompt_cache_min_chars
+        )
         eff_perf = (
             perf if (_from_cli("perf") or file_cfg.perf is None) else file_cfg.perf
         )
@@ -680,11 +766,18 @@ def serve(
             embed_flash=selected_profile.embed_flash,
             enabled_cpus_order=selected_profile.enabled_cpus_order,
             enable_thinking=selected_profile.enable_thinking,
+            prefix_cache=selected_profile.prefix_cache,
             checkpoint=selected_profile.checkpoint,
+            checkpoint_start_pos=selected_profile.checkpoint_start_pos,
             checkpoint_interval=selected_profile.checkpoint_interval,
             checkpoint_max_count=selected_profile.checkpoint_max_count,
+            checkpoint_tail_overwrite=selected_profile.checkpoint_tail_overwrite,
             lora_model_path=selected_profile.lora_model_path,
             prompt_cache_path=selected_profile.prompt_cache_path,
+            auto_prompt_cache=eff_auto_prompt_cache,
+            prompt_cache_dir=eff_prompt_cache_dir,
+            prompt_cache_max_mb=eff_prompt_cache_max_mb,
+            prompt_cache_min_chars=eff_prompt_cache_min_chars,
             vision_model_path=selected_profile.vision_model_path,
             vision_core_num=selected_profile.vision_core_num,
             vision_keep_loaded=selected_profile.vision_keep_loaded,
@@ -741,11 +834,18 @@ def serve(
         embed_flash=1 if embed_flash else 0,
         enabled_cpus_order=enabled_cpus_order,
         enable_thinking=thinking,
+        prefix_cache=prefix_cache,
         checkpoint=checkpoint,
+        checkpoint_start_pos=checkpoint_start_pos,
         checkpoint_interval=checkpoint_interval,
         checkpoint_max_count=checkpoint_max_count,
+        checkpoint_tail_overwrite=checkpoint_tail_overwrite,
         lora_model_path=lora_model_path,
         prompt_cache_path=prompt_cache_path,
+        auto_prompt_cache=auto_prompt_cache,
+        prompt_cache_dir=prompt_cache_dir,
+        prompt_cache_max_mb=prompt_cache_max_mb,
+        prompt_cache_min_chars=prompt_cache_min_chars,
         vision_model_path=vision_model,
         vision_core_num=vision_core_num,
         vision_keep_loaded=vision_keep_loaded,
@@ -806,6 +906,640 @@ def top(
         health_interval=health_interval,
         once=once,
     )
+
+
+cache_cli = typer.Typer(
+    help="Build, inspect, and manage RKLLM disk prompt caches.",
+    no_args_is_help=True,
+)
+cli.add_typer(cache_cli, name="cache")
+
+
+def _fmt_cache_bytes(num_bytes: int) -> str:
+    if num_bytes >= 1024 * 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024 * 1024):.2f} GiB"
+    if num_bytes >= 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} MiB"
+    if num_bytes >= 1024:
+        return f"{num_bytes / 1024:.1f} KiB"
+    return f"{num_bytes} B"
+
+
+def build_prompt_cache_file(
+    *,
+    model_path: str,
+    model_name: str,
+    chat_template: str = "auto",
+    tokenizer: str | None = None,
+    max_context_len: int = 8192,
+    embed_flash: int = 1,
+    enabled_cpus_order: list[int] | None = None,
+    enable_thinking: bool = False,
+    lora_model_path: str | None = None,
+    prompt: str | None = None,
+    system: str | None = None,
+    messages: list[dict] | None = None,
+    tools: list[dict] | None = None,
+    add_generation_prompt: bool = False,
+    output_path: str | None = None,
+    cache_dir: str | None = None,
+    max_cache_mb: int = 1024,
+    label: str | None = None,
+    prompt_cache_key: str | None = None,
+    pinned: bool = True,
+    rkllm_lib=None,
+) -> dict:
+    """Prefill a prompt prefix with RKLLM and write a standalone or managed `.bin` cache."""
+    from rkllm.chat import prepare_prompt_prefix
+    from rkllm.chat import resolve_chat_template
+    from rkllm.prompt_cache import compute_model_cache_key
+    from rkllm.prompt_cache import PromptCacheManager
+
+    hf_tokenizer = None
+    if tokenizer:
+        from transformers import AutoTokenizer
+
+        hf_tokenizer = AutoTokenizer.from_pretrained(tokenizer, trust_remote_code=True)
+
+    model_hint = f"{model_name} {model_path}"
+    resolved_tpl = resolve_chat_template(
+        chat_template,
+        model_hint,
+        has_hf_tokenizer=(hf_tokenizer is not None),
+    )
+    prepared = prepare_prompt_prefix(
+        prompt=prompt,
+        system=system,
+        messages=messages,
+        template=resolved_tpl,
+        model_name=model_hint,
+        enable_thinking=enable_thinking,
+        tools=tools,
+        hf_tokenizer=hf_tokenizer,
+        add_generation_prompt=add_generation_prompt,
+    )
+
+    manager: PromptCacheManager | None = None
+    if output_path:
+        final_out = Path(os.path.expanduser(output_path)).resolve()
+        final_out.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = final_out.parent / f".{final_out.name}.{os.getpid()}.tmp"
+    else:
+        if not isinstance(prepared.prompt_or_tokens, str):
+            raise ValueError(
+                "Managed cache entries require a string chat template (use --output for pre-tokenized HF prompts)."
+            )
+        manager = PromptCacheManager(
+            cache_dir=cache_dir,
+            max_cache_bytes=max(1, max_cache_mb) * 1024 * 1024,
+        )
+        temp_path = manager.make_temp_save_path()
+        if temp_path is None:
+            raise RuntimeError(
+                f"Prompt cache directory '{manager.cache_dir}' is not writable."
+            )
+        final_out = None
+
+    prefill_tokens = 0
+    prefill_time_ms = 0.0
+    sampled_tokens = 0
+    run_error: str | None = None
+
+    def on_result(result, userdata, state) -> int:
+        nonlocal prefill_tokens, prefill_time_ms, sampled_tokens, run_error
+        if state == LLMCallState.RKLLM_RUN_ERROR:
+            run_error = "RKLLM prompt-cache prefill failed"
+            return 0
+        if state == LLMCallState.RKLLM_RUN_FINISH and bool(result):
+            perf = result.contents.perf
+            prefill_tokens = int(perf.prefill_tokens)
+            prefill_time_ms = float(perf.prefill_time_ms)
+            return 0
+        if state in (
+            LLMCallState.RKLLM_RUN_NORMAL,
+            LLMCallState.RKLLM_RUN_WAITING,
+        ) and bool(result):
+            if result.contents.token_id >= 0:
+                sampled_tokens += 1
+        return 0
+
+    with RKLLM(
+        model_path,
+        lora_model_path=lora_model_path,
+        callback=LLMResultCallback(on_result),
+        max_context_len=max_context_len,
+        max_new_tokens=1,
+        embed_flash=embed_flash,
+        enabled_cpus_order=enabled_cpus_order,
+        rkllm_lib=rkllm_lib,
+    ) as rkllm_model:
+        if resolved_tpl in ("chatml", "gemma4"):
+            rkllm_model.set_chat_template("", "", "")
+        tools_configured = False
+        try:
+            if prepared.runtime_tools_json is not None:
+                rkllm_model.set_function_tools(
+                    prepared.system_prompt,
+                    prepared.runtime_tools_json,
+                    "tool_response",
+                )
+                tools_configured = True
+            rkllm_model.run(
+                prepared.prompt_or_tokens,
+                role=prepared.role,
+                enable_thinking=enable_thinking,
+                keep_history=False,
+                max_new_tokens=1,
+                save_prompt_cache_path=str(temp_path),
+            )
+            kv_sizes = rkllm_model.get_kv_cache_size()
+            cache_pos = kv_sizes[0] if kv_sizes else 0
+        finally:
+            if tools_configured:
+                try:
+                    rkllm_model.set_function_tools("", "[]", "tool_response")
+                except Exception:
+                    pass
+
+    if run_error is not None:
+        temp_path.unlink(missing_ok=True)
+        raise RuntimeError(run_error)
+
+    prompt_tokens = (
+        max(prefill_tokens, cache_pos - max(0, sampled_tokens - 1))
+        if cache_pos > 0
+        else prefill_tokens
+    )
+
+    if final_out is not None:
+        if not temp_path.is_file() or temp_path.stat().st_size <= 0:
+            temp_path.unlink(missing_ok=True)
+            raise RuntimeError(
+                "RKLLM did not produce a prompt cache file for this prefix "
+                "(linear-attention models require at least 128 tokens)."
+            )
+        os.replace(temp_path, final_out)
+        return {
+            "status": "saved",
+            "path": str(final_out),
+            "size_bytes": final_out.stat().st_size,
+            "model": model_name,
+            "chat_template": resolved_tpl,
+            "prefill_tokens": prefill_tokens,
+            "prompt_tokens": prompt_tokens,
+            "prefill_time_ms": round(prefill_time_ms, 1),
+        }
+
+    assert manager is not None
+    assert isinstance(prepared.prompt_or_tokens, str)
+    model_key = compute_model_cache_key(
+        model_path=model_path,
+        model_name=model_name,
+        chat_template=resolved_tpl,
+        max_context_len=max_context_len,
+        lora_model_path=lora_model_path,
+    )
+    entry = manager.commit_saved_file(
+        temp_path,
+        model_key=model_key,
+        model_name=model_name,
+        chat_template=resolved_tpl,
+        max_context_len=max_context_len,
+        prompt=prepared.prompt_or_tokens,
+        label=label,
+        prompt_cache_key=prompt_cache_key,
+        pinned=pinned,
+        prompt_tokens=prompt_tokens,
+    )
+    if entry is None:
+        raise RuntimeError(
+            "RKLLM did not produce a prompt cache file for this prefix "
+            "(linear-attention models require at least 128 tokens)."
+        )
+    return {
+        "status": "saved",
+        "entry": entry.to_public_dict(manager.cache_dir),
+        "prefill_tokens": prefill_tokens,
+        "prompt_tokens": prompt_tokens,
+        "prefill_time_ms": round(prefill_time_ms, 1),
+    }
+
+
+@cache_cli.command(name="save", no_args_is_help=True)
+def cache_save(
+    model: Annotated[
+        str | None,
+        typer.Argument(
+            help="Local path to a .rkllm file or Hugging Face repo ID (omit when using --config)."
+        ),
+    ] = None,
+    config: Annotated[
+        str | None,
+        typer.Option(
+            "-c",
+            "--config",
+            envvar="RKLLM_CONFIG",
+            help="TOML/JSON serve config file to load model settings from.",
+        ),
+    ] = None,
+    model_name: Annotated[
+        str | None,
+        typer.Option(
+            help="Model ID (selects entry from --config or sets cache metadata)."
+        ),
+    ] = None,
+    model_file: Annotated[
+        str | None,
+        typer.Option(help="Specific .rkllm filename when loading from Hugging Face."),
+    ] = None,
+    output: Annotated[
+        str | None,
+        typer.Option(
+            "-o",
+            "--output",
+            help="Write standalone prompt cache file to this path instead of the managed cache directory.",
+        ),
+    ] = None,
+    cache_dir: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_PROMPT_CACHE_DIR",
+            help="Managed prompt cache directory (defaults to ~/.cache/rkllm/prompt_cache).",
+        ),
+    ] = None,
+    prompt: Annotated[
+        str | None,
+        typer.Option(help="Raw prompt prefix text to cache."),
+    ] = None,
+    prompt_file: Annotated[
+        str | None,
+        typer.Option(help="Path to a text file containing a raw prompt prefix."),
+    ] = None,
+    system: Annotated[
+        str | None,
+        typer.Option(
+            help="System prompt text to format with the model's chat template."
+        ),
+    ] = None,
+    system_file: Annotated[
+        str | None,
+        typer.Option(help="Path to a text file containing a system prompt."),
+    ] = None,
+    messages_file: Annotated[
+        str | None,
+        typer.Option(help="Path to a JSON file containing an OpenAI messages array."),
+    ] = None,
+    tools_file: Annotated[
+        str | None,
+        typer.Option(help="Path to a JSON file containing an OpenAI tools array."),
+    ] = None,
+    add_generation_prompt: Annotated[
+        bool,
+        typer.Option(
+            "--add-generation-prompt/--no-add-generation-prompt",
+            help="Append the assistant turn prefix when formatting chat messages.",
+        ),
+    ] = False,
+    label: Annotated[
+        str | None,
+        typer.Option(
+            help="Optional human-readable label for this managed cache entry."
+        ),
+    ] = None,
+    prompt_cache_key: Annotated[
+        str | None,
+        typer.Option(
+            help="Optional prompt_cache_key tag for this managed cache entry."
+        ),
+    ] = None,
+    pinned: Annotated[
+        bool,
+        typer.Option(
+            "--pinned/--no-pinned",
+            help="Pin the managed cache entry so LRU eviction preserves it.",
+        ),
+    ] = True,
+    chat_template: Annotated[
+        str,
+        typer.Option(help="Prompt template: auto, chatml, gemma4, hf, or runtime."),
+    ] = "auto",
+    tokenizer: Annotated[
+        str | None,
+        typer.Option(help="Optional Hugging Face tokenizer repo/directory."),
+    ] = None,
+    max_context_len: Annotated[
+        int,
+        typer.Option(help="Runtime KV context length limit."),
+    ] = 8192,
+    cpu_order: Annotated[
+        str | None,
+        typer.Option(help="Comma-separated logical CPU IDs in worker order."),
+    ] = None,
+    embed_flash: Annotated[
+        bool,
+        typer.Option("--embed-flash/--no-embed-flash"),
+    ] = True,
+    thinking: Annotated[
+        bool,
+        typer.Option("--thinking/--no-thinking"),
+    ] = False,
+    lora_model_path: Annotated[
+        str | None,
+        typer.Option(help="Optional path to a LoRA adapter file."),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Print machine-readable JSON output."),
+    ] = False,
+):
+    """Prefill a prompt or system+tools prefix and save it to a `.bin` prompt cache."""
+    from rkllm.config import ConfigError
+    from rkllm.config import load_serve_config
+    import json
+
+    raw_prompt = prompt
+    if prompt_file:
+        raw_prompt = Path(os.path.expanduser(prompt_file)).read_text(encoding="utf-8")
+    raw_system = system
+    if system_file:
+        raw_system = Path(os.path.expanduser(system_file)).read_text(encoding="utf-8")
+    messages = None
+    if messages_file:
+        parsed_msgs = json.loads(
+            Path(os.path.expanduser(messages_file)).read_text(encoding="utf-8")
+        )
+        if not isinstance(parsed_msgs, list):
+            raise typer.BadParameter("--messages-file must contain a JSON array.")
+        messages = parsed_msgs
+    tools = None
+    if tools_file:
+        parsed_tools = json.loads(
+            Path(os.path.expanduser(tools_file)).read_text(encoding="utf-8")
+        )
+        if not isinstance(parsed_tools, list):
+            raise typer.BadParameter("--tools-file must contain a JSON array.")
+        tools = parsed_tools
+
+    eff_cache_dir = cache_dir
+    eff_max_cache_mb = 1024
+    if config:
+        try:
+            file_cfg = load_serve_config(config)
+        except ConfigError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        selected_name = model_name or model or file_cfg.default_model
+        assert selected_name is not None
+        if selected_name not in file_cfg.models:
+            raise typer.BadParameter(
+                f"Model '{selected_name}' not found in '{config}'. "
+                f"Available: {', '.join(file_cfg.models.keys())}"
+            )
+        prof = file_cfg.models[selected_name]
+        resolved_path, _ = resolve_model_path(
+            prof.model_path, model_file=prof.model_file
+        )
+        eff_model_name = selected_name
+        eff_tpl = prof.chat_template
+        eff_tok = prof.tokenizer
+        eff_ctx = prof.max_context_len
+        eff_embed = prof.embed_flash
+        eff_cpus = prof.enabled_cpus_order
+        eff_thinking = prof.enable_thinking
+        eff_lora = prof.lora_model_path
+        if eff_cache_dir is None:
+            eff_cache_dir = file_cfg.prompt_cache_dir
+        if file_cfg.prompt_cache_max_mb is not None:
+            eff_max_cache_mb = file_cfg.prompt_cache_max_mb
+    else:
+        if not model:
+            raise typer.BadParameter(
+                "Provide a MODEL path/repo or pass --config <rkllm.toml>."
+            )
+        resolved_path, is_local = resolve_model_path(model, model_file=model_file)
+        eff_model_name = model_name or derive_model_name(model, resolved_path, is_local)
+        eff_tpl = chat_template
+        eff_tok = tokenizer
+        eff_ctx = max_context_len
+        eff_embed = 1 if embed_flash else 0
+        eff_cpus = parse_cpu_order(cpu_order)
+        eff_thinking = thinking
+        eff_lora = lora_model_path
+
+    try:
+        result = build_prompt_cache_file(
+            model_path=resolved_path,
+            model_name=eff_model_name,
+            chat_template=eff_tpl,
+            tokenizer=eff_tok,
+            max_context_len=eff_ctx,
+            embed_flash=eff_embed,
+            enabled_cpus_order=eff_cpus,
+            enable_thinking=eff_thinking,
+            lora_model_path=eff_lora,
+            prompt=raw_prompt,
+            system=raw_system,
+            messages=messages,
+            tools=tools,
+            add_generation_prompt=add_generation_prompt,
+            output_path=output,
+            cache_dir=eff_cache_dir,
+            max_cache_mb=eff_max_cache_mb,
+            label=label,
+            prompt_cache_key=prompt_cache_key,
+            pinned=pinned,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+    if json_output:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+
+    if "entry" in result:
+        entry = result["entry"]
+        print(
+            f"Saved prompt cache {entry['cache_id'][:12]} "
+            f"({_fmt_cache_bytes(entry['size_bytes'])}, "
+            f"{result['prompt_tokens']} tok, {result['prefill_time_ms']:.1f} ms)"
+        )
+        print(f"  path:  {entry['path']}")
+        print(f"  model: {entry['model_name']} ({entry['chat_template']})")
+        if entry.get("label"):
+            print(f"  label: {entry['label']}")
+    else:
+        print(
+            f"Saved prompt cache to {result['path']} "
+            f"({_fmt_cache_bytes(result['size_bytes'])}, "
+            f"{result['prompt_tokens']} tok, {result['prefill_time_ms']:.1f} ms)"
+        )
+
+
+@cache_cli.command(name="list")
+def cache_list(
+    cache_dir: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_PROMPT_CACHE_DIR",
+            help="Managed prompt cache directory (defaults to ~/.cache/rkllm/prompt_cache).",
+        ),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option(help="Filter entries by model ID."),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Print machine-readable JSON output."),
+    ] = False,
+):
+    """List cached prompt prefixes stored in the managed disk cache."""
+    from rkllm.prompt_cache import PromptCacheManager
+    import json
+
+    mgr = PromptCacheManager(cache_dir=cache_dir)
+    entries = mgr.list_entries(model_name=model)
+    summary = mgr.stats_summary()
+
+    if json_output:
+        print(
+            json.dumps(
+                {
+                    "summary": summary,
+                    "entries": [e.to_public_dict(mgr.cache_dir) for e in entries],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+
+    print(
+        f"Prompt cache: {mgr.cache_dir} "
+        f"({len(entries)} entries, {_fmt_cache_bytes(summary['size_bytes'])})"
+    )
+    if not entries:
+        print("  (empty)")
+        return
+    for e in entries:
+        flags = "pinned" if e.pinned else "auto"
+        tag = f" label={e.label}" if e.label else ""
+        key_tag = f" key={e.prompt_cache_key}" if e.prompt_cache_key else ""
+        print(
+            f"  {e.cache_id[:12]}  [{flags:<6}]  {_fmt_cache_bytes(e.size_bytes):>9}  "
+            f"hits={e.hits:<3}  chars={e.prefix_chars:<6}  {e.model_name}{tag}{key_tag}"
+        )
+
+
+@cache_cli.command(name="inspect", no_args_is_help=True)
+def cache_inspect(
+    target: Annotated[
+        str,
+        typer.Argument(
+            help="Managed cache ID (or prefix/label) or path to a standalone .bin cache file."
+        ),
+    ],
+    cache_dir: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_PROMPT_CACHE_DIR",
+            help="Managed prompt cache directory (defaults to ~/.cache/rkllm/prompt_cache).",
+        ),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Print machine-readable JSON output."),
+    ] = False,
+):
+    """Inspect metadata for a managed cache entry or standalone `.bin` cache file."""
+    from rkllm.prompt_cache import PromptCacheManager
+    import json
+
+    mgr = PromptCacheManager(cache_dir=cache_dir)
+    entry = mgr.get(target)
+    if entry is not None:
+        info = entry.to_public_dict(mgr.cache_dir)
+        if json_output:
+            print(json.dumps(info, ensure_ascii=False, indent=2))
+            return
+        for k, v in info.items():
+            print(f"{k}: {v}")
+        return
+
+    file_path = Path(os.path.expanduser(target))
+    if file_path.is_file():
+        st = file_path.stat()
+        info = {
+            "path": str(file_path.resolve()),
+            "size_bytes": st.st_size,
+            "mtime": round(st.st_mtime, 3),
+            "managed": False,
+        }
+        if json_output:
+            print(json.dumps(info, ensure_ascii=False, indent=2))
+            return
+        print(f"path: {info['path']}")
+        print(f"size: {_fmt_cache_bytes(st.st_size)} ({st.st_size} bytes)")
+        print("managed: false")
+        return
+
+    raise typer.BadParameter(f"Prompt cache entry or file not found: {target}")
+
+
+@cache_cli.command(name="delete", no_args_is_help=True)
+def cache_delete(
+    cache_id: Annotated[
+        str,
+        typer.Argument(help="Managed cache ID, unambiguous ID prefix, or label."),
+    ],
+    cache_dir: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_PROMPT_CACHE_DIR",
+            help="Managed prompt cache directory (defaults to ~/.cache/rkllm/prompt_cache).",
+        ),
+    ] = None,
+):
+    """Delete a single entry from the managed disk prompt cache."""
+    from rkllm.prompt_cache import PromptCacheManager
+
+    mgr = PromptCacheManager(cache_dir=cache_dir)
+    removed = mgr.remove(cache_id)
+    if removed is None:
+        raise typer.BadParameter(f"Prompt cache entry '{cache_id}' not found.")
+    print(
+        f"Deleted prompt cache {removed.cache_id[:12]} "
+        f"({_fmt_cache_bytes(removed.size_bytes)})"
+    )
+
+
+@cache_cli.command(name="clear")
+def cache_clear(
+    cache_dir: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_PROMPT_CACHE_DIR",
+            help="Managed prompt cache directory (defaults to ~/.cache/rkllm/prompt_cache).",
+        ),
+    ] = None,
+    include_pinned: Annotated[
+        bool,
+        typer.Option(
+            "--all",
+            "--include-pinned",
+            help="Also remove pinned cache entries.",
+        ),
+    ] = False,
+    model: Annotated[
+        str | None,
+        typer.Option(help="Only clear entries belonging to this model ID."),
+    ] = None,
+):
+    """Clear auto-saved (or all with --all) entries from the managed disk prompt cache."""
+    from rkllm.prompt_cache import PromptCacheManager
+
+    mgr = PromptCacheManager(cache_dir=cache_dir)
+    removed = mgr.clear(include_pinned=include_pinned, model_name=model)
+    print(f"Cleared {removed} prompt cache {'entry' if removed == 1 else 'entries'}.")
 
 
 def main():

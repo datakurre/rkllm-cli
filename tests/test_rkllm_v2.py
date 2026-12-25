@@ -185,8 +185,21 @@ def test_rkllm_init_and_cpu_order():
 
     # Exiting context releases handle once; repeated release is a no-op.
     assert len(fake.destroyed_handles) == 1
+    assert fake.released_caches == 0
     model.release()
     assert len(fake.destroyed_handles) == 1
+
+    # When a prompt cache was loaded, release() frees it before rkllm_destroy.
+    fake2 = FakeRKLLMLib()
+    with RKLLM(
+        "/models/qwen3.5-9b.rkllm",
+        prompt_cache_path="/tmp/test.bin",
+        callback=lambda res, ud, state: 0,
+        rkllm_lib=fake2,
+    ):
+        assert fake2.loaded_caches == [b"/tmp/test.bin"]
+    assert fake2.released_caches == 1
+    assert len(fake2.destroyed_handles) == 1
 
 
 def test_rkllm_init_default_max_new_tokens_resolves_to_max_context_len():

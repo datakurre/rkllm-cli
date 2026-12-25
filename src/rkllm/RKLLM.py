@@ -241,6 +241,7 @@ class RKLLM:
             self.load_lora(lora_model_path)
 
         self.prompt_cache_path = None
+        self._prompt_cache_loaded = False
         if prompt_cache_path:
             self.load_prompt_cache(prompt_cache_path)
 
@@ -285,9 +286,11 @@ class RKLLM:
         )
         if ret != 0:
             raise RuntimeError(f"rkllm_load_prompt_cache failed with error code {ret}")
+        self._prompt_cache_loaded = True
 
     def release_prompt_cache(self) -> None:
         ret = self.lib.rkllm_release_prompt_cache(self.handle)
+        self._prompt_cache_loaded = False
         if ret != 0:
             raise RuntimeError(
                 f"rkllm_release_prompt_cache failed with error code {ret}"
@@ -480,4 +483,10 @@ class RKLLM:
         if self.handle:
             handle = self.handle
             self.handle = None
+            if self._prompt_cache_loaded:
+                self._prompt_cache_loaded = False
+                try:
+                    self.lib.rkllm_release_prompt_cache(handle)
+                except Exception:
+                    pass
             self.lib.rkllm_destroy(handle)

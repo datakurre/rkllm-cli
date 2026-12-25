@@ -5,7 +5,6 @@ import json
 import re
 import uuid
 
-
 SUPPORTED_CHAT_TEMPLATES = ("auto", "chatml", "gemma4", "hf", "runtime")
 
 _THINK_OPEN_TAGS = (
@@ -334,6 +333,7 @@ def prepare_chat_prompt(
     tool_choice: Any = None,
     response_format: dict[str, Any] | None = None,
     hf_tokenizer: Any = None,
+    add_generation_prompt: bool = True,
 ) -> PreparedPrompt:
     active_tools = effective_tools_for_choice(tools, tool_choice)
     use_xml_tools = template == "chatml" and is_qwen3_5_model(model_name)
@@ -352,7 +352,7 @@ def prepare_chat_prompt(
         )
         kwargs: dict[str, Any] = {
             "tokenize": True,
-            "add_generation_prompt": True,
+            "add_generation_prompt": add_generation_prompt,
         }
         if active_tools:
             kwargs["tools"] = active_tools
@@ -456,14 +456,15 @@ def prepare_chat_prompt(
             if content:
                 out.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
             i += 1
-        out.append("<|im_start|>assistant\n")
         prefilled_thinking = False
-        if is_qwen3_model(model_name):
-            if enable_thinking:
-                out.append("<think>\n")
-                prefilled_thinking = True
-            else:
-                out.append("<think>\n\n</think>\n\n")
+        if add_generation_prompt:
+            out.append("<|im_start|>assistant\n")
+            if is_qwen3_model(model_name):
+                if enable_thinking:
+                    out.append("<think>\n")
+                    prefilled_thinking = True
+                else:
+                    out.append("<think>\n\n</think>\n\n")
         return PreparedPrompt(
             prompt_or_tokens="".join(out),
             role="user",
@@ -500,7 +501,8 @@ def prepare_chat_prompt(
                 gemma_role = "user"
             if content:
                 out.append(f"<|turn>{gemma_role}\n{content}<turn|>\n")
-        out.append("<|turn>model\n")
+        if add_generation_prompt:
+            out.append("<|turn>model\n")
         return PreparedPrompt(
             prompt_or_tokens="".join(out),
             role="user",
@@ -537,7 +539,11 @@ def prepare_chat_prompt(
             "tool" if dialogue and dialogue[-1].get("role") == "tool" else "user"
         )
     if system_prompt and not runtime_tools_json:
-        prompt_text = f"System: {system_prompt}\n\n{prompt_text}"
+        prompt_text = (
+            f"System: {system_prompt}\n\n{prompt_text}"
+            if prompt_text
+            else f"System: {system_prompt}"
+        )
     return PreparedPrompt(
         prompt_or_tokens=prompt_text,
         role=input_role,
@@ -545,6 +551,53 @@ def prepare_chat_prompt(
         runtime_tools_json=runtime_tools_json,
         images=collected_images,
     )
+
+
+def prepare_prompt_prefix(
+    *,
+    prompt: str | None = None,
+    system: str | None = None,
+    messages: list[dict[str, Any]] | None = None,
+    template: str,
+    model_name: str,
+    enable_thinking: bool = False,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: Any = None,
+    response_format: dict[str, Any] | None = None,
+    hf_tokenizer: Any = None,
+    add_generation_prompt: bool = False,
+) -> PreparedPrompt:
+    """Format a prompt prefix suitable for saving to an RKLLM disk prompt cache."""
+    if prompt is not None:
+        if not prompt:
+            raise ValueError("Prompt prefix must not be empty.")
+        return PreparedPrompt(prompt_or_tokens=prompt, role="user")
+
+    combined: list[dict[str, Any]] = []
+    if system and system.strip():
+        combined.append({"role": "system", "content": system})
+    if messages:
+        combined.extend(messages)
+    if not combined and not tools and not response_format:
+        raise ValueError(
+            "Provide at least one of prompt, system, messages, or tools to build a prompt cache."
+        )
+    prepared = prepare_chat_prompt(
+        combined,
+        template=template,
+        model_name=model_name,
+        enable_thinking=enable_thinking,
+        tools=tools,
+        tool_choice=tool_choice,
+        response_format=response_format,
+        hf_tokenizer=hf_tokenizer,
+        add_generation_prompt=add_generation_prompt,
+    )
+    if isinstance(prepared.prompt_or_tokens, str) and not prepared.prompt_or_tokens:
+        raise ValueError("Rendered prompt prefix is empty.")
+    if isinstance(prepared.prompt_or_tokens, list) and not prepared.prompt_or_tokens:
+        raise ValueError("Rendered prompt token prefix is empty.")
+    return prepared
 
 
 def _normalize_messages_for_hf(

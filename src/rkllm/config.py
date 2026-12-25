@@ -84,9 +84,12 @@ class ModelProfile:
     embed_flash: int = 1
     enabled_cpus_order: list[int] | None = None
     enable_thinking: bool = False
+    prefix_cache: bool = True
     checkpoint: bool = False
+    checkpoint_start_pos: int = 0
     checkpoint_interval: int = 128
-    checkpoint_max_count: int = 2
+    checkpoint_max_count: int = 4
+    checkpoint_tail_overwrite: bool = True
     lora_model_path: str | None = None
     prompt_cache_path: str | None = None
     vision_model_path: str | None = None
@@ -112,6 +115,10 @@ class ServeFileConfig:
     pyodide_cache: bool | None = None
     pyodide_cache_dir: str | None = None
     pyodide_max_cache_mb: int | None = None
+    auto_prompt_cache: bool | None = None
+    prompt_cache_dir: str | None = None
+    prompt_cache_max_mb: int | None = None
+    prompt_cache_min_chars: int | None = None
     perf: bool | None = None
     log_level: str | None = None
     trace_file: str | None = None
@@ -204,12 +211,19 @@ def _parse_model_profile(
         enable_thinking=bool(
             _pick(entry, defaults, "thinking", "enable_thinking", fallback=False)
         ),
+        prefix_cache=bool(_pick(entry, defaults, "prefix_cache", fallback=True)),
         checkpoint=bool(_pick(entry, defaults, "checkpoint", fallback=False)),
+        checkpoint_start_pos=int(
+            _pick(entry, defaults, "checkpoint_start_pos", fallback=0)
+        ),
         checkpoint_interval=int(
             _pick(entry, defaults, "checkpoint_interval", fallback=128)
         ),
         checkpoint_max_count=int(
-            _pick(entry, defaults, "checkpoint_max_count", fallback=2)
+            _pick(entry, defaults, "checkpoint_max_count", fallback=4)
+        ),
+        checkpoint_tail_overwrite=bool(
+            _pick(entry, defaults, "checkpoint_tail_overwrite", fallback=True)
         ),
         lora_model_path=_resolve_path_value(lora_raw, base_dir),
         prompt_cache_path=_resolve_path_value(prompt_cache_raw, base_dir),
@@ -315,6 +329,28 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
         pyodide_max_cache_mb=(
             int(server_sec["pyodide_max_cache_mb"])
             if "pyodide_max_cache_mb" in server_sec
+            else None
+        ),
+        auto_prompt_cache=(
+            bool(server_sec["auto_prompt_cache"])
+            if "auto_prompt_cache" in server_sec
+            else (
+                bool(server_sec["prompt_cache"])
+                if "prompt_cache" in server_sec
+                else None
+            )
+        ),
+        prompt_cache_dir=_resolve_path_value(
+            server_sec.get("prompt_cache_dir"), base_dir
+        ),
+        prompt_cache_max_mb=(
+            int(server_sec["prompt_cache_max_mb"])
+            if "prompt_cache_max_mb" in server_sec
+            else None
+        ),
+        prompt_cache_min_chars=(
+            int(server_sec["prompt_cache_min_chars"])
+            if "prompt_cache_min_chars" in server_sec
             else None
         ),
         perf=bool(server_sec["perf"]) if "perf" in server_sec else None,

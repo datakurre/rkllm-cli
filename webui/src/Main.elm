@@ -135,6 +135,7 @@ type alias AttachedPhoto =
 
 type alias MessageStats =
     { promptTokens : Int
+    , cachedTokens : Int
     , completionTokens : Int
     , elapsedMs : Int
     }
@@ -551,6 +552,7 @@ update msg model =
                                                 m.stats
                                                     |> Maybe.withDefault
                                                         { promptTokens = 0
+                                                        , cachedTokens = 0
                                                         , completionTokens = 0
                                                         , elapsedMs = elapsedMs
                                                         }
@@ -1075,6 +1077,7 @@ launchAssistantStream placeholderId model =
         payload =
             encodeStreamRequest
                 { model = modelName
+                , promptCacheKey = (activeConversation model).id
                 , settings = model.settings
                 , messages = activeMessages
                 , tools = enabledTools
@@ -2543,9 +2546,17 @@ viewStats st =
             else
                 ""
 
+        cachedPart =
+            if st.cachedTokens > 0 then
+                " (" ++ String.fromInt st.cachedTokens ++ " cached)"
+
+            else
+                ""
+
         toksText =
             if st.promptTokens > 0 || st.completionTokens > 0 then
                 String.fromInt st.promptTokens
+                    ++ cachedPart
                     ++ "→"
                     ++ String.fromInt st.completionTokens
                     ++ " tok"
@@ -2999,10 +3010,11 @@ roleDecoder =
 
 statsDecoder : Decoder MessageStats
 statsDecoder =
-    Decode.map3 MessageStats
-        (Decode.field "promptTokens" Decode.int)
-        (Decode.field "completionTokens" Decode.int)
-        (Decode.field "elapsedMs" Decode.int)
+    Decode.succeed MessageStats
+        |> andMap (Decode.field "promptTokens" Decode.int)
+        |> andMap (optionalField "cachedTokens" Decode.int 0)
+        |> andMap (Decode.field "completionTokens" Decode.int)
+        |> andMap (Decode.field "elapsedMs" Decode.int)
 
 
 healthDecoder : Decoder HealthInfo
@@ -3158,6 +3170,7 @@ encodeTranscriptExport fmt model =
                         Just st ->
                             Encode.object
                                 [ ( "promptTokens", Encode.int st.promptTokens )
+                                , ( "cachedTokens", Encode.int st.cachedTokens )
                                 , ( "completionTokens", Encode.int st.completionTokens )
                                 , ( "elapsedMs", Encode.int st.elapsedMs )
                                 ]
@@ -3291,6 +3304,7 @@ encodeMessage m =
                 Just st ->
                     Encode.object
                         [ ( "promptTokens", Encode.int st.promptTokens )
+                        , ( "cachedTokens", Encode.int st.cachedTokens )
                         , ( "completionTokens", Encode.int st.completionTokens )
                         , ( "elapsedMs", Encode.int st.elapsedMs )
                         ]
@@ -3367,6 +3381,7 @@ attachedFilesSummary hasSandbox files =
 
 encodeStreamRequest :
     { model : String
+    , promptCacheKey : String
     , settings : Settings
     , messages : List ChatMessage
     , tools : List Encode.Value
@@ -3490,6 +3505,7 @@ encodeStreamRequest req =
     in
     Encode.object
         [ ( "model", Encode.string req.model )
+        , ( "promptCacheKey", Encode.string req.promptCacheKey )
         , ( "apiKey", Encode.string req.settings.apiKey )
         , ( "temperature", Encode.float temp )
         , ( "maxTokens", Encode.int maxToks )

@@ -83,7 +83,7 @@ Useful REPL options and commands:
 
 ### OpenAI-Compatible Server (`rkllm serve`)
 
-Serves `/v1/models`, `/v1/chat/completions` (streaming SSE, reasoning, tool calling, multimodal vision), `/v1/completions`, `/v1/kv_cache/clear`, `/health`, and the built-in web UI at `/` behind a strict single-worker FIFO queue so concurrent client requests never collide on the RK3588 NPU.
+Serves `/v1/models`, `/v1/chat/completions` (streaming SSE, reasoning, tool calling, multimodal vision, prompt caching), `/v1/completions`, `/v1/kv_cache/clear`, `/v1/prompt_cache` (`GET`, `/save`, `/clear`, `DELETE /{id}`), `/health`, and the built-in web UI at `/` behind a strict single-worker FIFO queue so concurrent client requests never collide on the RK3588 NPU.
 
 ```bash
 rkllm serve ./Ornith-1.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
@@ -115,7 +115,10 @@ Key options:
 - `-c, --config` (`RKLLM_CONFIG`) — TOML or JSON configuration file defining server defaults and multiple switchable models (omit the positional `MODEL` argument when using `--config`).
 - `--max-context-len` (default `8192`) and `--max-new-tokens` (default `-1`, resolved to `max_context_len`).
 - `--chat-template auto|chatml|hf|runtime` — prompt template (`auto` selects `chatml` for `Qwen*` names or `hf` when `--tokenizer` is set; pass `chatml` explicitly for `ornith-ai/Ornith-1.5-9B`).
-- `--checkpoint / --no-checkpoint` — enables RKLLM v2.0.0 in-memory prefix checkpointing (recommended for Ornith-1.5 and Qwen3.5 linear-attention models). When disabled, the KV cache is cleared between independent requests.
+- `--prefix-cache / --no-prefix-cache` — keeps the in-memory KV cache across text turns for automatic prefix reuse (enabled by default; multimodal turns still clear KV cache for safety).
+- `--checkpoint / --no-checkpoint`, `--checkpoint-start-pos`, `--checkpoint-interval`, `--checkpoint-max-count` (default `4`), `--checkpoint-tail-overwrite / --no-checkpoint-tail-overwrite` — enables and tunes RKLLM v2.0.0 in-memory prefix checkpointing (recommended for Ornith-1.5 and Qwen3.5 linear-attention models).
+- `--auto-prompt-cache / --no-auto-prompt-cache` (`RKLLM_AUTO_PROMPT_CACHE`), `--prompt-cache-dir` (`RKLLM_PROMPT_CACHE_DIR`), `--prompt-cache-max-mb` (default `1024`), `--prompt-cache-min-chars` (default `1024`) — bounded LRU disk prompt cache that saves qualifying prefixes inline and restores them automatically after interleaved requests, images, model switches, or restarts. OpenAI `prompt_cache_key` hints are supported, and cache hits are reported in `usage.prompt_tokens_details.cached_tokens`, `/health`, `--perf`, WebUI stats, and `rkllm top`.
+- `--prompt-cache-path` — optional static `.bin` prompt cache file to reuse on every text request.
 - `--thinking / --no-thinking` — default thinking mode (can be overridden per request via `enable_thinking`, `chat_template_kwargs.enable_thinking`, or `reasoning_effort`).
 - `--api-key` (or `RKLLM_API_KEY`) — optional Bearer token required on `/v1/*`.
 - `--webui / --no-webui` & `--webui-dir` (or `RKLLM_WEBUI_DIR`) — serves the built-in web UI at `/` (pre-wired automatically in the Nix `rkllm-cli` package).
@@ -134,12 +137,16 @@ host = "127.0.0.1"
 port = 8080
 default_model = "ornith-ai/Ornith-1.5-9B"
 perf = true
+auto_prompt_cache = true
+prompt_cache_max_mb = 1024
 
 [defaults]
 max_context_len = 16384
 cpu_order = "4,5,6,7"
 chat_template = "chatml"
+prefix_cache = true
 checkpoint = true
+checkpoint_max_count = 4
 presence_penalty = 1.5     # recommended for Ornith-1.5 / Qwen3.5 to prevent thinking & repetition loops
 vision_core_num = 3
 vision_keep_loaded = true  # set to false to load .rknn on demand and save RAM
@@ -183,6 +190,32 @@ Because RK3588 shares unified RAM with the NPU, only one model is resident at a 
   - **Local document & file attachments (`+ File`):** attach **PDF** (`.pdf`), **Office** (`.docx`, `.pptx`, `.xlsx`, `.xls`, `.odt`, `.ods`, `.odp` up to 15 MB), and `.csv`/`.json`/`.txt`/log/code files (up to 2 MB) directly in browser memory so the model can search, read sections/sheets/slides/pages, or analyze them in JS/Python.
   - **Multimodal camera & photo input (`+ Photo`):** automatically enabled when a matching `.rknn` vision encoder is configured—take a photo on mobile, pick images, or paste from the clipboard.
 - **Installable mobile PWA:** install to your phone or desktop home screen over Tailscale Serve HTTPS; offline shell caching never interferes with live streaming or authenticated API calls.
+
+### Prompt Cache CLI (`rkllm cache`)
+
+Pre-warm, list, inspect, or clear `.bin` disk prompt caches (for example, to cache a heavy agent system prompt + tool definitions once so every new session starts warm):
+
+```bash
+# Pre-warm a pinned system+tools prefix into the managed cache directory (~/.cache/rkllm/prompt_cache)
+rkllm cache save --config ./rkllm.toml \
+  --system-file ./system.txt \
+  --tools-file ./tools.json \
+  --label coding-agent
+
+# Or write a standalone cache file for --prompt-cache-path
+rkllm cache save ./Ornith-1.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
+  --system-file ./system.txt \
+  --output ./system_cache.bin
+
+# Inspect, list, delete, or clear managed cache entries
+rkllm cache list
+rkllm cache inspect coding-agent
+rkllm cache delete coding-agent
+rkllm cache clear          # removes auto-saved entries, preserves pinned entries
+rkllm cache clear --all    # removes all entries including pinned
+```
+
+You can also manage caches over HTTP on a running `rkllm serve` instance via `GET /v1/prompt_cache`, `POST /v1/prompt_cache/save`, `DELETE /v1/prompt_cache/{cache_id}`, and `POST /v1/prompt_cache/clear`.
 
 ### Live Monitor Dashboard (`rkllm top`)
 

@@ -426,6 +426,7 @@ def _format_server_stats_lines(
 
     if isinstance(last, dict):
         p_tok = int(last.get("prompt_tokens") or 0)
+        cached_tok = int(last.get("cached_tokens") or 0)
         c_tok = int(last.get("completion_tokens") or 0)
         p_ms = float(last.get("prefill_time_ms") or 0.0)
         p_tps = float(last.get("prefill_tokens_per_sec") or 0.0)
@@ -436,8 +437,14 @@ def _format_server_stats_lines(
         status = str(last.get("status") or "ok")
 
         in_part = f"in {_fmt_int(p_tok)} tok"
+        in_meta: list[str] = []
+        if cached_tok > 0:
+            in_meta.append(f"{_fmt_int(cached_tok)} cached")
         if p_ms > 0.0:
-            in_part += f" ({p_tps:.1f} tok/s, {_fmt_ms(p_ms)})"
+            in_meta.append(f"{p_tps:.1f} tok/s")
+            in_meta.append(_fmt_ms(p_ms))
+        if in_meta:
+            in_part += f" ({', '.join(in_meta)})"
         out_part = f"out {_fmt_int(c_tok)} tok"
         if g_ms > 0.0:
             out_part += f" ({g_tps:.1f} tok/s, {_fmt_ms(g_ms)})"
@@ -465,6 +472,7 @@ def _format_server_stats_lines(
             aborted = int(totals.get("aborted") or 0)
             errors = int(totals.get("errors") or 0)
             p_tot = int(totals.get("prompt_tokens") or 0)
+            cached_tot = int(totals.get("cached_tokens") or 0)
             c_tot = int(totals.get("completion_tokens") or 0)
             avg_p = float(totals.get("avg_prefill_tokens_per_sec") or 0.0)
             avg_g = float(totals.get("avg_generate_tokens_per_sec") or 0.0)
@@ -478,11 +486,16 @@ def _format_server_stats_lines(
             if bad_parts:
                 req_label += f" ({', '.join(bad_parts)})"
 
+            cached_part = ""
+            if cached_tot > 0 and p_tot > 0:
+                hit_pct = 100.0 * cached_tot / p_tot
+                cached_part = f" ({_fmt_int(cached_tot)} cached, {hit_pct:.0f}%)"
+
             avg_part = ""
             if avg_p > 0.0 or avg_g > 0.0:
                 avg_part = f"  {dim}avg {avg_p:.1f} / {avg_g:.1f} tok/s{reset}"
             lines.append(
-                f"  Totals  {req_label}  in {_fmt_int(p_tot)} tok  "
+                f"  Totals  {req_label}  in {_fmt_int(p_tot)} tok{cached_part}  "
                 f"out {_fmt_int(c_tot)} tok{avg_part}"
             )
         elif not lines:
@@ -609,10 +622,18 @@ def render_dashboard(
             state = f"BUSY:{phase_map.get(phase_key, phase_key.upper())}"
         else:
             state = "BUSY" if h.get("busy") else "IDLE"
+        pc = h.get("prompt_cache") if isinstance(h.get("prompt_cache"), dict) else None
+        cache_tag = ""
+        if pc is not None:
+            pc_entries = int(pc.get("entries") or 0)
+            if pc_entries > 0:
+                cache_tag = f"  cache={pc_entries}"
+            elif h.get("prefix_cache"):
+                cache_tag = "  cache=mem"
         lines.append(
             f"  Server  {h.get('model', '?')}  [{state}, queued={h.get('queued', 0)}]  "
             f"ctx={h.get('max_context_len', '?')}  tpl={h.get('chat_template', '?')}  "
-            f"ckpt={'on' if h.get('checkpoint') else 'off'}  "
+            f"ckpt={'on' if h.get('checkpoint') else 'off'}{cache_tag}  "
             f"webui={'on' if h.get('webui') else 'off'}"
         )
         lines.extend(_format_server_stats_lines(h, color=color))

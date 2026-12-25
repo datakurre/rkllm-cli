@@ -17,10 +17,19 @@ from pathlib import Path
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
+from rkllm.chat import is_qwen3_5_model
 from rkllm.chat import OutputStreamParser
 from rkllm.chat import prepare_chat_prompt
+from rkllm.chat import prepare_prompt_prefix
 from rkllm.chat import resolve_chat_template
 from rkllm.config import ModelProfile
+from rkllm.prompt_cache import common_prefix_len
+from rkllm.prompt_cache import compute_model_cache_key
+from rkllm.prompt_cache import DEFAULT_PROMPT_CACHE_MIN_CHARS
+from rkllm.prompt_cache import normalize_reusable_prefix
+from rkllm.prompt_cache import PromptCacheEntry
+from rkllm.prompt_cache import PromptCacheManager
+from rkllm.prompt_cache import PromptCacheMatch
 from rkllm.pyodide_cache import PyodideAssetCache
 from rkllm.pyodide_cache import PyodideCacheError
 from rkllm.RKLLM import RKLLM
@@ -47,7 +56,6 @@ import threading
 import time
 import uuid
 
-
 logger = logging.getLogger("rkllm.server")
 
 
@@ -68,11 +76,18 @@ class ServerConfig:
     embed_flash: int = 1
     enabled_cpus_order: list[int] | None = None
     enable_thinking: bool = False
+    prefix_cache: bool = True
     checkpoint: bool = False
+    checkpoint_start_pos: int = 0
     checkpoint_interval: int = 128
-    checkpoint_max_count: int = 2
+    checkpoint_max_count: int = 4
+    checkpoint_tail_overwrite: bool = True
     lora_model_path: str | None = None
     prompt_cache_path: str | None = None
+    auto_prompt_cache: bool = True
+    prompt_cache_dir: str | None = None
+    prompt_cache_max_mb: int = 1024
+    prompt_cache_min_chars: int = DEFAULT_PROMPT_CACHE_MIN_CHARS
     vision_model_path: str | None = None
     vision_core_num: int = 3
     vision_keep_loaded: bool = True
@@ -95,11 +110,14 @@ class ServerConfig:
 @dataclass
 class GenerationStats:
     prompt_tokens: int = 0
+    prefill_tokens: int = 0
+    cached_tokens: int = 0
     completion_tokens: int = 0
     prefill_time_ms: float = 0.0
     generate_time_ms: float = 0.0
     memory_usage_mb: float = 0.0
     kv_cache_size: int = 0
+    prompt_cache_hit: str | None = None
     hit_eos: bool = False
     stopped_by_seq: bool = False
     aborted: bool = False
@@ -157,6 +175,7 @@ class ChatCompletionRequest(BaseModel):
     enable_thinking: bool | None = None
     reasoning_effort: str | None = None
     chat_template_kwargs: dict[str, Any] | None = None
+    prompt_cache_key: str | None = None
 
 
 class CompletionRequest(BaseModel):
@@ -175,6 +194,24 @@ class CompletionRequest(BaseModel):
     frequency_penalty: float | None = None
     presence_penalty: float | None = None
     stop: str | list[str] | None = None
+    prompt_cache_key: str | None = None
+
+
+class SavePromptCacheRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    model: str | None = None
+    prompt: str | None = None
+    system: str | None = None
+    messages: list[ChatMessage] | None = None
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: Any = None
+    response_format: dict[str, Any] | None = None
+    enable_thinking: bool | None = None
+    add_generation_prompt: bool = False
+    label: str | None = None
+    prompt_cache_key: str | None = None
+    pinned: bool = True
 
 
 class WebFetchRequest(BaseModel):
@@ -260,6 +297,17 @@ def _finish_reason(
     return "stop"
 
 
+def _usage_payload(stats: GenerationStats) -> dict[str, Any]:
+    return {
+        "prompt_tokens": stats.prompt_tokens,
+        "completion_tokens": stats.completion_tokens,
+        "total_tokens": stats.prompt_tokens + stats.completion_tokens,
+        "prompt_tokens_details": {
+            "cached_tokens": stats.cached_tokens,
+        },
+    }
+
+
 def _profile_from_server_config(config: ServerConfig) -> ModelProfile:
     return ModelProfile(
         model_name=config.model_name,
@@ -277,9 +325,12 @@ def _profile_from_server_config(config: ServerConfig) -> ModelProfile:
         embed_flash=config.embed_flash,
         enabled_cpus_order=config.enabled_cpus_order,
         enable_thinking=config.enable_thinking,
+        prefix_cache=config.prefix_cache,
         checkpoint=config.checkpoint,
+        checkpoint_start_pos=config.checkpoint_start_pos,
         checkpoint_interval=config.checkpoint_interval,
         checkpoint_max_count=config.checkpoint_max_count,
+        checkpoint_tail_overwrite=config.checkpoint_tail_overwrite,
         lora_model_path=config.lora_model_path,
         prompt_cache_path=config.prompt_cache_path,
         vision_model_path=config.vision_model_path,
@@ -305,6 +356,7 @@ class RKLLMServerEngine:
         rkllm_lib: Any = None,
         rknn_lib: Any = None,
         model_resolver: Any = None,
+        prompt_cache_manager: PromptCacheManager | None = None,
     ):
         self.config = config
         self._external_model = model is not None
@@ -316,6 +368,11 @@ class RKLLMServerEngine:
         self._rkllm_lib = rkllm_lib
         self._rknn_lib = rknn_lib
         self._model_resolver = model_resolver
+        self.prompt_cache_manager = prompt_cache_manager or PromptCacheManager(
+            cache_dir=config.prompt_cache_dir,
+            max_cache_bytes=max(1, config.prompt_cache_max_mb) * 1024 * 1024,
+            min_chars=config.prompt_cache_min_chars,
+        )
 
         if config.models:
             self.model_profiles: dict[str, ModelProfile] = dict(config.models)
@@ -330,6 +387,8 @@ class RKLLMServerEngine:
             }
 
         self.active_model_name: str = config.model_name
+        self.active_model_cache_key: str = ""
+        self._last_in_memory_prompt: str | None = None
         self._apply_profile_metadata(self.model_profiles[self.active_model_name])
 
         self._lock = asyncio.Lock()
@@ -350,6 +409,9 @@ class RKLLMServerEngine:
         self._total_aborted = 0
         self._total_errors = 0
         self._total_prompt_tokens = 0
+        self._total_prefill_tokens = 0
+        self._total_cached_tokens = 0
+        self._total_cache_hits = 0
         self._total_completion_tokens = 0
         self._total_prefill_tokens_timed = 0
         self._total_prefill_ms = 0.0
@@ -372,9 +434,12 @@ class RKLLMServerEngine:
         self.config.embed_flash = profile.embed_flash
         self.config.enabled_cpus_order = profile.enabled_cpus_order
         self.config.enable_thinking = profile.enable_thinking
+        self.config.prefix_cache = profile.prefix_cache
         self.config.checkpoint = profile.checkpoint
+        self.config.checkpoint_start_pos = profile.checkpoint_start_pos
         self.config.checkpoint_interval = profile.checkpoint_interval
         self.config.checkpoint_max_count = profile.checkpoint_max_count
+        self.config.checkpoint_tail_overwrite = profile.checkpoint_tail_overwrite
         self.config.lora_model_path = profile.lora_model_path
         self.config.prompt_cache_path = profile.prompt_cache_path
         self.config.vision_model_path = profile.vision_model_path
@@ -392,6 +457,13 @@ class RKLLMServerEngine:
             has_hf_tokenizer=(
                 self._external_hf_tokenizer or profile.tokenizer is not None
             ),
+        )
+        self.active_model_cache_key = compute_model_cache_key(
+            model_path=profile.model_path,
+            model_name=profile.model_name,
+            chat_template=self.chat_template,
+            max_context_len=profile.max_context_len,
+            lora_model_path=profile.lora_model_path,
         )
         default_start, default_end, default_content = default_image_tags(
             self._model_hint
@@ -471,6 +543,9 @@ class RKLLMServerEngine:
                 "aborted": self._total_aborted,
                 "errors": self._total_errors,
                 "prompt_tokens": self._total_prompt_tokens,
+                "prefill_tokens": self._total_prefill_tokens,
+                "cached_tokens": self._total_cached_tokens,
+                "cache_hits": self._total_cache_hits,
                 "completion_tokens": self._total_completion_tokens,
                 "avg_prefill_tokens_per_sec": round(avg_prefill_tps, 2),
                 "avg_generate_tokens_per_sec": round(avg_gen_tps, 2),
@@ -510,6 +585,7 @@ class RKLLMServerEngine:
         return profile.model_path
 
     def _unload_active_sync(self) -> None:
+        self._last_in_memory_prompt = None
         if self.vision_encoder is not None and not self._external_vision:
             self.vision_encoder.stop()
             self.vision_encoder = None
@@ -581,17 +657,22 @@ class RKLLMServerEngine:
             self.model.set_chat_template("", "", "")
 
         self.active_model_name = profile.model_name
+        self._last_in_memory_prompt = None
         logger.info(
-            "Model ready: id=%s template=%s max_ctx=%d checkpoint=%s thinking=%s "
+            "Model ready: id=%s template=%s max_ctx=%d prefix_cache=%s checkpoint=%s "
+            "auto_disk_cache=%s thinking=%s "
             "sampling=(temp=%.2f top_k=%d top_p=%.2f rep=%.2f freq=%.2f pres=%.2f) vision=%s",
             profile.model_name,
             self.chat_template,
             profile.max_context_len,
+            "on" if profile.prefix_cache else "off",
             (
-                f"on(interval={profile.checkpoint_interval},max={profile.checkpoint_max_count})"
+                f"on(start={profile.checkpoint_start_pos},interval={profile.checkpoint_interval},"
+                f"max={profile.checkpoint_max_count},tail_overwrite={profile.checkpoint_tail_overwrite})"
                 if profile.checkpoint
                 else "off"
             ),
+            "on" if self.config.auto_prompt_cache else "off",
             "on" if profile.enable_thinking else "off",
             profile.temperature,
             profile.top_k,
@@ -692,21 +773,176 @@ class RKLLMServerEngine:
             return
         async with self.acquire_slot():
             loop = asyncio.get_running_loop()
-            await loop.run_in_executor(
-                self._executor,
-                self.model.clear_kv_cache,
-                keep_system_prompt,
-            )
+
+            def _do_clear() -> None:
+                self._last_in_memory_prompt = None
+                self.model.clear_kv_cache(keep_system_prompt)
+
+            await loop.run_in_executor(self._executor, _do_clear)
 
     def _checkpoint_params(self) -> RKLLMCheckpointParam | None:
         if not self.config.checkpoint or self.config.checkpoint_max_count <= 0:
             return None
         return RKLLMCheckpointParam(
-            checkpoint_start_pos=0,
-            checkpoint_interval=self.config.checkpoint_interval,
-            max_checkpoint_count=self.config.checkpoint_max_count,
-            checkpoint_tail_overwrite=True,
+            checkpoint_start_pos=max(0, int(self.config.checkpoint_start_pos)),
+            checkpoint_interval=max(128, int(self.config.checkpoint_interval)),
+            max_checkpoint_count=int(self.config.checkpoint_max_count),
+            checkpoint_tail_overwrite=bool(self.config.checkpoint_tail_overwrite),
         )
+
+    def _allow_partial_disk_prefix(self) -> bool:
+        return not (self.config.checkpoint or is_qwen3_5_model(self._model_hint))
+
+    async def save_prompt_cache_prefix(
+        self,
+        *,
+        model_name: str,
+        prompt: str | None = None,
+        system: str | None = None,
+        messages: list[dict[str, Any]] | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+        response_format: dict[str, Any] | None = None,
+        enable_thinking: bool | None = None,
+        add_generation_prompt: bool = False,
+        label: str | None = None,
+        prompt_cache_key: str | None = None,
+        pinned: bool = True,
+    ) -> tuple[PromptCacheEntry, GenerationStats]:
+        """Prefill a prompt prefix and save it into the managed disk prompt cache."""
+        async with self.acquire_slot():
+            await self._ensure_active_model_locked(model_name)
+            assert self.model is not None
+            eff_thinking = (
+                self.config.enable_thinking
+                if enable_thinking is None
+                else bool(enable_thinking)
+            )
+            prepared = prepare_prompt_prefix(
+                prompt=prompt,
+                system=system,
+                messages=messages,
+                template=self.chat_template,
+                model_name=self._model_hint,
+                enable_thinking=eff_thinking,
+                tools=tools,
+                tool_choice=tool_choice,
+                response_format=response_format,
+                hf_tokenizer=self.hf_tokenizer,
+                add_generation_prompt=add_generation_prompt,
+            )
+            if not isinstance(prepared.prompt_or_tokens, str):
+                raise ValueError(
+                    "Saving managed disk prompt caches currently requires a string chat template "
+                    "(chatml, gemma4, runtime, or raw prompt)."
+                )
+            temp_path = self.prompt_cache_manager.make_temp_save_path()
+            if temp_path is None:
+                raise RuntimeError(
+                    f"Prompt cache directory '{self.prompt_cache_manager.cache_dir}' is not writable."
+                )
+
+            model = self.model
+            prompt_text = prepared.prompt_or_tokens
+            loop = asyncio.get_running_loop()
+
+            def _do_save() -> tuple[PromptCacheEntry | None, GenerationStats]:
+                stats = GenerationStats()
+                sampled_tokens = 0
+                tools_configured = False
+
+                def on_result(result, userdata, state) -> int:
+                    nonlocal sampled_tokens
+                    if state == LLMCallState.RKLLM_RUN_ERROR:
+                        stats.error = "RKLLM prompt-cache prefill failed"
+                        return 0
+                    if state == LLMCallState.RKLLM_RUN_FINISH and bool(result):
+                        perf = result.contents.perf
+                        stats.prefill_time_ms = float(perf.prefill_time_ms)
+                        stats.prefill_tokens = int(perf.prefill_tokens)
+                        stats.prompt_tokens = int(perf.prefill_tokens)
+                        stats.generate_time_ms = float(perf.generate_time_ms)
+                        stats.completion_tokens = int(perf.generate_tokens)
+                        stats.memory_usage_mb = float(perf.memory_usage_mb)
+                        return 0
+                    if state in (
+                        LLMCallState.RKLLM_RUN_NORMAL,
+                        LLMCallState.RKLLM_RUN_WAITING,
+                    ) and bool(result):
+                        if result.contents.token_id >= 0:
+                            sampled_tokens += 1
+                    return 0
+
+                try:
+                    model.clear_kv_cache(keep_system_prompt=False)
+                    self._last_in_memory_prompt = None
+                    if prepared.runtime_tools_json is not None:
+                        model.set_function_tools(
+                            prepared.system_prompt,
+                            prepared.runtime_tools_json,
+                            "tool_response",
+                        )
+                        tools_configured = True
+                    model.run(
+                        prompt_text,
+                        role=prepared.role,
+                        enable_thinking=eff_thinking,
+                        keep_history=False,
+                        max_new_tokens=1,
+                        save_prompt_cache_path=str(temp_path),
+                        callback=on_result,
+                    )
+                except Exception as exc:
+                    stats.error = str(exc)
+                finally:
+                    if tools_configured:
+                        try:
+                            model.set_function_tools("", "[]", "tool_response")
+                        except Exception:
+                            logger.exception("Failed to reset RKLLM function tools")
+                    try:
+                        kv_sizes = model.get_kv_cache_size()
+                        cache_pos = kv_sizes[0] if kv_sizes else 0
+                    except Exception:
+                        cache_pos = 0
+                    stats.kv_cache_size = cache_pos
+                    if stats.error is None and cache_pos > 0:
+                        stats.prompt_tokens = max(
+                            stats.prefill_tokens,
+                            cache_pos - max(0, sampled_tokens - 1),
+                        )
+
+                if stats.error is not None:
+                    temp_path.unlink(missing_ok=True)
+                    return None, stats
+
+                entry = self.prompt_cache_manager.commit_saved_file(
+                    temp_path,
+                    model_key=self.active_model_cache_key,
+                    model_name=self.active_model_name,
+                    chat_template=self.chat_template,
+                    max_context_len=self.config.max_context_len,
+                    prompt=prompt_text,
+                    label=label,
+                    prompt_cache_key=prompt_cache_key,
+                    pinned=pinned,
+                    prompt_tokens=stats.prompt_tokens,
+                )
+                if entry is not None and (
+                    self.config.prefix_cache or self._checkpoint_params() is not None
+                ):
+                    self._last_in_memory_prompt = normalize_reusable_prefix(prompt_text)
+                return entry, stats
+
+            entry, stats = await loop.run_in_executor(self._executor, _do_save)
+            if stats.error is not None:
+                raise RuntimeError(stats.error)
+            if entry is None:
+                raise RuntimeError(
+                    "RKLLM did not produce a prompt cache file for this prefix "
+                    "(linear-attention models require at least 128 tokens)."
+                )
+            return entry, stats
 
     def _start_generation(
         self,
@@ -719,6 +955,7 @@ class RKLLMServerEngine:
         system_prompt: str = "",
         runtime_tools_json: str | None = None,
         raw_images: list[bytes] | None = None,
+        prompt_cache_key: str | None = None,
     ) -> tuple[asyncio.Queue[tuple[str, Any]], asyncio.Future[GenerationStats]]:
         assert self.model is not None
         model = self.model
@@ -747,6 +984,10 @@ class RKLLMServerEngine:
             stats = GenerationStats()
             split_bytes = bytearray()
             sampled_tokens = 0
+            disk_match: PromptCacheMatch | None = None
+            disk_cache_loaded_id: str | None = None
+            used_static_cache = False
+            temp_save_path: Path | None = None
 
             def on_result(result, userdata, state) -> int:
                 nonlocal sampled_tokens
@@ -768,6 +1009,7 @@ class RKLLMServerEngine:
                     if bool(result):
                         perf = result.contents.perf
                         stats.prefill_time_ms = float(perf.prefill_time_ms)
+                        stats.prefill_tokens = int(perf.prefill_tokens)
                         stats.prompt_tokens = int(perf.prefill_tokens)
                         stats.generate_time_ms = float(perf.generate_time_ms)
                         stats.completion_tokens = int(perf.generate_tokens)
@@ -809,12 +1051,63 @@ class RKLLMServerEngine:
                     # Two images can share identical <image> placeholders with
                     # different embeddings; never reuse KV/LA checkpoints across them.
                     model.clear_kv_cache(keep_system_prompt=False)
-                elif self.config.prompt_cache_path:
-                    model.load_prompt_cache(self.config.prompt_cache_path)
-                elif checkpoint_params is None:
-                    # Independent stateless requests: clear residual KV cache
-                    # when checkpoint prefix reuse is disabled.
-                    model.clear_kv_cache(keep_system_prompt=False)
+                    self._last_in_memory_prompt = None
+                else:
+                    in_mem_match_chars = 0
+                    if (
+                        isinstance(prompt_or_tokens, str)
+                        and self._last_in_memory_prompt
+                        and (self.config.prefix_cache or checkpoint_params is not None)
+                    ):
+                        in_mem_match_chars = common_prefix_len(
+                            self._last_in_memory_prompt, prompt_or_tokens
+                        )
+
+                    if isinstance(prompt_or_tokens, str):
+                        disk_match = self.prompt_cache_manager.find_best_match(
+                            model_key=self.active_model_cache_key,
+                            prompt=prompt_or_tokens,
+                            prompt_cache_key=prompt_cache_key,
+                            allow_partial_prefix=self._allow_partial_disk_prefix(),
+                        )
+
+                    if disk_match is not None and (
+                        in_mem_match_chars == 0
+                        or disk_match.matched_chars > in_mem_match_chars + 64
+                    ):
+                        try:
+                            model.load_prompt_cache(str(disk_match.path))
+                            disk_cache_loaded_id = disk_match.entry.cache_id
+                        except Exception:
+                            logger.warning(
+                                "Failed to load managed prompt cache '%s'; evicting and falling back.",
+                                disk_match.entry.cache_id,
+                                exc_info=True,
+                            )
+                            self.prompt_cache_manager.remove(disk_match.entry.cache_id)
+                            disk_match = None
+                            model.clear_kv_cache(keep_system_prompt=False)
+                            self._last_in_memory_prompt = None
+                    elif self.config.prompt_cache_path:
+                        model.load_prompt_cache(self.config.prompt_cache_path)
+                        used_static_cache = True
+                    elif not self.config.prefix_cache and checkpoint_params is None:
+                        # Independent stateless requests: clear residual KV cache
+                        # when both prefix caching and checkpoint reuse are disabled.
+                        model.clear_kv_cache(keep_system_prompt=False)
+                        self._last_in_memory_prompt = None
+
+                    if (
+                        self.config.auto_prompt_cache
+                        and isinstance(prompt_or_tokens, str)
+                        and self.prompt_cache_manager.should_auto_save(
+                            model_key=self.active_model_cache_key,
+                            prompt=prompt_or_tokens,
+                            matched=disk_match,
+                            prompt_cache_key=prompt_cache_key,
+                        )
+                    ):
+                        temp_save_path = self.prompt_cache_manager.make_temp_save_path()
 
                 if runtime_tools_json is not None:
                     model.set_function_tools(
@@ -837,6 +1130,9 @@ class RKLLMServerEngine:
                     max_new_tokens=max_new_tokens,
                     sampling_params=sampling_params,
                     checkpoint_params=checkpoint_params,
+                    save_prompt_cache_path=(
+                        str(temp_save_path) if temp_save_path is not None else None
+                    ),
                     multimodal_image=multimodal_image,
                     callback=on_result,
                 )
@@ -861,9 +1157,47 @@ class RKLLMServerEngine:
                 stats.aborted = self._abort_requested
                 if stats.error is None and cache_pos > 0:
                     stats.prompt_tokens = max(
-                        stats.prompt_tokens,
+                        stats.prefill_tokens,
                         cache_pos - max(0, sampled_tokens - 1),
                     )
+                    stats.cached_tokens = max(
+                        0, stats.prompt_tokens - stats.prefill_tokens
+                    )
+                if stats.error is None:
+                    if disk_cache_loaded_id is not None:
+                        self.prompt_cache_manager.record_hit(disk_cache_loaded_id)
+                        stats.prompt_cache_hit = "disk"
+                    elif used_static_cache and stats.cached_tokens > 0:
+                        stats.prompt_cache_hit = "disk"
+                    elif stats.cached_tokens > 0:
+                        stats.prompt_cache_hit = "memory"
+                    elif (
+                        not multimodal_active
+                        and isinstance(prompt_or_tokens, str)
+                        and self.config.auto_prompt_cache
+                    ):
+                        self.prompt_cache_manager.record_miss()
+
+                if temp_save_path is not None:
+                    if (
+                        stats.error is None
+                        and not self._abort_requested
+                        and isinstance(prompt_or_tokens, str)
+                    ):
+                        self.prompt_cache_manager.commit_saved_file(
+                            temp_save_path,
+                            model_key=self.active_model_cache_key,
+                            model_name=self.active_model_name,
+                            chat_template=self.chat_template,
+                            max_context_len=self.config.max_context_len,
+                            prompt=prompt_or_tokens,
+                            prompt_cache_key=prompt_cache_key,
+                            pinned=False,
+                            prompt_tokens=stats.prompt_tokens,
+                        )
+                    else:
+                        temp_save_path.unlink(missing_ok=True)
+
                 if sampled_tokens > 0:
                     stats.completion_tokens = max(
                         stats.completion_tokens,
@@ -884,9 +1218,14 @@ class RKLLMServerEngine:
                     eff_gen_ms = max(
                         0.0, (finished_mono - active_gen.first_token_at) * 1000.0
                     )
+                timed_prefill_tok = (
+                    stats.prefill_tokens
+                    if stats.prefill_tokens > 0
+                    else stats.prompt_tokens
+                )
                 prefill_tps = (
-                    stats.prompt_tokens / (eff_prefill_ms / 1000.0)
-                    if eff_prefill_ms > 0.0 and stats.prompt_tokens > 0
+                    timed_prefill_tok / (eff_prefill_ms / 1000.0)
+                    if eff_prefill_ms > 0.0 and timed_prefill_tok > 0
                     else 0.0
                 )
                 gen_tps = (
@@ -910,6 +1249,9 @@ class RKLLMServerEngine:
                         "model": active_gen.model,
                         "status": status_label,
                         "prompt_tokens": stats.prompt_tokens,
+                        "prefill_tokens": stats.prefill_tokens,
+                        "cached_tokens": stats.cached_tokens,
+                        "prompt_cache_hit": stats.prompt_cache_hit,
                         "completion_tokens": stats.completion_tokens,
                         "prefill_time_ms": round(eff_prefill_ms, 1),
                         "prefill_tokens_per_sec": round(prefill_tps, 2),
@@ -925,17 +1267,21 @@ class RKLLMServerEngine:
                     elif status_label == "aborted":
                         self._total_aborted += 1
                     self._total_prompt_tokens += stats.prompt_tokens
+                    self._total_prefill_tokens += stats.prefill_tokens
+                    self._total_cached_tokens += stats.cached_tokens
+                    if stats.cached_tokens > 0:
+                        self._total_cache_hits += 1
                     self._total_completion_tokens += stats.completion_tokens
-                    if eff_prefill_ms > 0.0 and stats.prompt_tokens > 0:
-                        self._total_prefill_tokens_timed += stats.prompt_tokens
+                    if eff_prefill_ms > 0.0 and timed_prefill_tok > 0:
+                        self._total_prefill_tokens_timed += timed_prefill_tok
                         self._total_prefill_ms += eff_prefill_ms
                     if eff_gen_ms > 0.0 and stats.completion_tokens > 0:
                         self._total_gen_tokens_timed += stats.completion_tokens
                         self._total_gen_ms += eff_gen_ms
                 if self.config.show_perf and stats.error is None:
                     log_prefill_tps = (
-                        stats.prompt_tokens / (stats.prefill_time_ms / 1000.0)
-                        if stats.prefill_time_ms > 0
+                        timed_prefill_tok / (stats.prefill_time_ms / 1000.0)
+                        if stats.prefill_time_ms > 0 and timed_prefill_tok > 0
                         else 0.0
                     )
                     log_gen_tps = (
@@ -943,8 +1289,14 @@ class RKLLMServerEngine:
                         if stats.generate_time_ms > 0
                         else 0.0
                     )
+                    cache_note = (
+                        f" ({stats.cached_tokens} cached via {stats.prompt_cache_hit or 'cache'})"
+                        if stats.cached_tokens > 0
+                        else ""
+                    )
                     print(
-                        f"[perf] prefill: {stats.prompt_tokens} tok / {stats.prefill_time_ms:.1f} ms ({log_prefill_tps:.2f} tok/s) | "
+                        f"[perf] prefill: {stats.prefill_tokens}/{stats.prompt_tokens} tok{cache_note} / "
+                        f"{stats.prefill_time_ms:.1f} ms ({log_prefill_tps:.2f} tok/s) | "
                         f"generate: {stats.completion_tokens} tok / {stats.generate_time_ms:.1f} ms ({log_gen_tps:.2f} tok/s) | "
                         f"mem: {stats.memory_usage_mb:.1f} MB | "
                         f"sampling: temp={sampling_params.temperature:.2f} top_k={sampling_params.top_k} "
@@ -955,6 +1307,7 @@ class RKLLMServerEngine:
                         flush=True,
                     )
                 if stats.error is not None or self._abort_requested:
+                    self._last_in_memory_prompt = None
                     try:
                         model.clear_kv_cache(keep_system_prompt=False)
                     except Exception:
@@ -962,6 +1315,16 @@ class RKLLMServerEngine:
                             "clear_kv_cache after error/abort ignored error",
                             exc_info=True,
                         )
+                elif multimodal_active:
+                    self._last_in_memory_prompt = None
+                elif isinstance(prompt_or_tokens, str) and (
+                    self.config.prefix_cache or checkpoint_params is not None
+                ):
+                    self._last_in_memory_prompt = normalize_reusable_prefix(
+                        prompt_or_tokens
+                    )
+                else:
+                    self._last_in_memory_prompt = None
                 loop.call_soon_threadsafe(event_queue.put_nowait, ("done", stats))
             return stats
 
@@ -1279,15 +1642,18 @@ class _RequestLogContext:
         )
 
         msg = (
-            "[%s] done status=%s finish=%s prompt_tok=%d gen_tok=%d prefill_ms=%.1f "
+            "[%s] done status=%s finish=%s prompt_tok=%d (cached=%d%s) gen_tok=%d prefill_ms=%.1f "
             "gen_ms=%.1f (%.2f tok/s) run_ms=%.1f total_ms=%.1f kv_pos=%d "
             "content_chars=%d reasoning_chars=%d tool_calls=[%s] mem_mb=%.1f"
         )
+        cache_src = f"/{stats.prompt_cache_hit}" if stats.prompt_cache_hit else ""
         args: list[Any] = [
             self.request_id,
             status_label,
             finish_reason or "-",
             stats.prompt_tokens,
+            stats.cached_tokens,
+            cache_src,
             stats.completion_tokens,
             stats.prefill_time_ms,
             stats.generate_time_ms,
@@ -1341,6 +1707,9 @@ class _RequestLogContext:
                 ),
                 "usage": {
                     "prompt_tokens": stats.prompt_tokens,
+                    "prefill_tokens": stats.prefill_tokens,
+                    "cached_tokens": stats.cached_tokens,
+                    "prompt_cache_hit": stats.prompt_cache_hit,
                     "completion_tokens": stats.completion_tokens,
                     "total_tokens": stats.prompt_tokens + stats.completion_tokens,
                 },
@@ -1479,6 +1848,9 @@ def create_app(
     )
 
     def _health_payload() -> dict[str, Any]:
+        cache_summary = engine.prompt_cache_manager.stats_summary()
+        cache_summary["auto_save"] = engine.config.auto_prompt_cache
+        cache_summary["static_path"] = engine.config.prompt_cache_path
         return {
             "status": "ok",
             "model": engine.active_model_name,
@@ -1488,7 +1860,9 @@ def create_app(
             "queued": engine.queued,
             "max_context_len": engine.config.max_context_len,
             "chat_template": engine.chat_template,
+            "prefix_cache": engine.config.prefix_cache,
             "checkpoint": engine.config.checkpoint,
+            "prompt_cache": cache_summary,
             "webui": webui_root is not None,
             "web_fetch": engine.config.enable_web_fetch,
             "quickjs": quickjs_available,
@@ -1555,6 +1929,102 @@ def create_app(
     async def clear_kv_cache(keep_system_prompt: bool = False):
         await engine.clear_kv_cache(keep_system_prompt=keep_system_prompt)
         return {"status": "cleared", "keep_system_prompt": keep_system_prompt}
+
+    @app.get("/v1/prompt_cache", dependencies=[Depends(verify_auth)])
+    async def list_prompt_cache(model: str | None = None):
+        summary = engine.prompt_cache_manager.stats_summary()
+        entries = engine.prompt_cache_manager.list_entries(model_name=model)
+        return {
+            "object": "list",
+            "prefix_cache": engine.config.prefix_cache,
+            "checkpoint": engine.config.checkpoint,
+            "auto_prompt_cache": engine.config.auto_prompt_cache,
+            "static_prompt_cache_path": engine.config.prompt_cache_path,
+            "active_model": engine.active_model_name,
+            "active_model_cache_key": engine.active_model_cache_key,
+            "summary": summary,
+            "data": [
+                e.to_public_dict(engine.prompt_cache_manager.cache_dir) for e in entries
+            ],
+        }
+
+    @app.post(
+        "/v1/prompt_cache/save",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def save_prompt_cache(req: SavePromptCacheRequest):
+        try:
+            target_model = engine.resolve_requested_model(req.model)
+        except KeyError as exc:
+            return _openai_error(404, str(exc.args[0]))
+
+        raw_messages = (
+            [m.model_dump(exclude_none=True) for m in req.messages]
+            if req.messages is not None
+            else None
+        )
+        try:
+            entry, stats = await engine.save_prompt_cache_prefix(
+                model_name=target_model,
+                prompt=req.prompt,
+                system=req.system,
+                messages=raw_messages,
+                tools=req.tools,
+                tool_choice=req.tool_choice,
+                response_format=req.response_format,
+                enable_thinking=req.enable_thinking,
+                add_generation_prompt=req.add_generation_prompt,
+                label=req.label,
+                prompt_cache_key=req.prompt_cache_key,
+                pinned=req.pinned,
+            )
+        except ValueError as exc:
+            return _openai_error(400, str(exc))
+        except Exception as exc:
+            logger.exception("Failed to save prompt cache")
+            return _openai_error(500, f"Failed to save prompt cache: {exc}")
+
+        return {
+            "status": "saved",
+            "entry": entry.to_public_dict(engine.prompt_cache_manager.cache_dir),
+            "prefill_tokens": stats.prefill_tokens,
+            "prompt_tokens": stats.prompt_tokens,
+            "prefill_time_ms": round(stats.prefill_time_ms, 1),
+        }
+
+    @app.delete(
+        "/v1/prompt_cache/{cache_id}",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def delete_prompt_cache_entry(cache_id: str):
+        removed = engine.prompt_cache_manager.remove(cache_id)
+        if removed is None:
+            return _openai_error(404, f"Prompt cache entry '{cache_id}' not found")
+        return {
+            "status": "deleted",
+            "cache_id": removed.cache_id,
+            "size_bytes": removed.size_bytes,
+        }
+
+    @app.post(
+        "/v1/prompt_cache/clear",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def clear_prompt_cache(
+        include_pinned: bool = False,
+        model: str | None = None,
+    ):
+        removed = engine.prompt_cache_manager.clear(
+            include_pinned=include_pinned,
+            model_name=model,
+        )
+        await engine.clear_kv_cache(keep_system_prompt=False)
+        return {
+            "status": "cleared",
+            "removed": removed,
+            "include_pinned": include_pinned,
+            "model": model,
+        }
 
     @app.post(
         "/v1/tools/fetch",
@@ -1759,6 +2229,7 @@ def create_app(
                     system_prompt=prepared.system_prompt,
                     runtime_tools_json=prepared.runtime_tools_json,
                     raw_images=raw_images or None,
+                    prompt_cache_key=req.prompt_cache_key,
                 )
 
                 # Wait for the first worker event before committing HTTP 200 SSE headers
@@ -1870,12 +2341,7 @@ def create_app(
                                     "created": created,
                                     "model": model_id,
                                     "choices": [],
-                                    "usage": {
-                                        "prompt_tokens": done_stats.prompt_tokens,
-                                        "completion_tokens": done_stats.completion_tokens,
-                                        "total_tokens": done_stats.prompt_tokens
-                                        + done_stats.completion_tokens,
-                                    },
+                                    "usage": _usage_payload(done_stats),
                                 }
                             )
                         yield "data: [DONE]\n\n"
@@ -2031,12 +2497,7 @@ def create_app(
                                 "created": created,
                                 "model": model_id,
                                 "choices": [],
-                                "usage": {
-                                    "prompt_tokens": stats.prompt_tokens,
-                                    "completion_tokens": stats.completion_tokens,
-                                    "total_tokens": stats.prompt_tokens
-                                    + stats.completion_tokens,
-                                },
+                                "usage": _usage_payload(stats),
                             }
                         )
                     yield "data: [DONE]\n\n"
@@ -2124,6 +2585,7 @@ def create_app(
                 system_prompt=prepared.system_prompt,
                 runtime_tools_json=prepared.runtime_tools_json,
                 raw_images=raw_images or None,
+                prompt_cache_key=req.prompt_cache_key,
             )
             stats = GenerationStats()
             disconnected = False
@@ -2216,11 +2678,7 @@ def create_app(
                         "finish_reason": reason,
                     }
                 ],
-                "usage": {
-                    "prompt_tokens": stats.prompt_tokens,
-                    "completion_tokens": stats.completion_tokens,
-                    "total_tokens": stats.prompt_tokens + stats.completion_tokens,
-                },
+                "usage": _usage_payload(stats),
             }
 
     @app.post("/v1/completions", dependencies=[Depends(verify_auth)])
@@ -2324,6 +2782,7 @@ def create_app(
                     enable_thinking=False,
                     max_new_tokens=max_new_tokens,
                     sampling_params=sampling_params,
+                    prompt_cache_key=req.prompt_cache_key,
                 )
 
                 first_event: tuple[str, Any] | None = None
@@ -2417,12 +2876,7 @@ def create_app(
                                     "created": created,
                                     "model": model_id,
                                     "choices": [],
-                                    "usage": {
-                                        "prompt_tokens": done_stats.prompt_tokens,
-                                        "completion_tokens": done_stats.completion_tokens,
-                                        "total_tokens": done_stats.prompt_tokens
-                                        + done_stats.completion_tokens,
-                                    },
+                                    "usage": _usage_payload(done_stats),
                                 }
                             )
                         yield "data: [DONE]\n\n"
@@ -2570,12 +3024,7 @@ def create_app(
                                 "created": created,
                                 "model": model_id,
                                 "choices": [],
-                                "usage": {
-                                    "prompt_tokens": stats.prompt_tokens,
-                                    "completion_tokens": stats.completion_tokens,
-                                    "total_tokens": stats.prompt_tokens
-                                    + stats.completion_tokens,
-                                },
+                                "usage": _usage_payload(stats),
                             }
                         )
                     yield "data: [DONE]\n\n"
@@ -2637,6 +3086,7 @@ def create_app(
                 enable_thinking=False,
                 max_new_tokens=max_new_tokens,
                 sampling_params=sampling_params,
+                prompt_cache_key=req.prompt_cache_key,
             )
             stats = GenerationStats()
             disconnected = False
@@ -2711,11 +3161,7 @@ def create_app(
                         "finish_reason": reason,
                     }
                 ],
-                "usage": {
-                    "prompt_tokens": stats.prompt_tokens,
-                    "completion_tokens": stats.completion_tokens,
-                    "total_tokens": stats.prompt_tokens + stats.completion_tokens,
-                },
+                "usage": _usage_payload(stats),
             }
 
     if webui_root is not None:

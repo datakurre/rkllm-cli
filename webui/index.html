@@ -2208,6 +2208,9 @@
             temperature: req.temperature,
             chat_template_kwargs: { enable_thinking: Boolean(req.enableThinking) }
           };
+          if (req.promptCacheKey && String(req.promptCacheKey).trim()) {
+            body.prompt_cache_key = String(req.promptCacheKey).trim();
+          }
           if (req.maxTokens && req.maxTokens > 0) {
             body.max_tokens = req.maxTokens;
           }
@@ -2250,6 +2253,7 @@
             const decoder = new TextDecoder("utf-8");
             let buffer = "";
             let promptTokens = 0;
+            let cachedTokens = 0;
             let completionTokens = 0;
             let finishReason = "stop";
             const accumulatedTools = new Map();
@@ -2279,6 +2283,12 @@
                   if (ev.usage) {
                     promptTokens = ev.usage.prompt_tokens || promptTokens;
                     completionTokens = ev.usage.completion_tokens || completionTokens;
+                    if (
+                      ev.usage.prompt_tokens_details &&
+                      typeof ev.usage.prompt_tokens_details.cached_tokens === "number"
+                    ) {
+                      cachedTokens = ev.usage.prompt_tokens_details.cached_tokens;
+                    }
                   }
                   const choice = ev.choices && ev.choices[0];
                   if (choice && choice.finish_reason) {
@@ -2330,6 +2340,7 @@
             log("stream done", {
               finishReason,
               promptTokens,
+              cachedTokens,
               completionTokens,
               toolCalls: accumulatedTools.size,
               elapsedMs
@@ -2337,6 +2348,7 @@
             app.ports.onStreamEvent.send({
               type: "done",
               promptTokens,
+              cachedTokens,
               completionTokens,
               elapsedMs,
               finishReason

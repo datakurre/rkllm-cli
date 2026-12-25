@@ -30,6 +30,10 @@ port = 9090
 default_model = "Qwen/Qwen3.5-9B"
 perf = true
 trace_file = "./traces/requests.jsonl"
+auto_prompt_cache = true
+prompt_cache_dir = "./prompt-cache"
+prompt_cache_max_mb = 2048
+prompt_cache_min_chars = 512
 
 [defaults]
 max_context_len = 16384
@@ -40,11 +44,16 @@ temperature = 0.7
 model = "./models/qwen35-9b.rkllm"
 vision_model = "./models/qwen35-vision.rknn"
 chat_template = "chatml"
+prefix_cache = true
 checkpoint = true
+checkpoint_start_pos = 128
+checkpoint_max_count = 6
+checkpoint_tail_overwrite = false
 
 [models."google/gemma-4-12B-it"]
 model = "c01zaut/gemma-4-12B-it-rk3588"
 chat_template = "gemma4"
+prefix_cache = false
 cpu_order = [4, 5, 6, 7]
 max_context_len = 8192
 """,
@@ -56,6 +65,10 @@ max_context_len = 8192
     assert cfg.port == 9090
     assert cfg.perf is True
     assert cfg.trace_file == str((tmp_path / "traces" / "requests.jsonl").resolve())
+    assert cfg.auto_prompt_cache is True
+    assert cfg.prompt_cache_dir == str((tmp_path / "prompt-cache").resolve())
+    assert cfg.prompt_cache_max_mb == 2048
+    assert cfg.prompt_cache_min_chars == 512
     assert cfg.default_model == "Qwen/Qwen3.5-9B"
     assert list(cfg.models.keys()) == ["Qwen/Qwen3.5-9B", "google/gemma-4-12B-it"]
 
@@ -65,13 +78,18 @@ max_context_len = 8192
     assert qwen.max_context_len == 16384
     assert qwen.enabled_cpus_order == [4, 5, 6, 7]
     assert qwen.temperature == pytest.approx(0.7)
+    assert qwen.prefix_cache is True
     assert qwen.checkpoint is True
+    assert qwen.checkpoint_start_pos == 128
+    assert qwen.checkpoint_max_count == 6
+    assert qwen.checkpoint_tail_overwrite is False
 
     gemma = cfg.models["google/gemma-4-12B-it"]
     # Non-local HF repo ID is preserved untouched
     assert gemma.model_path == "c01zaut/gemma-4-12B-it-rk3588"
     assert gemma.chat_template == "gemma4"
     assert gemma.max_context_len == 8192
+    assert gemma.prefix_cache is False
     assert gemma.checkpoint is False
     assert gemma.enabled_cpus_order == [4, 5, 6, 7]
 

@@ -8,9 +8,10 @@ Agent-driven development guide, architecture reference, verification rules, and 
 
 `rkllm-cli` is a Python 3.12 CLI, OpenAI-compatible HTTP server, live NPU monitor, and local-first Elm PWA for **Rockchip RKLLM Runtime v2.0.0** targeting `aarch64-linux` RK3588 devices (such as Jolla Mind2).
 
-- **CLI entry point (`rkllm` → `rkllm.cli:main`)** provides three subcommands:
+- **CLI entry point (`rkllm` → `rkllm.cli:main`)** provides four subcommands:
   - `rkllm repl`: interactive terminal chat over `.rkllm` models (local file or Hugging Face repo).
-  - `rkllm serve`: OpenAI-compatible FastAPI/Uvicorn server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/models/select`, `/v1/kv_cache/clear`, `/v1/tools/fetch`, `/health`) plus the built-in Elm PWA at `/`.
+  - `rkllm serve`: OpenAI-compatible FastAPI/Uvicorn server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/models/select`, `/v1/kv_cache/clear`, `/v1/prompt_cache/*`, `/v1/tools/fetch`, `/health`) plus the built-in Elm PWA at `/`.
+  - `rkllm cache`: build (`save`), `list`, `inspect`, `delete`, and `clear` RKLLM `.bin` disk prompt caches.
   - `rkllm top`: live terminal dashboard for RAM/Swap, CPU, 3-core RK3588 NPU load/clock/governor, SoC thermals, `rkllm` process RSS/HWM, and `/health`.
 - **Cross-platform development**: runtime deployment targets `aarch64-linux` with `librkllmrt.so` and `librknnrt.so`, while development, Python tests (using in-memory `ctypes` mocks), and Elm WebUI builds (`nix build .#webui`) run directly on `x86_64-linux` without NPU hardware.
 
@@ -24,6 +25,7 @@ src/rkllm/
   vision.py         # RKNN v2.0.0 ctypes wrapper (librknnrt.so), image preprocessing, LRU cache
   chat.py           # Chat templates (chatml, gemma4, hf, runtime) & OutputStreamParser
   config.py         # TOML/JSON multi-model serve config loader (ModelProfile, ServeFileConfig)
+  prompt_cache.py   # Bounded LRU disk prompt cache manager & longest-prefix matcher
   server.py         # RKLLMServerEngine (FIFO NPU lock, model switching) & FastAPI app/routes
   web_fetch.py      # SSRF-hardened HTTP(S) fetcher + HTML-to-Markdown extractor
   pyodide_cache.py  # SHA-256 verified /vendor/pyodide/* pull-through disk cache
@@ -44,6 +46,7 @@ tests/
   test_rkllm_v2.py  # RKLLM ctypes struct layout, wrapper, CPU affinity, REPL callbacks
   test_server.py    # Chat templates, stream/tool parser, OpenAI endpoints, FIFO lock, abort
   test_config.py    # TOML/JSON config parsing, validation, dynamic model switching
+  test_prompt_cache.py # In-memory prefix cache, LRU disk cache, /v1/prompt_cache/*, rkllm cache CLI
   test_tools.py     # SSRF web_fetch, Pyodide SHA-256 cache, sandbox CSP, RKNN vision encoder
   test_monitor.py   # /proc and /sys parsers and rkllm top dashboard rendering
 flake.nix           # Flake outputs: webui (x86_64 + aarch64), rkllm-cli (aarch64 wrapped binary)
@@ -71,11 +74,11 @@ overrides.nix       # uv2nix package build overrides (torch/cuda/hatchling/trans
 
 - **Strict FIFO NPU serialization**: `RKLLMServerEngine` guards the single active NPU handle behind an `asyncio.Lock` (`acquire_slot()`) and executes blocking C calls on a single-worker `ThreadPoolExecutor(max_workers=1)`. Concurrent HTTP requests queue cleanly without colliding on the NPU.
 - **Streaming & cancellation invariant**: the C result callback pushes UTF-8-assembled `("text", ...)` / `("error", ...)` / `("done", stats)` events into an `asyncio.Queue` via `loop.call_soon_threadsafe`. On client disconnect or stop-sequence match, `engine.abort_current()` invokes `rkllm_abort()`. The `finally` block *always* runs `await asyncio.shield(future)` before releasing `self._lock` so the NPU worker thread has fully exited before the next queued request begins.
-- **KV cache & checkpointing**: every HTTP request runs statelessly (`keep_history=False`). With `--checkpoint`, RKLLM v2.0.0 in-memory prefix checkpointing reuses shared prefixes (recommended for Qwen3.5 / linear-attention models); without it, `clear_kv_cache(keep_system_prompt=False)` runs before each generation (or `load_prompt_cache` if configured).
+- **KV cache, prefix reuse, checkpointing & disk prompt cache**: every HTTP request runs statelessly (`keep_history=False`). With `--prefix-cache` (default `True`), live KV cache is preserved across text turns so full-attention models reuse prefixes automatically; with `--checkpoint`, RKLLM v2.0.0 in-memory prefix checkpointing (`checkpoint_start_pos`, `checkpoint_interval`, `checkpoint_max_count`, `checkpoint_tail_overwrite`) reuses prefixes on Qwen3.5 / Ornith-1.5 linear-attention models. `PromptCacheManager` (`prompt_cache.py`) layers a bounded LRU disk `.bin` cache on top: inline saves on qualifying requests (with `prompt_cache_key` deduplication), longest-prefix matching when RAM misses (interleaved requests, images, model switches, restarts), automatic eviction of corrupt/incompatible cache files, and explicit pinning via `rkllm cache save` / `POST /v1/prompt_cache/save`. OpenAI responses report `usage.prompt_tokens_details.cached_tokens`. Multimodal turns always clear KV cache and bypass checkpoints/disk caches.
 - **Dynamic model switching**: `--config <rkllm.toml|json>` defines `[server]`, `[defaults]`, and `[models.<id>]` (or `[[models]]`). Relative file paths resolve against the config file's parent directory, and explicit CLI flags override `[server]` keys. Because RK3588 shares unified RAM with the NPU, only one model stays resident: switching (via `POST /v1/models/select` or requesting another configured `"model"` ID on `/v1/chat/completions` or `/v1/completions`) acquires the FIFO lock, destroys the active `.rkllm` + `.rknn` encoder, and loads the target profile.
 - **Security boundaries**:
   - Optional Bearer token (`--api-key` / `RKLLM_API_KEY`, constant-time `hmac.compare_digest`) enforced on `/v1/*` and `/vendor/pyodide/*`.
-  - `verify_same_origin` rejects `Sec-Fetch-Site: cross-site`, `Origin: null`, and cross-origin `Origin` headers on `/v1/models/select`, `/v1/tools/fetch`, and `/vendor/pyodide/*`.
+  - `verify_same_origin` rejects `Sec-Fetch-Site: cross-site`, `Origin: null`, and cross-origin `Origin` headers on `/v1/models/select`, `/v1/tools/fetch`, `/v1/prompt_cache/save`, `DELETE /v1/prompt_cache/{cache_id}`, `/v1/prompt_cache/clear`, and `/vendor/pyodide/*`.
   - Strict `Content-Security-Policy` headers are served on `/` (`index.html`) and `/sandbox.html`.
 
 ### 4. Server-Side Tools & Asset Caching (`web_fetch.py`, `pyodide_cache.py`)
