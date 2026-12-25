@@ -497,6 +497,104 @@ def test_tool_call_parser_repairs_missing_brace_and_preserves_xml_indentation():
     }
 
 
+def test_tool_call_parser_hardened_xml_and_hybrid_variants():
+    # 1. Attribute-style <parameter name="...">
+    p1 = OutputStreamParser(parse_tools=True)
+    p1.feed(
+        '<tool_call>\n<function name="skill">\n'
+        '<parameter name="id">pinball</parameter>\n'
+        "</function>\n</tool_call>"
+    )
+    p1.finish()
+    assert len(p1.tool_calls) == 1
+    assert p1.tool_calls[0].name == "skill"
+    assert json.loads(p1.tool_calls[0].arguments) == {"id": "pinball"}
+
+    # 2. Unclosed </parameter> before next parameter and before </function>
+    p2 = OutputStreamParser(parse_tools=True)
+    p2.feed(
+        "<tool_call>\n<function=write>\n"
+        "<parameter=path>\nindex.html\n"
+        "<parameter=content>\n<h1>Pinball</h1>\n"
+        "</function>\n</tool_call>"
+    )
+    p2.finish()
+    assert len(p2.tool_calls) == 1
+    assert p2.tool_calls[0].name == "write"
+    assert json.loads(p2.tool_calls[0].arguments) == {
+        "path": "index.html",
+        "content": "<h1>Pinball</h1>",
+    }
+
+    # 3. Hybrid XML + <function-arguments> JSON or bare JSON inside <function=...>
+    p3 = OutputStreamParser(parse_tools=True)
+    p3.feed(
+        "<tool_call>\n<function=skill>\n"
+        '<function-arguments>\n{"id": "pinball"}\n</function-arguments>\n'
+        "</function>\n</tool_call>\n"
+        '<tool_call>\n<function=read>\n{"path": "main.py"}\n</function>\n</tool_call>'
+    )
+    p3.finish()
+    assert len(p3.tool_calls) == 2
+    assert p3.tool_calls[0].name == "skill"
+    assert json.loads(p3.tool_calls[0].arguments) == {"id": "pinball"}
+    assert p3.tool_calls[1].name == "read"
+    assert json.loads(p3.tool_calls[1].arguments) == {"path": "main.py"}
+
+    # 4. Multiple <function=...> blocks inside a single <tool_call> stay separated
+    p4 = OutputStreamParser(parse_tools=True)
+    p4.feed(
+        "<tool_call>\n"
+        "<function=read><parameter=path>a.py</parameter></function>\n"
+        "<function=read><parameter=path>b.py</parameter></function>\n"
+        "</tool_call>"
+    )
+    p4.finish()
+    assert len(p4.tool_calls) == 2
+    assert [tc.name for tc in p4.tool_calls] == ["read", "read"]
+    assert [json.loads(tc.arguments) for tc in p4.tool_calls] == [
+        {"path": "a.py"},
+        {"path": "b.py"},
+    ]
+
+    # 5. <function-name> + <function-arguments> XML variant
+    p5 = OutputStreamParser(parse_tools=True)
+    p5.feed(
+        "<tool_call>\n"
+        "<function-name>skill</function-name>\n"
+        '<function-arguments>{"id": "pinball"}</function-arguments>\n'
+        "</tool_call>"
+    )
+    p5.finish()
+    assert len(p5.tool_calls) == 1
+    assert p5.tool_calls[0].name == "skill"
+    assert json.loads(p5.tool_calls[0].arguments) == {"id": "pinball"}
+
+    # 6. Nameless <function-arguments> block must NOT fabricate a tool call
+    p6 = OutputStreamParser(parse_tools=True)
+    raw_nameless = (
+        '<tool_call>\n<function-arguments>\n{"id": "skill"}\n'
+        "</function-arguments>\n</tool_call>"
+    )
+    p6.feed(raw_nameless)
+    p6.finish()
+    assert p6.tool_calls == []
+    assert p6.content_text == raw_nameless
+
+    # 7. JSON array of tool calls & "parameters" alias
+    p7 = OutputStreamParser(parse_tools=True)
+    p7.feed(
+        '<tool_call>[{"name": "a", "parameters": {"x": 1}}, '
+        '{"name": "b", "arguments": {"y": 2}}]</tool_call>'
+    )
+    p7.finish()
+    assert len(p7.tool_calls) == 2
+    assert [(tc.name, json.loads(tc.arguments)) for tc in p7.tool_calls] == [
+        ("a", {"x": 1}),
+        ("b", {"y": 2}),
+    ]
+
+
 # --- FastAPI OpenAI server integration tests ---
 
 

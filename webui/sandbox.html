@@ -1,0 +1,476 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src blob:; connect-src 'none';" />
+  <title>RKLLM WASM Sandbox</title>
+</head>
+<body>
+<script>
+(function () {
+  "use strict";
+
+  const QUICKJS_WORKER_SRC = `
+    "use strict";
+    let qjsModule = null;
+
+    self.onmessage = async (event) => {
+      const msg = event.data;
+      if (!msg || msg.type !== "exec") return;
+      const { id, code, files, timeoutMs, memoryLimitBytes, bundleText, wasmBytes } = msg;
+      try {
+        if (!qjsModule) {
+          const bUrl = URL.createObjectURL(new Blob([bundleText], { type: "application/javascript" }));
+          importScripts(bUrl);
+          URL.revokeObjectURL(bUrl);
+          qjsModule = await self.QuickJSBundle.createQuickJSFromWasmBytes(wasmBytes);
+        }
+
+        const runtime = qjsModule.newRuntime();
+        runtime.setMemoryLimit(memoryLimitBytes || 32 * 1024 * 1024);
+        runtime.setMaxStackSize(512 * 1024);
+        const deadline = Date.now() + (timeoutMs || 10000);
+        runtime.setInterruptHandler(() => Date.now() > deadline);
+
+        const vm = runtime.newContext();
+        const logs = [];
+        const errors = [];
+
+        try {
+          // Provide read-only console.log / console.error
+          const consoleObj = vm.newObject();
+          const logFn = vm.newFunction("log", (...args) => {
+            logs.push(args.map((a) => {
+              const v = vm.dump(a);
+              return typeof v === "string" ? v : JSON.stringify(v);
+            }).join(" "));
+          });
+          const errFn = vm.newFunction("error", (...args) => {
+            errors.push(args.map((a) => {
+              const v = vm.dump(a);
+              return typeof v === "string" ? v : JSON.stringify(v);
+            }).join(" "));
+          });
+          vm.setProp(consoleObj, "log", logFn);
+          vm.setProp(consoleObj, "info", logFn);
+          vm.setProp(consoleObj, "warn", errFn);
+          vm.setProp(consoleObj, "error", errFn);
+          vm.setProp(vm.global, "console", consoleObj);
+          logFn.dispose();
+          errFn.dispose();
+          consoleObj.dispose();
+
+          // Inject read-only FILES map from attached browser files
+          const filesJson = JSON.stringify(files || {});
+          const initFiles = vm.evalCode(
+            "const FILES = Object.freeze(" + filesJson + "); globalThis.FILES = FILES;"
+          );
+          if (initFiles.error) {
+            initFiles.error.dispose();
+          } else {
+            initFiles.value.dispose();
+          }
+
+          const result = vm.evalCode(code, "sandbox.js");
+          if (result.error) {
+            const errVal = vm.dump(result.error);
+            result.error.dispose();
+            const errText = typeof errVal === "string" ? errVal : JSON.stringify(errVal);
+            self.postMessage({
+              id,
+              ok: false,
+              stdout: logs.join("\\n"),
+              stderr: errors.join("\\n"),
+              error: errText,
+              images: []
+            });
+            return;
+          }
+
+          const dumped = vm.dump(result.value);
+          result.value.dispose();
+          let valueText = "";
+          if (dumped !== undefined) {
+            valueText = typeof dumped === "string" ? dumped : JSON.stringify(dumped, null, 2);
+          }
+          self.postMessage({
+            id,
+            ok: true,
+            stdout: logs.join("\\n"),
+            stderr: errors.join("\\n"),
+            result: valueText,
+            images: []
+          });
+        } finally {
+          vm.dispose();
+          runtime.dispose();
+        }
+      } catch (err) {
+        self.postMessage({
+          id,
+          ok: false,
+          stdout: "",
+          stderr: "",
+          error: (err && err.message) ? err.message : String(err),
+          images: []
+        });
+      }
+    };
+  `;
+
+  const PYODIDE_WORKER_SRC = `
+    "use strict";
+    let pyodide = null;
+    let coreAssets = null;
+    let assetReqSeq = 1;
+    const pendingAssetReqs = new Map();
+
+    function requestAssetFromHost(filename) {
+      return new Promise((resolve, reject) => {
+        const reqId = assetReqSeq++;
+        pendingAssetReqs.set(reqId, { resolve, reject });
+        self.postMessage({ type: "pyodide-asset-request", reqId, filename });
+      });
+    }
+
+    function mediaTypeFor(name) {
+      const lower = name.toLowerCase();
+      if (lower.endsWith(".wasm")) return "application/wasm";
+      if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "application/javascript";
+      if (lower.endsWith(".json")) return "application/json";
+      if (lower.endsWith(".zip") || lower.endsWith(".whl")) return "application/zip";
+      return "application/octet-stream";
+    }
+
+    // Override fetch strictly to serve pinned core assets or host-verified /vendor/pyodide/* files.
+    const PY_ORIGIN = "https://pyodide.local/";
+    self.fetch = async (input) => {
+      const urlStr = typeof input === "string"
+        ? input
+        : (input instanceof URL ? input.href : (input && input.url ? input.url : String(input || "")));
+      if (!urlStr.startsWith(PY_ORIGIN)) {
+        throw new Error("Network access is blocked inside the Python WASM sandbox: " + urlStr);
+      }
+      const filename = urlStr.slice(PY_ORIGIN.length).split("?")[0];
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,180}$/.test(filename) || filename.includes("..")) {
+        throw new Error("Invalid Pyodide asset name: " + filename);
+      }
+      let bytes;
+      if (coreAssets && coreAssets[filename]) {
+        bytes = coreAssets[filename];
+      } else {
+        bytes = await requestAssetFromHost(filename);
+      }
+      return new Response(bytes, {
+        status: 200,
+        headers: { "Content-Type": mediaTypeFor(filename) }
+      });
+    };
+
+    async function ensurePyodide(assets) {
+      if (pyodide) return pyodide;
+      coreAssets = assets;
+      const pyodideUrl = URL.createObjectURL(
+        new Blob([assets["pyodide.mjs"]], { type: "application/javascript" })
+      );
+      const asmUrl = URL.createObjectURL(
+        new Blob([assets["pyodide.asm.mjs"]], { type: "application/javascript" })
+      );
+      const [{ loadPyodide }, asmMod] = await Promise.all([
+        import(pyodideUrl),
+        import(asmUrl)
+      ]);
+      URL.revokeObjectURL(pyodideUrl);
+      URL.revokeObjectURL(asmUrl);
+
+      pyodide = await loadPyodide({
+        indexURL: PY_ORIGIN,
+        stdLibURL: PY_ORIGIN + "python_stdlib.zip",
+        lockFileURL: PY_ORIGIN + "pyodide-lock.json",
+        packageBaseUrl: PY_ORIGIN,
+        createPyodideModule: asmMod.default
+      });
+      return pyodide;
+    }
+
+    self.onmessage = async (event) => {
+      const msg = event.data;
+      if (!msg) return;
+      if (msg.type === "pyodide-asset-response") {
+        const pending = pendingAssetReqs.get(msg.reqId);
+        if (!pending) return;
+        pendingAssetReqs.delete(msg.reqId);
+        if (msg.ok) {
+          pending.resolve(msg.bytes);
+        } else {
+          pending.reject(new Error(msg.error || "Failed to fetch Pyodide asset"));
+        }
+        return;
+      }
+      if (msg.type !== "exec") return;
+
+      const { id, code, files, packages, assets } = msg;
+      try {
+        const py = await ensurePyodide(assets);
+        if (Array.isArray(packages) && packages.length > 0) {
+          await py.loadPackage(packages);
+        }
+        try {
+          await py.loadPackagesFromImports(code);
+        } catch (_) {}
+
+        py.globals.set("__rkllm_code__", code);
+        py.globals.set("__rkllm_files_json__", JSON.stringify(files || {}));
+
+        const wrapper = [
+          "import io, json, os, sys, base64, contextlib, pathlib",
+          "os.environ['MPLBACKEND'] = 'Agg'",
+          "__files__ = json.loads(__rkllm_files_json__)",
+          "__fdir__ = pathlib.Path('/files')",
+          "__fdir__.mkdir(exist_ok=True)",
+          "for __p__ in __fdir__.iterdir():",
+          "    if __p__.is_file(): __p__.unlink()",
+          "for __name__, __content__ in __files__.items():",
+          "    __safe__ = pathlib.Path(__name__).name",
+          "    if __safe__:",
+          "        (__fdir__ / __safe__).write_text(__content__, encoding='utf-8')",
+          "__stdout__, __stderr__ = io.StringIO(), io.StringIO()",
+          "__ns__ = {'FILES': dict(__files__)}",
+          "__err__ = None",
+          "with contextlib.redirect_stdout(__stdout__), contextlib.redirect_stderr(__stderr__):",
+          "    try:",
+          "        exec(compile(__rkllm_code__, 'sandbox.py', 'exec'), __ns__)",
+          "    except Exception as __e__:",
+          "        import traceback",
+          "        __err__ = traceback.format_exc()",
+          "__imgs__ = []",
+          "if 'matplotlib.pyplot' in sys.modules:",
+          "    import matplotlib.pyplot as __plt__",
+          "    for __num__ in __plt__.get_fignums():",
+          "        __fig__ = __plt__.figure(__num__)",
+          "        __buf__ = io.BytesIO()",
+          "        __fig__.savefig(__buf__, format='png', bbox_inches='tight', dpi=120)",
+          "        __imgs__.append('data:image/png;base64,' + base64.b64encode(__buf__.getvalue()).decode('ascii'))",
+          "    __plt__.close('all')",
+          "json.dumps({'ok': __err__ is None, 'stdout': __stdout__.getvalue(), 'stderr': __stderr__.getvalue(), 'error': __err__, 'images': __imgs__})"
+        ].join("\\n");
+
+        const rawJson = await py.runPythonAsync(wrapper);
+        const parsed = JSON.parse(rawJson);
+        self.postMessage({
+          id,
+          ok: parsed.ok,
+          stdout: parsed.stdout || "",
+          stderr: parsed.stderr || "",
+          result: "",
+          error: parsed.error || "",
+          images: parsed.images || []
+        });
+      } catch (err) {
+        self.postMessage({
+          id,
+          ok: false,
+          stdout: "",
+          stderr: "",
+          error: (err && err.message) ? err.message : String(err),
+          images: []
+        });
+      }
+    };
+  `;
+
+  const slog = (...args) => console.info("[rkllm-sandbox]", ...args);
+  const swarn = (...args) => console.warn("[rkllm-sandbox]", ...args);
+
+  let quickjsWorker = null;
+  let pyodideWorker = null;
+  let activePyodideTimer = null;
+  const activeJobs = new Map();
+  const pendingPyAssetProxy = new Map();
+  let proxySeq = 1;
+
+  function makeWorker(source) {
+    const blob = new Blob([source], { type: "application/javascript" });
+    const url = URL.createObjectURL(blob);
+    const worker = new Worker(url);
+    URL.revokeObjectURL(url);
+    return worker;
+  }
+
+  function ensureQuickJSWorker() {
+    if (quickjsWorker) return quickjsWorker;
+    quickjsWorker = makeWorker(QUICKJS_WORKER_SRC);
+    quickjsWorker.onmessage = (ev) => {
+      const data = ev.data;
+      const job = activeJobs.get(data.id);
+      if (!job) return;
+      clearTimeout(job.timer);
+      activeJobs.delete(data.id);
+      slog("run-js done", { id: data.id, ok: data.ok, ms: Math.round(performance.now() - job.t0) });
+      window.parent.postMessage({ type: "sandbox-result", ...data }, "*");
+    };
+    quickjsWorker.onerror = (err) => {
+      for (const [id, job] of activeJobs.entries()) {
+        if (job.kind === "js") {
+          clearTimeout(job.timer);
+          activeJobs.delete(id);
+          window.parent.postMessage({
+            type: "sandbox-result",
+            id,
+            ok: false,
+            stdout: "",
+            stderr: "",
+            error: err.message || "QuickJS worker error",
+            images: []
+          }, "*");
+        }
+      }
+      quickjsWorker = null;
+    };
+    return quickjsWorker;
+  }
+
+  function ensurePyodideWorker() {
+    if (pyodideWorker) return pyodideWorker;
+    pyodideWorker = makeWorker(PYODIDE_WORKER_SRC);
+    pyodideWorker.onmessage = (ev) => {
+      const data = ev.data;
+      if (data && data.type === "pyodide-asset-request") {
+        const proxyId = proxySeq++;
+        pendingPyAssetProxy.set(proxyId, data.reqId);
+        window.parent.postMessage({
+          type: "sandbox-pyodide-asset-request",
+          proxyId,
+          filename: data.filename
+        }, "*");
+        return;
+      }
+      const job = activeJobs.get(data.id);
+      if (!job) return;
+      clearTimeout(job.timer);
+      activeJobs.delete(data.id);
+      slog("run-python done", { id: data.id, ok: data.ok, images: (data.images || []).length, ms: Math.round(performance.now() - job.t0) });
+      window.parent.postMessage({ type: "sandbox-result", ...data }, "*");
+    };
+    pyodideWorker.onerror = (err) => {
+      for (const [id, job] of activeJobs.entries()) {
+        if (job.kind === "python") {
+          clearTimeout(job.timer);
+          activeJobs.delete(id);
+          window.parent.postMessage({
+            type: "sandbox-result",
+            id,
+            ok: false,
+            stdout: "",
+            stderr: "",
+            error: err.message || "Pyodide worker error",
+            images: []
+          }, "*");
+        }
+      }
+      pyodideWorker = null;
+    };
+    return pyodideWorker;
+  }
+
+  window.addEventListener("message", (event) => {
+    const msg = event.data;
+    if (!msg) return;
+
+    if (msg.type === "sandbox-ping") {
+      window.parent.postMessage({ type: "sandbox-ready" }, "*");
+      return;
+    }
+
+    if (msg.type === "sandbox-pyodide-asset-response") {
+      const reqId = pendingPyAssetProxy.get(msg.proxyId);
+      if (reqId === undefined || !pyodideWorker) return;
+      pendingPyAssetProxy.delete(msg.proxyId);
+      pyodideWorker.postMessage({
+        type: "pyodide-asset-response",
+        reqId,
+        ok: msg.ok,
+        bytes: msg.bytes,
+        error: msg.error
+      });
+      return;
+    }
+
+    if (msg.type === "run-js") {
+      const worker = ensureQuickJSWorker();
+      const timeoutMs = msg.timeoutMs || 10000;
+      const t0 = performance.now();
+      slog("run-js start", { id: msg.id, codeChars: (msg.code || "").length, timeoutMs });
+      const timer = setTimeout(() => {
+        if (!activeJobs.has(msg.id)) return;
+        activeJobs.delete(msg.id);
+        swarn("run-js timeout, terminating worker", { id: msg.id, timeoutMs });
+        if (quickjsWorker) {
+          quickjsWorker.terminate();
+          quickjsWorker = null;
+        }
+        window.parent.postMessage({
+          type: "sandbox-result",
+          id: msg.id,
+          ok: false,
+          stdout: "",
+          stderr: "",
+          error: "Execution timed out after " + timeoutMs + "ms (worker terminated).",
+          images: []
+        }, "*");
+      }, timeoutMs + 500);
+      activeJobs.set(msg.id, { kind: "js", timer, t0 });
+      worker.postMessage({
+        type: "exec",
+        id: msg.id,
+        code: msg.code,
+        files: msg.files || {},
+        timeoutMs,
+        memoryLimitBytes: msg.memoryLimitBytes || 32 * 1024 * 1024,
+        bundleText: msg.bundleText,
+        wasmBytes: msg.wasmBytes
+      });
+      return;
+    }
+
+    if (msg.type === "run-python") {
+      const worker = ensurePyodideWorker();
+      const timeoutMs = msg.timeoutMs || 30000;
+      const t0 = performance.now();
+      slog("run-python start", { id: msg.id, codeChars: (msg.code || "").length, packages: msg.packages || [], timeoutMs });
+      const timer = setTimeout(() => {
+        if (!activeJobs.has(msg.id)) return;
+        activeJobs.delete(msg.id);
+        swarn("run-python timeout, terminating worker", { id: msg.id, timeoutMs });
+        if (pyodideWorker) {
+          pyodideWorker.terminate();
+          pyodideWorker = null;
+        }
+        window.parent.postMessage({
+          type: "sandbox-result",
+          id: msg.id,
+          ok: false,
+          stdout: "",
+          stderr: "",
+          error: "Python execution timed out after " + timeoutMs + "ms (worker terminated).",
+          images: []
+        }, "*");
+      }, timeoutMs);
+      activeJobs.set(msg.id, { kind: "python", timer, t0 });
+      worker.postMessage({
+        type: "exec",
+        id: msg.id,
+        code: msg.code,
+        files: msg.files || {},
+        packages: msg.packages || [],
+        assets: msg.assets
+      });
+    }
+  });
+
+  slog("ready (null-origin iframe, CSP connect-src 'none')");
+  window.parent.postMessage({ type: "sandbox-ready" }, "*");
+})();
+</script>
+</body>
+</html>

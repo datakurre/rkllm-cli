@@ -5,6 +5,7 @@ import json
 import re
 import uuid
 
+
 SUPPORTED_CHAT_TEMPLATES = ("auto", "chatml", "gemma4", "hf", "runtime")
 
 _THINK_OPEN_TAGS = (
@@ -17,8 +18,24 @@ _THINK_CLOSE_TAGS = ("</think>", "</|thought|>", "<channel|>")
 _TOOL_OPEN_TAG = "<tool_call>"
 _TOOL_CLOSE_TAGS = ("</tool_call>", "</tool>")
 
-_XML_FUNC_RE = re.compile(r"<function(?:=|\s+name=[\"'])([^>\"']+)[\"']?\s*>")
-_XML_PARAM_RE = re.compile(r"<parameter=([^>]+)>([\s\S]*?)</parameter>")
+_XML_FUNC_OPEN_RE = re.compile(
+    r"<function(?:\s*=\s*|\s+name\s*=\s*)[\"']?([^>\"'\s]+)[\"']?[^>]*>",
+    re.IGNORECASE,
+)
+_XML_FUNC_CLOSE_RE = re.compile(r"</function\s*>", re.IGNORECASE)
+_XML_PARAM_OPEN_RE = re.compile(
+    r"<parameter(?:\s*=\s*|\s+name\s*=\s*)[\"']?([^>\"'\s]+)[\"']?[^>]*>",
+    re.IGNORECASE,
+)
+_XML_PARAM_CLOSE_RE = re.compile(r"</parameter\s*>", re.IGNORECASE)
+_XML_NAME_TAG_RE = re.compile(
+    r"<(function[-_]?name|name)\s*>([^<]+)</\1\s*>",
+    re.IGNORECASE,
+)
+_XML_ARGS_WRAPPER_RE = re.compile(
+    r"<(function[-_]?arguments|arguments|args|parameters)\s*>([\s\S]*?)(?:</\1\s*>|$)",
+    re.IGNORECASE,
+)
 
 
 def is_gemma4_model(name: str) -> bool:
@@ -616,56 +633,161 @@ def _parse_xml_param_value(raw_val: str) -> Any:
     return value
 
 
-def parse_single_tool_call(body: str) -> ParsedToolCall | None:
-    text = body.strip()
-    if not text:
-        return None
-    # Strip optional markdown code fences inside <tool_call>
-    if text.startswith("```"):
-        lines = text.splitlines()
+def _strip_code_fence(text: str) -> str:
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
         if len(lines) >= 2 and lines[-1].strip().startswith("```"):
-            text = "\n".join(lines[1:-1]).strip()
+            return "\n".join(lines[1:-1]).strip()
+    return stripped
 
-    # 1. JSON tool call: {"name": "...", "arguments": {...}} or {"function": {...}}
+
+def _load_json_array_lenient(text: str) -> list[Any] | None:
+    if not text.lstrip().startswith("["):
+        return None
+    for candidate in (text, _repair_json_brackets(text)):
+        try:
+            val = json.loads(candidate, strict=False)
+            if isinstance(val, list):
+                return val
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+def _parse_json_tool_call_obj(obj: dict[str, Any]) -> ParsedToolCall | None:
+    fn = obj.get("function") if isinstance(obj.get("function"), dict) else obj
+    name = fn.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return None
+    name = name.strip()
+    if "arguments" in fn:
+        raw_args = fn["arguments"]
+    elif "parameters" in fn:
+        raw_args = fn["parameters"]
+    else:
+        raw_args = {}
+    if isinstance(raw_args, str):
+        stripped = raw_args.strip()
+        if not stripped:
+            args_str = "{}"
+        else:
+            repaired = _load_json_object_lenient(stripped)
+            args_str = (
+                json.dumps(repaired, ensure_ascii=False)
+                if repaired is not None
+                else stripped
+            )
+    else:
+        args_str = json.dumps(
+            raw_args if raw_args is not None else {}, ensure_ascii=False
+        )
+    return ParsedToolCall(id=_make_tool_call_id(), name=name, arguments=args_str)
+
+
+def _parse_xml_function_args(inner: str) -> dict[str, Any]:
+    param_matches = list(_XML_PARAM_OPEN_RE.finditer(inner))
+    if param_matches:
+        args: dict[str, Any] = {}
+        for idx, match in enumerate(param_matches):
+            key = match.group(1).strip()
+            val_start = match.end()
+            val_end = (
+                param_matches[idx + 1].start()
+                if idx + 1 < len(param_matches)
+                else len(inner)
+            )
+            segment = inner[val_start:val_end]
+            close_matches = list(_XML_PARAM_CLOSE_RE.finditer(segment))
+            raw_val = segment[: close_matches[-1].start()] if close_matches else segment
+            args[key] = _parse_xml_param_value(raw_val)
+        return args
+
+    # Fallback: JSON object directly inside <function=...> or wrapped in
+    # <function-arguments> / <arguments> / <args> / <parameters>
+    candidate = inner.strip()
+    if not candidate:
+        return {}
+    wrapper_match = _XML_ARGS_WRAPPER_RE.search(candidate)
+    if wrapper_match:
+        candidate = wrapper_match.group(2).strip()
+    candidate = _strip_code_fence(candidate)
+    obj = _load_json_object_lenient(candidate)
+    if isinstance(obj, dict):
+        return obj
+    return {}
+
+
+def parse_tool_calls(body: str) -> list[ParsedToolCall]:
+    text = _strip_code_fence(body)
+    if not text:
+        return []
+
+    # 1. JSON tool call(s): {"name": "...", "arguments": {...}}, {"function": {...}}, or [...]
     obj = _load_json_object_lenient(text)
     if isinstance(obj, dict):
-        fn = obj.get("function") if isinstance(obj.get("function"), dict) else obj
-        name = fn.get("name")
-        if isinstance(name, str) and name:
-            raw_args = fn.get("arguments", {})
-            if isinstance(raw_args, str):
-                stripped = raw_args.strip()
-                if not stripped:
-                    args_str = "{}"
-                else:
-                    repaired = _load_json_object_lenient(stripped)
-                    args_str = (
-                        json.dumps(repaired, ensure_ascii=False)
-                        if repaired is not None
-                        else stripped
-                    )
-            else:
-                args_str = json.dumps(
-                    raw_args if raw_args is not None else {}, ensure_ascii=False
-                )
-            return ParsedToolCall(
-                id=_make_tool_call_id(), name=name, arguments=args_str
-            )
+        parsed = _parse_json_tool_call_obj(obj)
+        if parsed is not None:
+            return [parsed]
 
-    # 2. XML tool call: <function=name><parameter=k>v</parameter></function>
-    fn_match = _XML_FUNC_RE.search(text)
-    if fn_match:
-        name = fn_match.group(1).strip()
-        args: dict[str, Any] = {}
-        for param_match in _XML_PARAM_RE.finditer(text):
-            key = param_match.group(1).strip()
-            args[key] = _parse_xml_param_value(param_match.group(2))
-        return ParsedToolCall(
-            id=_make_tool_call_id(),
-            name=name,
-            arguments=json.dumps(args, ensure_ascii=False),
-        )
-    return None
+    arr = _load_json_array_lenient(text)
+    if isinstance(arr, list):
+        calls = [
+            parsed
+            for item in arr
+            if isinstance(item, dict)
+            and (parsed := _parse_json_tool_call_obj(item)) is not None
+        ]
+        if calls:
+            return calls
+
+    # 2. XML tool call(s): one or more <function=name>...</function> blocks
+    fn_matches = list(_XML_FUNC_OPEN_RE.finditer(text))
+    if fn_matches:
+        calls: list[ParsedToolCall] = []
+        for idx, fn_match in enumerate(fn_matches):
+            name = fn_match.group(1).strip()
+            if not name:
+                continue
+            block_start = fn_match.end()
+            block_end = (
+                fn_matches[idx + 1].start() if idx + 1 < len(fn_matches) else len(text)
+            )
+            block = text[block_start:block_end]
+            close_matches = list(_XML_FUNC_CLOSE_RE.finditer(block))
+            inner = block[: close_matches[-1].start()] if close_matches else block
+            args = _parse_xml_function_args(inner)
+            calls.append(
+                ParsedToolCall(
+                    id=_make_tool_call_id(),
+                    name=name,
+                    arguments=json.dumps(args, ensure_ascii=False),
+                )
+            )
+        if calls:
+            return calls
+
+    # 3. XML fallback with <name> / <function-name> tag + params or JSON arguments
+    name_match = _XML_NAME_TAG_RE.search(text)
+    if name_match:
+        name = name_match.group(2).strip()
+        if name:
+            rest = text[: name_match.start()] + text[name_match.end() :]
+            args = _parse_xml_function_args(rest)
+            return [
+                ParsedToolCall(
+                    id=_make_tool_call_id(),
+                    name=name,
+                    arguments=json.dumps(args, ensure_ascii=False),
+                )
+            ]
+
+    return []
+
+
+def parse_single_tool_call(body: str) -> ParsedToolCall | None:
+    calls = parse_tool_calls(body)
+    return calls[0] if calls else None
 
 
 @dataclass
@@ -743,10 +865,10 @@ class OutputStreamParser:
                     self._tool_buf += self._buf[:close_pos]
                     self._buf = self._buf[close_pos + len(close_tag) :]
                     self.in_tool_call = False
-                    parsed = parse_single_tool_call(self._tool_buf)
-                    if parsed is not None:
-                        self.tool_calls.append(parsed)
-                        delta.tool_calls.append(parsed)
+                    parsed_calls = parse_tool_calls(self._tool_buf)
+                    if parsed_calls:
+                        self.tool_calls.extend(parsed_calls)
+                        delta.tool_calls.extend(parsed_calls)
                     else:
                         # Unparseable block: fall back to emitting raw content
                         raw = f"{_TOOL_OPEN_TAG}{self._tool_buf}{close_tag}"
@@ -759,10 +881,10 @@ class OutputStreamParser:
                     self._tool_buf += self._buf
                     self._buf = ""
                     self.in_tool_call = False
-                    parsed = parse_single_tool_call(self._tool_buf)
-                    if parsed is not None:
-                        self.tool_calls.append(parsed)
-                        delta.tool_calls.append(parsed)
+                    parsed_calls = parse_tool_calls(self._tool_buf)
+                    if parsed_calls:
+                        self.tool_calls.extend(parsed_calls)
+                        delta.tool_calls.extend(parsed_calls)
                     else:
                         raw = f"{_TOOL_OPEN_TAG}{self._tool_buf}"
                         self.full_content.append(raw)

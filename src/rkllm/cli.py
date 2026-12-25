@@ -9,6 +9,7 @@ import os
 import sys
 import typer
 
+
 cli = typer.Typer(help="RKLLM Runtime v2.0.0 CLI")
 
 
@@ -442,6 +443,33 @@ def serve(
             help="Directory containing compiled Elm PWA assets (index.html, elm.js, etc.).",
         ),
     ] = None,
+    web_fetch: Annotated[
+        bool,
+        typer.Option(
+            "--web-fetch/--no-web-fetch",
+            help="Enable SSRF-hardened POST /v1/tools/fetch endpoint for WebUI web_fetch tool.",
+        ),
+    ] = True,
+    pyodide_cache: Annotated[
+        bool,
+        typer.Option(
+            "--pyodide-cache/--no-pyodide-cache",
+            help="Enable SHA-256 verified /vendor/pyodide/* pull-through cache for browser Python WASM sandbox.",
+        ),
+    ] = True,
+    pyodide_cache_dir: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_PYODIDE_CACHE_DIR",
+            help="Disk cache directory for verified Pyodide assets/wheels (defaults to ~/.cache/rkllm/pyodide/<ver>).",
+        ),
+    ] = None,
+    pyodide_max_cache_mb: Annotated[
+        int,
+        typer.Option(
+            help="Maximum disk quota (MiB) for the Pyodide pull-through cache.",
+        ),
+    ] = 500,
     perf: Annotated[
         bool,
         typer.Option(
@@ -494,6 +522,10 @@ def serve(
         prompt_cache_path=prompt_cache_path,
         api_key=api_key,
         webui_dir=webui_dir if webui else None,
+        enable_web_fetch=web_fetch,
+        enable_pyodide_cache=pyodide_cache,
+        pyodide_cache_dir=pyodide_cache_dir,
+        pyodide_max_cache_mb=pyodide_max_cache_mb,
         show_perf=perf,
     )
     engine = RKLLMServerEngine(config)

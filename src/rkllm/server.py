@@ -19,10 +19,15 @@ from pydantic import Field
 from rkllm.chat import OutputStreamParser
 from rkllm.chat import prepare_chat_prompt
 from rkllm.chat import resolve_chat_template
+from rkllm.pyodide_cache import PyodideAssetCache
+from rkllm.pyodide_cache import PyodideCacheError
 from rkllm.RKLLM import RKLLM
 from rkllm.types import LLMCallState
 from rkllm.types import RKLLMCheckpointParam
 from rkllm.types import RKLLMSamplingParam
+from rkllm.web_fetch import DEFAULT_MAX_CHARS
+from rkllm.web_fetch import safe_web_fetch
+from rkllm.web_fetch import WebFetchError
 from typing import Any
 import asyncio
 import json
@@ -30,6 +35,7 @@ import logging
 import sys
 import time
 import uuid
+
 
 logger = logging.getLogger("rkllm.server")
 
@@ -58,6 +64,10 @@ class ServerConfig:
     prompt_cache_path: str | None = None
     api_key: str | None = None
     webui_dir: str | None = None
+    enable_web_fetch: bool = True
+    enable_pyodide_cache: bool = True
+    pyodide_cache_dir: str | None = None
+    pyodide_max_cache_mb: int = 500
     show_perf: bool = False
     created: int = field(default_factory=lambda: int(time.time()))
 
@@ -130,6 +140,13 @@ class CompletionRequest(BaseModel):
     frequency_penalty: float | None = None
     presence_penalty: float | None = None
     stop: str | list[str] | None = None
+
+
+class WebFetchRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    url: str = Field(..., min_length=1, max_length=4096)
+    max_chars: int = DEFAULT_MAX_CHARS
 
 
 def _normalize_stop(stop: str | list[str] | None) -> list[str]:
@@ -507,7 +524,12 @@ def _sse_line(payload: dict[str, Any]) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
-def create_app(engine: RKLLMServerEngine) -> FastAPI:
+def create_app(
+    engine: RKLLMServerEngine,
+    *,
+    web_fetcher=safe_web_fetch,
+    pyodide_cache: PyodideAssetCache | None = None,
+) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         engine.start()
@@ -551,6 +573,27 @@ def create_app(engine: RKLLMServerEngine) -> FastAPI:
         if candidate.is_dir() and (candidate / "index.html").is_file():
             webui_root = candidate.resolve()
 
+    resolved_pyodide_cache = pyodide_cache
+    if resolved_pyodide_cache is None and engine.config.enable_pyodide_cache:
+        bundled_lock = (
+            webui_root / "vendor" / "pyodide" / "pyodide-lock.json"
+            if webui_root is not None
+            else None
+        )
+        resolved_pyodide_cache = PyodideAssetCache(
+            cache_dir=engine.config.pyodide_cache_dir,
+            lockfile_path=(
+                bundled_lock if (bundled_lock and bundled_lock.is_file()) else None
+            ),
+            max_cache_bytes=max(1, engine.config.pyodide_max_cache_mb) * 1024 * 1024,
+        )
+
+    quickjs_available = (
+        webui_root is not None
+        and (webui_root / "vendor" / "quickjs" / "quickjs.js").is_file()
+        and (webui_root / "vendor" / "quickjs" / "emscripten-module.wasm").is_file()
+    )
+
     @app.get("/health")
     async def health():
         return {
@@ -562,6 +605,9 @@ def create_app(engine: RKLLMServerEngine) -> FastAPI:
             "chat_template": engine.chat_template,
             "checkpoint": engine.config.checkpoint,
             "webui": webui_root is not None,
+            "web_fetch": engine.config.enable_web_fetch,
+            "quickjs": quickjs_available,
+            "pyodide": resolved_pyodide_cache is not None,
         }
 
     @app.get("/v1/models", dependencies=[Depends(verify_auth)])
@@ -593,6 +639,36 @@ def create_app(engine: RKLLMServerEngine) -> FastAPI:
     async def clear_kv_cache(keep_system_prompt: bool = False):
         await engine.clear_kv_cache(keep_system_prompt=keep_system_prompt)
         return {"status": "cleared", "keep_system_prompt": keep_system_prompt}
+
+    @app.post("/v1/tools/fetch", dependencies=[Depends(verify_auth)])
+    async def tools_web_fetch(req: WebFetchRequest):
+        if not engine.config.enable_web_fetch:
+            return _openai_error(403, "web_fetch tool is disabled on this server.")
+        try:
+            result = await asyncio.to_thread(
+                web_fetcher, req.url, max_chars=req.max_chars
+            )
+        except WebFetchError as exc:
+            return _openai_error(exc.status_code, exc.message)
+        return result.to_dict()
+
+    @app.get("/vendor/pyodide/{filename}", include_in_schema=False)
+    async def vendor_pyodide_asset(filename: str):
+        if resolved_pyodide_cache is None:
+            raise HTTPException(
+                status_code=404, detail="Pyodide asset cache is disabled."
+            )
+        try:
+            asset_path, media_type = await asyncio.to_thread(
+                resolved_pyodide_cache.get_asset, filename
+            )
+        except PyodideCacheError as exc:
+            return _openai_error(exc.status_code, exc.message)
+        return FileResponse(
+            asset_path,
+            media_type=media_type,
+            headers={"Cache-Control": "public, max-age=31536000, immutable"},
+        )
 
     @app.post("/v1/chat/completions", dependencies=[Depends(verify_auth)])
     async def chat_completions(req: ChatCompletionRequest, request: Request):
@@ -1091,8 +1167,21 @@ def create_app(engine: RKLLMServerEngine) -> FastAPI:
             }
 
     if webui_root is not None:
+        _sandbox_csp = (
+            "default-src 'none'; "
+            "script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; "
+            "worker-src blob:; "
+            "connect-src 'none';"
+        )
         _static_assets: dict[str, tuple[str, dict[str, str]]] = {
             "index.html": ("text/html; charset=utf-8", {"Cache-Control": "no-cache"}),
+            "sandbox.html": (
+                "text/html; charset=utf-8",
+                {
+                    "Cache-Control": "no-cache",
+                    "Content-Security-Policy": _sandbox_csp,
+                },
+            ),
             "elm.js": (
                 "application/javascript; charset=utf-8",
                 {"Cache-Control": "no-cache"},
@@ -1109,6 +1198,10 @@ def create_app(engine: RKLLMServerEngine) -> FastAPI:
                 "image/svg+xml",
                 {"Cache-Control": "public, max-age=86400"},
             ),
+        }
+        _quickjs_assets: dict[str, str] = {
+            "quickjs.js": "application/javascript; charset=utf-8",
+            "emscripten-module.wasm": "application/wasm",
         }
 
         def _serve_asset(filename: str) -> FileResponse:
@@ -1128,6 +1221,10 @@ def create_app(engine: RKLLMServerEngine) -> FastAPI:
         async def webui_index_html():
             return _serve_asset("index.html")
 
+        @app.get("/sandbox.html", include_in_schema=False)
+        async def webui_sandbox_html():
+            return _serve_asset("sandbox.html")
+
         @app.get("/elm.js", include_in_schema=False)
         async def webui_elm_js():
             return _serve_asset("elm.js")
@@ -1143,5 +1240,23 @@ def create_app(engine: RKLLMServerEngine) -> FastAPI:
         @app.get("/icon.svg", include_in_schema=False)
         async def webui_icon():
             return _serve_asset("icon.svg")
+
+        @app.get("/vendor/quickjs/{filename}", include_in_schema=False)
+        async def vendor_quickjs_asset(filename: str):
+            media_type = _quickjs_assets.get(filename)
+            if media_type is None:
+                raise HTTPException(
+                    status_code=404, detail=f"QuickJS asset '{filename}' not found"
+                )
+            asset_path = webui_root / "vendor" / "quickjs" / filename
+            if not asset_path.is_file():
+                raise HTTPException(
+                    status_code=404, detail=f"QuickJS asset '{filename}' not found"
+                )
+            return FileResponse(
+                asset_path,
+                media_type=media_type,
+                headers={"Cache-Control": "public, max-age=31536000, immutable"},
+            )
 
     return app

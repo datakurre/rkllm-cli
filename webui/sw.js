@@ -1,5 +1,14 @@
-const CACHE_NAME = "rkllm-pwa-v1";
-const STATIC_ASSETS = ["/", "/index.html", "/elm.js", "/manifest.webmanifest", "/icon.svg"];
+const CACHE_NAME = "rkllm-pwa-v2";
+const STATIC_ASSETS = [
+  "/",
+  "/index.html",
+  "/sandbox.html",
+  "/elm.js",
+  "/manifest.webmanifest",
+  "/icon.svg",
+  "/vendor/quickjs/quickjs.js",
+  "/vendor/quickjs/emscripten-module.wasm"
+];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -23,6 +32,23 @@ self.addEventListener("fetch", (event) => {
     url.pathname.startsWith("/v1/") ||
     url.pathname === "/health"
   ) {
+    return;
+  }
+
+  // Immutable vendor assets (QuickJS & Pyodide): cache-first for fast offline reuse.
+  if (url.pathname.startsWith("/vendor/")) {
+    event.respondWith(
+      caches.match(event.request).then((cached) => {
+        if (cached) return cached;
+        return fetch(event.request).then((response) => {
+          if (response.ok && url.origin === self.location.origin) {
+            const copy = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
+          }
+          return response;
+        });
+      })
+    );
     return;
   }
 

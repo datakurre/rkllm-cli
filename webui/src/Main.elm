@@ -22,6 +22,12 @@ port startStream : Encode.Value -> Cmd msg
 port abortStream : () -> Cmd msg
 
 
+port executeTool : Encode.Value -> Cmd msg
+
+
+port pickFiles : () -> Cmd msg
+
+
 port copyText : String -> Cmd msg
 
 
@@ -29,6 +35,12 @@ port scrollBottom : () -> Cmd msg
 
 
 port onStreamEvent : (Encode.Value -> msg) -> Sub msg
+
+
+port onToolResult : (Encode.Value -> msg) -> Sub msg
+
+
+port onFilesAttached : (Encode.Value -> msg) -> Sub msg
 
 
 
@@ -47,6 +59,11 @@ main =
 
 
 -- MODEL
+
+
+maxToolRounds : Int
+maxToolRounds =
+    5
 
 
 type alias Flags =
@@ -68,6 +85,17 @@ type alias Settings =
     , temperature : String
     , maxTokens : String
     , apiKey : String
+    , enableWebFetch : Bool
+    , enableJsSandbox : Bool
+    , enablePySandbox : Bool
+    , confirmWebFetch : Bool
+    }
+
+
+type alias AttachedFile =
+    { name : String
+    , size : Int
+    , content : String
     }
 
 
@@ -78,9 +106,17 @@ type alias MessageStats =
     }
 
 
+type alias ToolCall =
+    { id : String
+    , name : String
+    , arguments : String
+    }
+
+
 type Role
     = UserRole
     | AssistantRole
+    | ToolRole
 
 
 type alias ChatMessage =
@@ -89,6 +125,11 @@ type alias ChatMessage =
     , content : String
     , reasoning : String
     , stats : Maybe MessageStats
+    , toolCalls : List ToolCall
+    , toolCallId : Maybe String
+    , toolName : Maybe String
+    , toolOk : Bool
+    , images : List String
     }
 
 
@@ -107,6 +148,9 @@ type alias HealthInfo =
     , maxContextLen : Int
     , chatTemplate : String
     , checkpoint : Bool
+    , webFetch : Bool
+    , quickjs : Bool
+    , pyodide : Bool
     }
 
 
@@ -114,6 +158,12 @@ type HealthState
     = HealthLoading
     | HealthOk HealthInfo
     | HealthError String
+
+
+type alias PendingApproval =
+    { call : ToolCall
+    , url : String
+    }
 
 
 type alias Model =
@@ -125,6 +175,12 @@ type alias Model =
     , settings : Settings
     , health : HealthState
     , streaming : Bool
+    , runningTool : Maybe ToolCall
+    , toolQueue : List ToolCall
+    , pendingApproval : Maybe PendingApproval
+    , toolRound : Int
+    , lastUserPrompt : String
+    , attachedFiles : List AttachedFile
     , errorBanner : Maybe String
     , statusNotice : Maybe String
     , sidebarOpen : Bool
@@ -140,6 +196,10 @@ defaultSettings =
     , temperature = "0.7"
     , maxTokens = ""
     , apiKey = ""
+    , enableWebFetch = False
+    , enableJsSandbox = False
+    , enablePySandbox = False
+    , confirmWebFetch = True
     }
 
 
@@ -205,6 +265,12 @@ init rawFlags =
             , settings = settings
             , health = HealthLoading
             , streaming = False
+            , runningTool = Nothing
+            , toolQueue = []
+            , pendingApproval = Nothing
+            , toolRound = 0
+            , lastUserPrompt = ""
+            , attachedFiles = []
             , errorBanner = Nothing
             , statusNotice = Nothing
             , sidebarOpen = False
@@ -227,6 +293,12 @@ type Msg
     | SendStarter String
     | AbortGeneration
     | StreamEventReceived Decode.Value
+    | ToolResultReceived Decode.Value
+    | ApprovePendingTool
+    | DenyPendingTool
+    | PickFiles
+    | FilesAttached Decode.Value
+    | RemoveAttachedFile String
     | NewChat
     | SelectChat String
     | DeleteChat String
@@ -234,6 +306,10 @@ type Msg
     | CloseSidebar
     | ToggleSettings
     | ToggleThinking
+    | ToggleWebFetch
+    | ToggleJsSandbox
+    | TogglePySandbox
+    | ToggleConfirmWebFetch
     | UpdateSystemPrompt String
     | UpdateTemperature String
     | UpdateMaxTokens String
@@ -247,6 +323,11 @@ type Msg
 
 
 -- UPDATE
+
+
+isBusy : Model -> Bool
+isBusy model =
+    model.streaming || model.runningTool /= Nothing || model.pendingApproval /= Nothing
 
 
 update : Msg -> Model -> ( Model, Cmd Msg )
@@ -272,10 +353,21 @@ update msg model =
 
         AbortGeneration ->
             if model.streaming then
-                ( model, abortStream () )
+                ( { model
+                    | toolQueue = []
+                    , pendingApproval = Nothing
+                  }
+                , abortStream ()
+                )
 
             else
-                ( model, Cmd.none )
+                ( { model
+                    | runningTool = Nothing
+                    , toolQueue = []
+                    , pendingApproval = Nothing
+                  }
+                , Cmd.none
+                )
 
         StreamEventReceived rawVal ->
             case Decode.decodeValue streamEventDecoder rawVal of
@@ -293,16 +385,40 @@ update msg model =
                     in
                     ( updated, scrollBottom () )
 
-                Ok (StreamDone stats) ->
+                Ok (ToolCallChunk tc) ->
+                    let
+                        updated =
+                            appendToLastAssistant
+                                (\m -> { m | toolCalls = m.toolCalls ++ [ tc ] })
+                                model
+                    in
+                    ( updated, scrollBottom () )
+
+                Ok (StreamDone stats _) ->
                     let
                         updated =
                             model
                                 |> appendToLastAssistant (\m -> { m | stats = Just stats })
                                 |> (\m -> { m | streaming = False })
+
+                        pendingCalls =
+                            lastAssistantToolCalls updated
                     in
-                    ( updated
-                    , Cmd.batch [ persist updated, fetchHealth, scrollBottom () ]
-                    )
+                    if not (List.isEmpty pendingCalls) && updated.toolRound < maxToolRounds then
+                        processNextToolCall { updated | toolQueue = pendingCalls }
+
+                    else
+                        let
+                            finalModel =
+                                if not (List.isEmpty pendingCalls) then
+                                    { updated | statusNotice = Just "Reached max tool rounds (5)." }
+
+                                else
+                                    updated
+                        in
+                        ( finalModel
+                        , Cmd.batch [ persist finalModel, fetchHealth, scrollBottom () ]
+                        )
 
                 Ok (StreamAborted elapsedMs) ->
                     let
@@ -321,7 +437,14 @@ update msg model =
                                         in
                                         { m | stats = Just { existing | elapsedMs = elapsedMs } }
                                     )
-                                |> (\m -> { m | streaming = False, statusNotice = Just "Generation stopped." })
+                                |> (\m ->
+                                        { m
+                                            | streaming = False
+                                            , toolQueue = []
+                                            , pendingApproval = Nothing
+                                            , statusNotice = Just "Generation stopped."
+                                        }
+                                   )
                     in
                     ( updated
                     , Cmd.batch [ persist updated, fetchHealth ]
@@ -332,6 +455,8 @@ update msg model =
                         updated =
                             { model
                                 | streaming = False
+                                , toolQueue = []
+                                , pendingApproval = Nothing
                                 , errorBanner = Just errMsg
                             }
                     in
@@ -340,8 +465,101 @@ update msg model =
                 Err _ ->
                     ( model, Cmd.none )
 
+        ApprovePendingTool ->
+            case model.pendingApproval of
+                Just pending ->
+                    let
+                        nextModel =
+                            { model
+                                | pendingApproval = Nothing
+                                , runningTool = Just pending.call
+                                , statusNotice = Just ("Running " ++ pending.call.name ++ "…")
+                            }
+                    in
+                    ( nextModel, dispatchToolCall nextModel pending.call )
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        DenyPendingTool ->
+            case model.pendingApproval of
+                Just pending ->
+                    let
+                        deniedText =
+                            "User denied web_fetch for URL: " ++ pending.url
+
+                        withResult =
+                            appendToolResultMessage
+                                { callId = pending.call.id
+                                , name = pending.call.name
+                                , ok = False
+                                , output = deniedText
+                                , images = []
+                                }
+                                { model | pendingApproval = Nothing }
+                    in
+                    continueAfterToolResult withResult
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        ToolResultReceived rawVal ->
+            case Decode.decodeValue toolResultDecoder rawVal of
+                Ok res ->
+                    let
+                        toolName =
+                            model.runningTool
+                                |> Maybe.map .name
+                                |> Maybe.withDefault "tool"
+
+                        withResult =
+                            appendToolResultMessage
+                                { callId = res.callId
+                                , name = toolName
+                                , ok = res.ok
+                                , output = res.output
+                                , images = res.images
+                                }
+                                { model | runningTool = Nothing }
+                    in
+                    continueAfterToolResult withResult
+
+                Err _ ->
+                    ( { model | runningTool = Nothing }, Cmd.none )
+
+        PickFiles ->
+            ( model, pickFiles () )
+
+        FilesAttached rawVal ->
+            case Decode.decodeValue (Decode.list attachedFileDecoder) rawVal of
+                Ok newFiles ->
+                    let
+                        newNames =
+                            List.map .name newFiles
+
+                        kept =
+                            List.filter (\f -> not (List.member f.name newNames)) model.attachedFiles
+
+                        merged =
+                            kept ++ newFiles
+                    in
+                    ( { model
+                        | attachedFiles = merged
+                        , statusNotice = Just ("Attached " ++ String.fromInt (List.length newFiles) ++ " local file(s) for browser WASM analysis.")
+                      }
+                    , Cmd.none
+                    )
+
+                Err _ ->
+                    ( model, Cmd.none )
+
+        RemoveAttachedFile fname ->
+            ( { model | attachedFiles = List.filter (\f -> f.name /= fname) model.attachedFiles }
+            , Cmd.none
+            )
+
         NewChat ->
-            if model.streaming then
+            if isBusy model then
                 ( model, Cmd.none )
 
             else
@@ -361,12 +579,13 @@ update msg model =
                             , errorBanner = Nothing
                             , statusNotice = Nothing
                             , sidebarOpen = False
+                            , toolRound = 0
                         }
                 in
                 ( updated, persist updated )
 
         SelectChat cid ->
-            if model.streaming then
+            if isBusy model then
                 ( model, Cmd.none )
 
             else
@@ -377,12 +596,13 @@ update msg model =
                             , errorBanner = Nothing
                             , statusNotice = Nothing
                             , sidebarOpen = False
+                            , toolRound = 0
                         }
                 in
                 ( updated, Cmd.batch [ persist updated, scrollBottom () ] )
 
         DeleteChat cid ->
-            if model.streaming then
+            if isBusy model then
                 ( model, Cmd.none )
 
             else
@@ -429,54 +649,31 @@ update msg model =
             ( { model | settingsOpen = not model.settingsOpen, statusNotice = Nothing }, Cmd.none )
 
         ToggleThinking ->
-            let
-                s =
-                    model.settings
+            updateSettings (\s -> { s | enableThinking = not s.enableThinking }) model
 
-                updated =
-                    { model | settings = { s | enableThinking = not s.enableThinking } }
-            in
-            ( updated, persist updated )
+        ToggleWebFetch ->
+            updateSettings (\s -> { s | enableWebFetch = not s.enableWebFetch }) model
+
+        ToggleJsSandbox ->
+            updateSettings (\s -> { s | enableJsSandbox = not s.enableJsSandbox }) model
+
+        TogglePySandbox ->
+            updateSettings (\s -> { s | enablePySandbox = not s.enablePySandbox }) model
+
+        ToggleConfirmWebFetch ->
+            updateSettings (\s -> { s | confirmWebFetch = not s.confirmWebFetch }) model
 
         UpdateSystemPrompt val ->
-            let
-                s =
-                    model.settings
-
-                updated =
-                    { model | settings = { s | systemPrompt = val } }
-            in
-            ( updated, persist updated )
+            updateSettings (\s -> { s | systemPrompt = val }) model
 
         UpdateTemperature val ->
-            let
-                s =
-                    model.settings
-
-                updated =
-                    { model | settings = { s | temperature = val } }
-            in
-            ( updated, persist updated )
+            updateSettings (\s -> { s | temperature = val }) model
 
         UpdateMaxTokens val ->
-            let
-                s =
-                    model.settings
-
-                updated =
-                    { model | settings = { s | maxTokens = val } }
-            in
-            ( updated, persist updated )
+            updateSettings (\s -> { s | maxTokens = val }) model
 
         UpdateApiKey val ->
-            let
-                s =
-                    model.settings
-
-                updated =
-                    { model | settings = { s | apiKey = val } }
-            in
-            ( updated, persist updated )
+            updateSettings (\s -> { s | apiKey = val }) model
 
         ClearKvCache ->
             ( { model | statusNotice = Just "Clearing NPU KV cache..." }
@@ -499,13 +696,22 @@ update msg model =
             ( model, Cmd.none )
 
 
+updateSettings : (Settings -> Settings) -> Model -> ( Model, Cmd Msg )
+updateSettings fn model =
+    let
+        updated =
+            { model | settings = fn model.settings }
+    in
+    ( updated, persist updated )
+
+
 sendUserMessage : String -> Model -> ( Model, Cmd Msg )
 sendUserMessage rawText model =
     let
         trimmed =
             String.trim rawText
     in
-    if model.streaming || String.isEmpty trimmed then
+    if isBusy model || String.isEmpty trimmed then
         ( model, Cmd.none )
 
     else
@@ -516,15 +722,15 @@ sendUserMessage rawText model =
                 , content = trimmed
                 , reasoning = ""
                 , stats = Nothing
+                , toolCalls = []
+                , toolCallId = Nothing
+                , toolName = Nothing
+                , toolOk = True
+                , images = []
                 }
 
             assistantMsg =
-                { id = model.nextMsgId + 1
-                , role = AssistantRole
-                , content = ""
-                , reasoning = ""
-                , stats = Nothing
-                }
+                emptyAssistantMessage (model.nextMsgId + 1)
 
             updatedConvs =
                 List.map
@@ -548,44 +754,225 @@ sendUserMessage rawText model =
                     )
                     model.conversations
 
-            activeMessages =
-                updatedConvs
-                    |> List.filter (\c -> c.id == model.activeId)
-                    |> List.head
-                    |> Maybe.map .messages
-                    |> Maybe.withDefault []
-                    -- Exclude the empty assistant placeholder we just appended
-                    |> List.filter (\m -> m.id /= assistantMsg.id)
-
-            modelName =
-                case model.health of
-                    HealthOk h ->
-                        h.model
-
-                    _ ->
-                        "rkllm"
-
-            payload =
-                encodeStreamRequest
-                    { model = modelName
-                    , settings = model.settings
-                    , messages = activeMessages
-                    }
-
             updatedModel =
                 { model
                     | conversations = updatedConvs
                     , nextMsgId = model.nextMsgId + 2
                     , draft = ""
                     , streaming = True
+                    , runningTool = Nothing
+                    , toolQueue = []
+                    , pendingApproval = Nothing
+                    , toolRound = 0
+                    , lastUserPrompt = trimmed
                     , errorBanner = Nothing
                     , statusNotice = Nothing
                     , copiedBlockId = Nothing
                 }
         in
-        ( updatedModel
-        , Cmd.batch [ persist updatedModel, startStream payload, scrollBottom () ]
+        launchAssistantStream assistantMsg.id updatedModel
+
+
+emptyAssistantMessage : Int -> ChatMessage
+emptyAssistantMessage msgId =
+    { id = msgId
+    , role = AssistantRole
+    , content = ""
+    , reasoning = ""
+    , stats = Nothing
+    , toolCalls = []
+    , toolCallId = Nothing
+    , toolName = Nothing
+    , toolOk = True
+    , images = []
+    }
+
+
+launchAssistantStream : Int -> Model -> ( Model, Cmd Msg )
+launchAssistantStream placeholderId model =
+    let
+        activeMessages =
+            (activeConversation model).messages
+                |> List.filter (\m -> m.id /= placeholderId)
+
+        modelName =
+            case model.health of
+                HealthOk h ->
+                    h.model
+
+                _ ->
+                    "rkllm"
+
+        enabledTools =
+            buildEnabledTools model
+
+        payload =
+            encodeStreamRequest
+                { model = modelName
+                , settings = model.settings
+                , messages = activeMessages
+                , tools = enabledTools
+                , attachedFiles = model.attachedFiles
+                }
+    in
+    ( model
+    , Cmd.batch [ persist model, startStream payload, scrollBottom () ]
+    )
+
+
+lastAssistantToolCalls : Model -> List ToolCall
+lastAssistantToolCalls model =
+    (activeConversation model).messages
+        |> List.reverse
+        |> List.head
+        |> Maybe.map .toolCalls
+        |> Maybe.withDefault []
+
+
+processNextToolCall : Model -> ( Model, Cmd Msg )
+processNextToolCall model =
+    case model.toolQueue of
+        [] ->
+            -- All tool calls for this round completed; send tool outputs back to the model
+            let
+                assistantMsg =
+                    emptyAssistantMessage model.nextMsgId
+
+                updatedConvs =
+                    List.map
+                        (\conv ->
+                            if conv.id == model.activeId then
+                                { conv | messages = conv.messages ++ [ assistantMsg ] }
+
+                            else
+                                conv
+                        )
+                        model.conversations
+
+                nextModel =
+                    { model
+                        | conversations = updatedConvs
+                        , nextMsgId = model.nextMsgId + 1
+                        , streaming = True
+                        , toolRound = model.toolRound + 1
+                        , statusNotice = Nothing
+                    }
+            in
+            launchAssistantStream assistantMsg.id nextModel
+
+        nextCall :: rest ->
+            let
+                mRest =
+                    { model | toolQueue = rest }
+            in
+            if nextCall.name == "web_fetch" then
+                let
+                    targetUrl =
+                        extractUrlArg nextCall.arguments
+
+                    userExplicitlyTypedUrl =
+                        not (String.isEmpty targetUrl)
+                            && String.contains targetUrl model.lastUserPrompt
+                in
+                if model.settings.confirmWebFetch && not userExplicitlyTypedUrl then
+                    let
+                        waiting =
+                            { mRest
+                                | pendingApproval = Just { call = nextCall, url = targetUrl }
+                                , statusNotice = Just "Waiting for web_fetch approval…"
+                            }
+                    in
+                    ( waiting, Cmd.batch [ persist waiting, scrollBottom () ] )
+
+                else
+                    let
+                        running =
+                            { mRest
+                                | runningTool = Just nextCall
+                                , statusNotice = Just ("Fetching " ++ targetUrl ++ "…")
+                            }
+                    in
+                    ( running, Cmd.batch [ persist running, dispatchToolCall running nextCall, scrollBottom () ] )
+
+            else
+                let
+                    label =
+                        if nextCall.name == "run_python" then
+                            "Running Python WASM sandbox…"
+
+                        else
+                            "Running JS WASM sandbox…"
+
+                    running =
+                        { mRest
+                            | runningTool = Just nextCall
+                            , statusNotice = Just label
+                        }
+                in
+                ( running, Cmd.batch [ persist running, dispatchToolCall running nextCall, scrollBottom () ] )
+
+
+continueAfterToolResult : Model -> ( Model, Cmd Msg )
+continueAfterToolResult model =
+    processNextToolCall model
+
+
+appendToolResultMessage :
+    { callId : String, name : String, ok : Bool, output : String, images : List String }
+    -> Model
+    -> Model
+appendToolResultMessage res model =
+    let
+        toolMsg =
+            { id = model.nextMsgId
+            , role = ToolRole
+            , content = res.output
+            , reasoning = ""
+            , stats = Nothing
+            , toolCalls = []
+            , toolCallId = Just res.callId
+            , toolName = Just res.name
+            , toolOk = res.ok
+            , images = res.images
+            }
+
+        updatedConvs =
+            List.map
+                (\conv ->
+                    if conv.id == model.activeId then
+                        { conv | messages = conv.messages ++ [ toolMsg ] }
+
+                    else
+                        conv
+                )
+                model.conversations
+    in
+    { model
+        | conversations = updatedConvs
+        , nextMsgId = model.nextMsgId + 1
+    }
+
+
+dispatchToolCall : Model -> ToolCall -> Cmd Msg
+dispatchToolCall model call =
+    executeTool
+        (Encode.object
+            [ ( "callId", Encode.string call.id )
+            , ( "name", Encode.string call.name )
+            , ( "arguments", Encode.string call.arguments )
+            , ( "apiKey", Encode.string model.settings.apiKey )
+            , ( "files"
+              , Encode.object
+                    (List.map (\f -> ( f.name, Encode.string f.content )) model.attachedFiles)
+              )
+            ]
         )
+
+
+extractUrlArg : String -> String
+extractUrlArg rawArgs =
+    Decode.decodeString (Decode.field "url" Decode.string) rawArgs
+        |> Result.withDefault rawArgs
 
 
 truncateTitle : String -> String
@@ -630,6 +1017,127 @@ appendToLastAssistant fn model =
                 model.conversations
     in
     { model | conversations = updatedConvs }
+
+
+
+-- TOOL DEFINITIONS
+
+
+buildEnabledTools : Model -> List Encode.Value
+buildEnabledTools model =
+    let
+        ( srvFetch, srvQjs, srvPy ) =
+            case model.health of
+                HealthOk h ->
+                    ( h.webFetch, h.quickjs, h.pyodide )
+
+                _ ->
+                    ( True, True, True )
+
+        webFetchTool =
+            if model.settings.enableWebFetch && srvFetch then
+                [ Encode.object
+                    [ ( "type", Encode.string "function" )
+                    , ( "function"
+                      , Encode.object
+                            [ ( "name", Encode.string "web_fetch" )
+                            , ( "description", Encode.string "Fetch a public HTTP/HTTPS web page and return extracted readable text/Markdown." )
+                            , ( "parameters"
+                              , Encode.object
+                                    [ ( "type", Encode.string "object" )
+                                    , ( "properties"
+                                      , Encode.object
+                                            [ ( "url"
+                                              , Encode.object
+                                                    [ ( "type", Encode.string "string" )
+                                                    , ( "description", Encode.string "Public http:// or https:// URL to fetch." )
+                                                    ]
+                                              )
+                                            ]
+                                      )
+                                    , ( "required", Encode.list Encode.string [ "url" ] )
+                                    ]
+                              )
+                            ]
+                      )
+                    ]
+                ]
+
+            else
+                []
+
+        jsTool =
+            if model.settings.enableJsSandbox && srvQjs then
+                [ Encode.object
+                    [ ( "type", Encode.string "function" )
+                    , ( "function"
+                      , Encode.object
+                            [ ( "name", Encode.string "run_js" )
+                            , ( "description", Encode.string "Run JavaScript inside an isolated QuickJS WebAssembly sandbox (no network/DOM). Use console.log() or return a value. Any user-attached files are available read-only in global FILES[filename]." )
+                            , ( "parameters"
+                              , Encode.object
+                                    [ ( "type", Encode.string "object" )
+                                    , ( "properties"
+                                      , Encode.object
+                                            [ ( "code"
+                                              , Encode.object
+                                                    [ ( "type", Encode.string "string" )
+                                                    , ( "description", Encode.string "JavaScript code to execute." )
+                                                    ]
+                                              )
+                                            ]
+                                      )
+                                    , ( "required", Encode.list Encode.string [ "code" ] )
+                                    ]
+                              )
+                            ]
+                      )
+                    ]
+                ]
+
+            else
+                []
+
+        pyTool =
+            if model.settings.enablePySandbox && srvPy then
+                [ Encode.object
+                    [ ( "type", Encode.string "function" )
+                    , ( "function"
+                      , Encode.object
+                            [ ( "name", Encode.string "run_python" )
+                            , ( "description", Encode.string "Run Python inside an isolated Pyodide WebAssembly sandbox (no network). Supports numpy, pandas, matplotlib (figures render inline). Attached files are available in FILES[filename] and /files/<filename>." )
+                            , ( "parameters"
+                              , Encode.object
+                                    [ ( "type", Encode.string "object" )
+                                    , ( "properties"
+                                      , Encode.object
+                                            [ ( "code"
+                                              , Encode.object
+                                                    [ ( "type", Encode.string "string" )
+                                                    , ( "description", Encode.string "Python code to execute." )
+                                                    ]
+                                              )
+                                            , ( "packages"
+                                              , Encode.object
+                                                    [ ( "type", Encode.string "array" )
+                                                    , ( "items", Encode.object [ ( "type", Encode.string "string" ) ] )
+                                                    , ( "description", Encode.string "Optional Pyodide packages to load (e.g. ['numpy', 'pandas', 'matplotlib'])." )
+                                                    ]
+                                              )
+                                            ]
+                                      )
+                                    , ( "required", Encode.list Encode.string [ "code" ] )
+                                    ]
+                              )
+                            ]
+                      )
+                    ]
+                ]
+
+            else
+                []
+    in
+    webFetchTool ++ jsTool ++ pyTool
 
 
 
@@ -682,7 +1190,11 @@ persist model =
 
 subscriptions : Model -> Sub Msg
 subscriptions _ =
-    onStreamEvent StreamEventReceived
+    Sub.batch
+        [ onStreamEvent StreamEventReceived
+        , onToolResult ToolResultReceived
+        , onFilesAttached FilesAttached
+        ]
 
 
 
@@ -734,7 +1246,7 @@ viewSidebar model =
                 ]
             , button
                 [ Attr.class "btn btn-primary"
-                , Attr.disabled model.streaming
+                , Attr.disabled (isBusy model)
                 , Events.onClick NewChat
                 ]
                 [ text "+ New" ]
@@ -742,7 +1254,7 @@ viewSidebar model =
         , div [ Attr.class "chat-list" ]
             (List.map (viewChatItem model) model.conversations)
         , div [ Attr.class "sidebar-footer" ]
-            [ span [] [ text "Local-first PWA · History stays in browser" ]
+            [ span [] [ text "Local-first PWA · WASM sandbox in browser" ]
             , case model.health of
                 HealthOk h ->
                     span []
@@ -786,14 +1298,14 @@ viewChatItem model conv =
             , Attr.style "padding" "0"
             , Attr.style "cursor" "pointer"
             , Attr.style "font" "inherit"
-            , Attr.disabled model.streaming
+            , Attr.disabled (isBusy model)
             , Events.onClick (SelectChat conv.id)
             ]
             [ text conv.title ]
         , button
             [ Attr.class "chat-item-del"
             , Attr.title "Delete chat"
-            , Attr.disabled model.streaming
+            , Attr.disabled (isBusy model)
             , Events.onClick (DeleteChat conv.id)
             ]
             [ text "×" ]
@@ -817,13 +1329,13 @@ viewTopbar model =
                             if h.queued > 0 then
                                 " (" ++ String.fromInt h.queued ++ " queued)"
 
-                            else if h.busy || model.streaming then
+                            else if h.busy || isBusy model then
                                 " · busy"
 
                             else
                                 ""
                     in
-                    ( if h.busy || model.streaming then
+                    ( if h.busy || isBusy model then
                         "status-dot busy"
 
                       else
@@ -852,7 +1364,7 @@ viewTopbar model =
         , div [ Attr.class "topbar-right" ]
             [ button
                 [ Attr.class "btn"
-                , Attr.disabled model.streaming
+                , Attr.disabled (isBusy model)
                 , Events.onClick NewChat
                 ]
                 [ text "New" ]
@@ -900,6 +1412,49 @@ viewMessages model conv =
                     )
                     conv.messages
                 )
+        , case model.pendingApproval of
+            Just pending ->
+                viewApprovalCard pending
+
+            Nothing ->
+                text ""
+        ]
+
+
+viewApprovalCard : PendingApproval -> Html Msg
+viewApprovalCard pending =
+    let
+        ( baseUrl, queryPart ) =
+            case String.split "?" pending.url of
+                base :: q :: rest ->
+                    ( base, "?" ++ String.join "?" (q :: rest) )
+
+                _ ->
+                    ( pending.url, "" )
+    in
+    div [ Attr.class "approval-card" ]
+        [ div [ Attr.class "approval-title" ]
+            [ text "Approve web_fetch request?" ]
+        , div [ Attr.class "approval-url" ]
+            [ span [] [ text baseUrl ]
+            , if String.isEmpty queryPart then
+                text ""
+
+              else
+                span [ Attr.class "approval-query" ] [ text queryPart ]
+            ]
+        , div [ Attr.class "approval-actions" ]
+            [ button
+                [ Attr.class "btn btn-sm btn-danger"
+                , Events.onClick DenyPendingTool
+                ]
+                [ text "Deny" ]
+            , button
+                [ Attr.class "btn btn-sm btn-primary"
+                , Events.onClick ApprovePendingTool
+                ]
+                [ text "Allow Fetch" ]
+            ]
         ]
 
 
@@ -921,11 +1476,20 @@ viewEmptyState model =
                     , span [ Attr.class "chip" ] [ text ("Template: " ++ h.chatTemplate) ]
                     , span [ Attr.class "chip" ]
                         [ text
-                            (if h.checkpoint then
-                                "Prefix checkpoints: ON"
+                            (if h.webFetch then
+                                "web_fetch: SSRF-safe"
 
                              else
-                                "Stateless KV clear"
+                                "web_fetch: off"
+                            )
+                        ]
+                    , span [ Attr.class "chip" ]
+                        [ text
+                            (if h.quickjs then
+                                "JS WASM: ready"
+
+                             else
+                                "JS WASM: unavailable"
                             )
                         ]
                     ]
@@ -936,12 +1500,12 @@ viewEmptyState model =
     div [ Attr.class "empty-state" ]
         [ img [ Attr.src "/icon.svg", Attr.alt "RKLLM", Attr.style "width" "56px", Attr.style "height" "56px" ] []
         , h1 [] [ text modelTitle ]
-        , p [] [ text "Private on-device chat running over your tailnet. Conversations are stored only in this browser." ]
+        , p [] [ text "Private on-device chat over your tailnet. Enable Web Fetch or browser WASM sandboxes below to fetch pages and analyze data safely." ]
         , div [ Attr.class "meta-chips" ] chips
         , div [ Attr.class "starters" ]
             [ starterButton "Explain how RK3588 unified RAM works with the NPU."
             , starterButton "Write a concise bash script to check free RAM and NPU load."
-            , starterButton "Review a Python function for edge cases and bugs."
+            , starterButton "Calculate compound interest for 10,000 at 5.2% over 15 years using run_js."
             ]
         ]
 
@@ -962,6 +1526,47 @@ viewMessage copiedBlockId isActiveStream message =
             div [ Attr.class "msg user" ]
                 [ span [ Attr.class "msg-role" ] [ text "You" ]
                 , div [ Attr.class "bubble" ] [ text message.content ]
+                ]
+
+        ToolRole ->
+            let
+                tName =
+                    Maybe.withDefault "tool" message.toolName
+
+                badgeClass =
+                    if message.toolOk then
+                        "tool-badge ok"
+
+                    else
+                        "tool-badge err"
+
+                badgeText =
+                    if message.toolOk then
+                        "ok"
+
+                    else
+                        "error"
+            in
+            div [ Attr.class "msg assistant" ]
+                [ span [ Attr.class "msg-role" ] [ text ("Tool · " ++ tName) ]
+                , div [ Attr.class "bubble" ]
+                    [ details [ Attr.class "tool-card" ]
+                        [ summary []
+                            [ span [] [ text ("Result from " ++ tName) ]
+                            , span [ Attr.class badgeClass ] [ text badgeText ]
+                            ]
+                        , div [ Attr.class "tool-body" ] [ text message.content ]
+                        ]
+                    , if List.isEmpty message.images then
+                        text ""
+
+                      else
+                        div [ Attr.class "tool-images" ]
+                            (List.map
+                                (\srcUrl -> img [ Attr.src srcUrl, Attr.alt "Chart output" ] [])
+                                message.images
+                            )
+                    ]
                 ]
 
         AssistantRole ->
@@ -1007,6 +1612,12 @@ viewMessage copiedBlockId isActiveStream message =
                                     []
                                )
                         )
+                    , if List.isEmpty message.toolCalls then
+                        text ""
+
+                      else
+                        div [ Attr.style "margin-top" "8px" ]
+                            (List.map viewToolCallCard message.toolCalls)
                     ]
                 , case message.stats of
                     Just st ->
@@ -1015,6 +1626,17 @@ viewMessage copiedBlockId isActiveStream message =
                     Nothing ->
                         text ""
                 ]
+
+
+viewToolCallCard : ToolCall -> Html Msg
+viewToolCallCard tc =
+    details [ Attr.class "tool-card" ]
+        [ summary []
+            [ span [] [ text ("Called " ++ tc.name) ]
+            , span [ Attr.class "tool-badge" ] [ text tc.name ]
+            ]
+        , div [ Attr.class "tool-body" ] [ text tc.arguments ]
+        ]
 
 
 viewStats : MessageStats -> Html Msg
@@ -1062,18 +1684,52 @@ formatOneDecimal value =
 
 viewComposer : Model -> Html Msg
 viewComposer model =
+    let
+        ( srvFetch, srvQjs, srvPy ) =
+            case model.health of
+                HealthOk h ->
+                    ( h.webFetch, h.quickjs, h.pyodide )
+
+                _ ->
+                    ( True, True, True )
+    in
     footer [ Attr.class "composer-wrap" ]
-        [ div [ Attr.class "composer" ]
-            [ textarea
+        [ if List.isEmpty model.attachedFiles then
+            text ""
+
+          else
+            div [ Attr.class "attached-bar" ]
+                (List.map
+                    (\f ->
+                        span [ Attr.class "file-chip" ]
+                            [ text (f.name ++ " (" ++ String.fromInt (max 1 (f.size // 1024)) ++ " KB)")
+                            , button
+                                [ Attr.title "Remove file"
+                                , Events.onClick (RemoveAttachedFile f.name)
+                                ]
+                                [ text "×" ]
+                            ]
+                    )
+                    model.attachedFiles
+                )
+        , div [ Attr.class "composer" ]
+            [ button
+                [ Attr.class "btn btn-sm"
+                , Attr.title "Attach local CSV/JSON/text files for WASM sandbox analysis (stays in browser)"
+                , Attr.disabled (isBusy model)
+                , Events.onClick PickFiles
+                ]
+                [ text "+ File" ]
+            , textarea
                 [ Attr.placeholder "Message RKLLM… (Enter to send, Shift+Enter for newline)"
                 , Attr.rows 1
                 , Attr.value model.draft
-                , Attr.disabled model.streaming
+                , Attr.disabled (isBusy model)
                 , Events.onInput UpdateDraft
                 , onEnterSend SendPrompt
                 ]
                 []
-            , if model.streaming then
+            , if isBusy model then
                 button
                     [ Attr.class "btn btn-danger"
                     , Events.onClick AbortGeneration
@@ -1089,14 +1745,55 @@ viewComposer model =
                     [ text "Send" ]
             ]
         , div [ Attr.class "composer-meta" ]
-            [ label [ Attr.class "toggle-pill" ]
-                [ input
-                    [ Attr.type_ "checkbox"
-                    , Attr.checked model.settings.enableThinking
-                    , Events.onClick ToggleThinking
+            [ div [ Attr.class "toggle-group" ]
+                [ label [ Attr.class "toggle-pill" ]
+                    [ input
+                        [ Attr.type_ "checkbox"
+                        , Attr.checked model.settings.enableThinking
+                        , Events.onClick ToggleThinking
+                        ]
+                        []
+                    , span [] [ text "Thinking" ]
                     ]
-                    []
-                , span [] [ text "Thinking mode" ]
+                , if srvFetch then
+                    label [ Attr.class "toggle-pill" ]
+                        [ input
+                            [ Attr.type_ "checkbox"
+                            , Attr.checked model.settings.enableWebFetch
+                            , Events.onClick ToggleWebFetch
+                            ]
+                            []
+                        , span [] [ text "Web Fetch" ]
+                        ]
+
+                  else
+                    text ""
+                , if srvQjs then
+                    label [ Attr.class "toggle-pill" ]
+                        [ input
+                            [ Attr.type_ "checkbox"
+                            , Attr.checked model.settings.enableJsSandbox
+                            , Events.onClick ToggleJsSandbox
+                            ]
+                            []
+                        , span [] [ text "JS WASM" ]
+                        ]
+
+                  else
+                    text ""
+                , if srvPy then
+                    label [ Attr.class "toggle-pill" ]
+                        [ input
+                            [ Attr.type_ "checkbox"
+                            , Attr.checked model.settings.enablePySandbox
+                            , Events.onClick TogglePySandbox
+                            ]
+                            []
+                        , span [] [ text "Python WASM" ]
+                        ]
+
+                  else
+                    text ""
                 ]
             , span []
                 [ text
@@ -1181,6 +1878,17 @@ viewSettingsModal model =
                     ]
                 ]
             , div [ Attr.class "field" ]
+                [ label [ Attr.class "toggle-pill" ]
+                    [ input
+                        [ Attr.type_ "checkbox"
+                        , Attr.checked model.settings.confirmWebFetch
+                        , Events.onClick ToggleConfirmWebFetch
+                        ]
+                        []
+                    , span [] [ text "Confirm before model-initiated web_fetch URLs (recommended)" ]
+                    ]
+                ]
+            , div [ Attr.class "field" ]
                 [ label [] [ text "Bearer API Key (optional)" ]
                 , input
                     [ Attr.type_ "password"
@@ -1193,7 +1901,7 @@ viewSettingsModal model =
             , div [ Attr.class "modal-actions" ]
                 [ button
                     [ Attr.class "btn"
-                    , Attr.disabled model.streaming
+                    , Attr.disabled (isBusy model)
                     , Events.onClick ClearKvCache
                     ]
                     [ text "Clear NPU KV Cache" ]
@@ -1355,7 +2063,6 @@ viewBlock prefix copiedBlockId idx block =
 
 renderInline : String -> List (Html Msg)
 renderInline str =
-    -- Split by inline code backticks first, then bold **text** outside code spans.
     str
         |> String.split "`"
         |> List.indexedMap
@@ -1402,14 +2109,28 @@ persistedStateDecoder =
         (Decode.field "settings" settingsDecoder)
 
 
+optionalField : String -> Decoder a -> a -> Decoder a
+optionalField name dec fallback =
+    Decode.oneOf [ Decode.field name dec, Decode.succeed fallback ]
+
+
 settingsDecoder : Decoder Settings
 settingsDecoder =
-    Decode.map5 Settings
-        (Decode.field "systemPrompt" Decode.string)
-        (Decode.field "enableThinking" Decode.bool)
-        (Decode.field "temperature" Decode.string)
-        (Decode.field "maxTokens" Decode.string)
-        (Decode.field "apiKey" Decode.string)
+    Decode.succeed Settings
+        |> andMap (optionalField "systemPrompt" Decode.string defaultSettings.systemPrompt)
+        |> andMap (optionalField "enableThinking" Decode.bool defaultSettings.enableThinking)
+        |> andMap (optionalField "temperature" Decode.string defaultSettings.temperature)
+        |> andMap (optionalField "maxTokens" Decode.string defaultSettings.maxTokens)
+        |> andMap (optionalField "apiKey" Decode.string defaultSettings.apiKey)
+        |> andMap (optionalField "enableWebFetch" Decode.bool defaultSettings.enableWebFetch)
+        |> andMap (optionalField "enableJsSandbox" Decode.bool defaultSettings.enableJsSandbox)
+        |> andMap (optionalField "enablePySandbox" Decode.bool defaultSettings.enablePySandbox)
+        |> andMap (optionalField "confirmWebFetch" Decode.bool defaultSettings.confirmWebFetch)
+
+
+andMap : Decoder a -> Decoder (a -> b) -> Decoder b
+andMap =
+    Decode.map2 (|>)
 
 
 conversationDecoder : Decoder Conversation
@@ -1420,14 +2141,27 @@ conversationDecoder =
         (Decode.field "messages" (Decode.list messageDecoder))
 
 
+toolCallDecoder : Decoder ToolCall
+toolCallDecoder =
+    Decode.map3 ToolCall
+        (Decode.field "id" Decode.string)
+        (Decode.field "name" Decode.string)
+        (Decode.field "arguments" Decode.string)
+
+
 messageDecoder : Decoder ChatMessage
 messageDecoder =
-    Decode.map5 ChatMessage
-        (Decode.field "id" Decode.int)
-        (Decode.field "role" roleDecoder)
-        (Decode.field "content" Decode.string)
-        (Decode.field "reasoning" Decode.string)
-        (Decode.field "stats" (Decode.nullable statsDecoder))
+    Decode.succeed ChatMessage
+        |> andMap (Decode.field "id" Decode.int)
+        |> andMap (Decode.field "role" roleDecoder)
+        |> andMap (optionalField "content" Decode.string "")
+        |> andMap (optionalField "reasoning" Decode.string "")
+        |> andMap (optionalField "stats" (Decode.nullable statsDecoder) Nothing)
+        |> andMap (optionalField "toolCalls" (Decode.list toolCallDecoder) [])
+        |> andMap (optionalField "toolCallId" (Decode.nullable Decode.string) Nothing)
+        |> andMap (optionalField "toolName" (Decode.nullable Decode.string) Nothing)
+        |> andMap (optionalField "toolOk" Decode.bool True)
+        |> andMap (optionalField "images" (Decode.list Decode.string) [])
 
 
 roleDecoder : Decoder Role
@@ -1441,6 +2175,9 @@ roleDecoder =
 
                     "assistant" ->
                         Decode.succeed AssistantRole
+
+                    "tool" ->
+                        Decode.succeed ToolRole
 
                     _ ->
                         Decode.fail ("Unknown role: " ++ s)
@@ -1457,20 +2194,24 @@ statsDecoder =
 
 healthDecoder : Decoder HealthInfo
 healthDecoder =
-    Decode.map7 HealthInfo
-        (Decode.field "status" Decode.string)
-        (Decode.field "model" Decode.string)
-        (Decode.field "busy" Decode.bool)
-        (Decode.field "queued" Decode.int)
-        (Decode.field "max_context_len" Decode.int)
-        (Decode.field "chat_template" Decode.string)
-        (Decode.field "checkpoint" Decode.bool)
+    Decode.succeed HealthInfo
+        |> andMap (Decode.field "status" Decode.string)
+        |> andMap (Decode.field "model" Decode.string)
+        |> andMap (Decode.field "busy" Decode.bool)
+        |> andMap (Decode.field "queued" Decode.int)
+        |> andMap (Decode.field "max_context_len" Decode.int)
+        |> andMap (Decode.field "chat_template" Decode.string)
+        |> andMap (Decode.field "checkpoint" Decode.bool)
+        |> andMap (optionalField "web_fetch" Decode.bool False)
+        |> andMap (optionalField "quickjs" Decode.bool False)
+        |> andMap (optionalField "pyodide" Decode.bool False)
 
 
 type StreamEvent
     = ReasoningChunk String
     | ContentChunk String
-    | StreamDone MessageStats
+    | ToolCallChunk ToolCall
+    | StreamDone MessageStats String
     | StreamAborted Int
     | StreamError String
 
@@ -1487,8 +2228,13 @@ streamEventDecoder =
                     "content" ->
                         Decode.map ContentChunk (Decode.field "text" Decode.string)
 
+                    "tool_call" ->
+                        Decode.map ToolCallChunk toolCallDecoder
+
                     "done" ->
-                        Decode.map StreamDone statsDecoder
+                        Decode.map2 StreamDone
+                            statsDecoder
+                            (optionalField "finishReason" Decode.string "stop")
 
                     "aborted" ->
                         Decode.map StreamAborted (Decode.field "elapsedMs" Decode.int)
@@ -1501,6 +2247,31 @@ streamEventDecoder =
             )
 
 
+type alias ToolResultPayload =
+    { callId : String
+    , ok : Bool
+    , output : String
+    , images : List String
+    }
+
+
+toolResultDecoder : Decoder ToolResultPayload
+toolResultDecoder =
+    Decode.map4 ToolResultPayload
+        (Decode.field "callId" Decode.string)
+        (Decode.field "ok" Decode.bool)
+        (Decode.field "output" Decode.string)
+        (optionalField "images" (Decode.list Decode.string) [])
+
+
+attachedFileDecoder : Decoder AttachedFile
+attachedFileDecoder =
+    Decode.map3 AttachedFile
+        (Decode.field "name" Decode.string)
+        (Decode.field "size" Decode.int)
+        (Decode.field "content" Decode.string)
+
+
 encodeSettings : Settings -> Encode.Value
 encodeSettings s =
     Encode.object
@@ -1509,6 +2280,19 @@ encodeSettings s =
         , ( "temperature", Encode.string s.temperature )
         , ( "maxTokens", Encode.string s.maxTokens )
         , ( "apiKey", Encode.string s.apiKey )
+        , ( "enableWebFetch", Encode.bool s.enableWebFetch )
+        , ( "enableJsSandbox", Encode.bool s.enableJsSandbox )
+        , ( "enablePySandbox", Encode.bool s.enablePySandbox )
+        , ( "confirmWebFetch", Encode.bool s.confirmWebFetch )
+        ]
+
+
+encodeToolCall : ToolCall -> Encode.Value
+encodeToolCall tc =
+    Encode.object
+        [ ( "id", Encode.string tc.id )
+        , ( "name", Encode.string tc.name )
+        , ( "arguments", Encode.string tc.arguments )
         ]
 
 
@@ -1533,10 +2317,32 @@ encodeMessage m =
 
                     AssistantRole ->
                         "assistant"
+
+                    ToolRole ->
+                        "tool"
                 )
           )
         , ( "content", Encode.string m.content )
         , ( "reasoning", Encode.string m.reasoning )
+        , ( "toolCalls", Encode.list encodeToolCall m.toolCalls )
+        , ( "toolCallId"
+          , case m.toolCallId of
+                Just cid ->
+                    Encode.string cid
+
+                Nothing ->
+                    Encode.null
+          )
+        , ( "toolName"
+          , case m.toolName of
+                Just tn ->
+                    Encode.string tn
+
+                Nothing ->
+                    Encode.null
+          )
+        , ( "toolOk", Encode.bool m.toolOk )
+        , ( "images", Encode.list Encode.string m.images )
         , ( "stats"
           , case m.stats of
                 Just st ->
@@ -1552,41 +2358,121 @@ encodeMessage m =
         ]
 
 
+encodeOpenAiToolCall : ToolCall -> Encode.Value
+encodeOpenAiToolCall tc =
+    Encode.object
+        [ ( "id", Encode.string tc.id )
+        , ( "type", Encode.string "function" )
+        , ( "function"
+          , Encode.object
+                [ ( "name", Encode.string tc.name )
+                , ( "arguments", Encode.string tc.arguments )
+                ]
+          )
+        ]
+
+
+attachedFilesSummary : List AttachedFile -> String
+attachedFilesSummary files =
+    if List.isEmpty files then
+        ""
+
+    else
+        let
+            describe f =
+                let
+                    firstLine =
+                        f.content
+                            |> String.split "\n"
+                            |> List.head
+                            |> Maybe.withDefault ""
+                            |> String.left 120
+                in
+                "- " ++ f.name ++ " (" ++ String.fromInt f.size ++ " bytes), first line: " ++ firstLine
+        in
+        "\n\nAttached local files available read-only inside FILES[filename] (and /files/<filename> in Python):\n"
+            ++ String.join "\n" (List.map describe files)
+
+
 encodeStreamRequest :
     { model : String
     , settings : Settings
     , messages : List ChatMessage
+    , tools : List Encode.Value
+    , attachedFiles : List AttachedFile
     }
     -> Encode.Value
 encodeStreamRequest req =
     let
+        sysBase =
+            String.trim req.settings.systemPrompt
+
+        filesNote =
+            if req.settings.enableJsSandbox || req.settings.enablePySandbox then
+                attachedFilesSummary req.attachedFiles
+
+            else
+                ""
+
+        fullSystem =
+            sysBase ++ filesNote
+
         systemMessages =
-            if String.isEmpty (String.trim req.settings.systemPrompt) then
+            if String.isEmpty (String.trim fullSystem) then
                 []
 
             else
                 [ Encode.object
                     [ ( "role", Encode.string "system" )
-                    , ( "content", Encode.string (String.trim req.settings.systemPrompt) )
+                    , ( "content", Encode.string (String.trim fullSystem) )
                     ]
                 ]
 
         historyMessages =
             List.map
                 (\m ->
-                    Encode.object
-                        [ ( "role"
-                          , Encode.string
-                                (case m.role of
-                                    UserRole ->
-                                        "user"
+                    case m.role of
+                        UserRole ->
+                            Encode.object
+                                [ ( "role", Encode.string "user" )
+                                , ( "content", Encode.string m.content )
+                                ]
 
-                                    AssistantRole ->
-                                        "assistant"
-                                )
-                          )
-                        , ( "content", Encode.string m.content )
-                        ]
+                        AssistantRole ->
+                            let
+                                baseFields =
+                                    [ ( "role", Encode.string "assistant" )
+                                    , ( "content"
+                                      , if String.isEmpty m.content && not (List.isEmpty m.toolCalls) then
+                                            Encode.null
+
+                                        else
+                                            Encode.string m.content
+                                      )
+                                    ]
+
+                                reasoningField =
+                                    if String.isEmpty m.reasoning then
+                                        []
+
+                                    else
+                                        [ ( "reasoning_content", Encode.string m.reasoning ) ]
+
+                                tcField =
+                                    if List.isEmpty m.toolCalls then
+                                        []
+
+                                    else
+                                        [ ( "tool_calls", Encode.list encodeOpenAiToolCall m.toolCalls ) ]
+                            in
+                            Encode.object (baseFields ++ reasoningField ++ tcField)
+
+                        ToolRole ->
+                            Encode.object
+                                [ ( "role", Encode.string "tool" )
+                                , ( "tool_call_id", Encode.string (Maybe.withDefault "call_0" m.toolCallId) )
+                                , ( "content", Encode.string m.content )
+                                ]
                 )
                 req.messages
 
@@ -1605,4 +2491,5 @@ encodeStreamRequest req =
         , ( "maxTokens", Encode.int maxToks )
         , ( "enableThinking", Encode.bool req.settings.enableThinking )
         , ( "messages", Encode.list identity (systemMessages ++ historyMessages) )
+        , ( "tools", Encode.list identity req.tools )
         ]

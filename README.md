@@ -6,10 +6,65 @@ CLI, OpenAI-compatible HTTP server, and local-first Elm PWA for Rockchip RKLLM R
 
 Both `rkllm repl` and `rkllm serve` accept either a local `.rkllm` file path or a Hugging Face repository ID (optionally narrowed with `--model-file`).
 
+### RK3588 model files
+
+The following RK3588 model files can be used with `rkllm repl` or `rkllm serve`. For `serve`, pass the corresponding `--model-name`:
+
+| Model file | Server model ID |
+| --- | --- |
+| `Qwen3.5-4B-rk3588-w8a8-opt-1-hybrid-ratio-0.0.rkllm` | `Qwen/Qwen3.5-4B` |
+| `Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm` | `Qwen/Qwen3.5-9B` |
+| `gemma-4-12B-it-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm` | `google/gemma-4-12B-it` |
+| `gemma-4-E4B-it-rk3588-w8a8-opt-1-hybrid-ratio-0.0.rkllm` | `google/gemma-4-E4B-it` |
+
+Start the OpenAI-compatible server with the matching command. These examples use the same host, port, context, CPU affinity, and performance options; the chat template is detected automatically from each filename and is specified explicitly here.
+
+```bash
+# Qwen3.5: checkpoint prefix reuse is recommended
+rkllm serve ./Qwen3.5-4B-rk3588-w8a8-opt-1-hybrid-ratio-0.0.rkllm \
+  --model-name Qwen/Qwen3.5-4B \
+  --host 0.0.0.0 \
+  --port 8080 \
+  --max-context-len 16384 \
+  --cpu-order 4,5,6,7 \
+  --chat-template chatml \
+  --checkpoint \
+  --perf
+rkllm serve ./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
+  --model-name Qwen/Qwen3.5-9B \
+  --host 0.0.0.0 \
+  --port 8080 \
+  --max-context-len 16384 \
+  --cpu-order 4,5,6,7 \
+  --chat-template chatml \
+  --checkpoint \
+  --perf
+
+# Gemma 4
+rkllm serve ./gemma-4-12B-it-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
+  --model-name google/gemma-4-12B-it \
+  --host 0.0.0.0 \
+  --port 8080 \
+  --max-context-len 16384 \
+  --cpu-order 4,5,6,7 \
+  --chat-template gemma4 \
+  --perf
+rkllm serve ./gemma-4-E4B-it-rk3588-w8a8-opt-1-hybrid-ratio-0.0.rkllm \
+  --model-name google/gemma-4-E4B-it \
+  --host 0.0.0.0 \
+  --port 8080 \
+  --max-context-len 16384 \
+  --cpu-order 4,5,6,7 \
+  --chat-template gemma4 \
+  --perf
+```
+
+For Nix, replace `rkllm serve` with `nix run github:datakurre/rkllm-cli -- serve` in each command. Use a context length supported by the model and device; configure clients with the same value. Binding to `0.0.0.0` makes the server reachable on network interfaces, so restrict access with a firewall or configure `--api-key` on untrusted networks.
+
 ### Interactive REPL (`rkllm repl`)
 
 ```bash
-rkllm repl ./Qwen3.5-9B-w4a8.rkllm \
+rkllm repl ./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
   --max-context-len 8192 \
   --cpu-order 4,5,6,7 \
   --perf
@@ -18,7 +73,7 @@ rkllm repl ./Qwen3.5-9B-w4a8.rkllm \
 Or run directly via Nix on `aarch64-linux` (automatically wraps `LIBRKLLMRT_PATH` and `RKLLM_WEBUI_DIR`):
 
 ```bash
-nix run github:datakurre/rkllm-cli -- repl ./Qwen3.5-9B-w4a8.rkllm --max-context-len 8192
+nix run github:datakurre/rkllm-cli -- repl ./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm --max-context-len 8192
 ```
 
 Useful REPL options and commands:
@@ -34,7 +89,7 @@ Useful REPL options and commands:
 Serves `/v1/models`, `/v1/chat/completions` (streaming SSE, reasoning, tool calling), `/v1/completions`, `/v1/kv_cache/clear`, `/health`, and the built-in Elm PWA at `/` behind a strict single-worker FIFO queue so concurrent client requests never collide on the RK3588 NPU.
 
 ```bash
-rkllm serve ./Qwen3.5-9B-w4a8.rkllm \
+rkllm serve ./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
   --model-name Qwen/Qwen3.5-9B \
   --host 127.0.0.1 \
   --port 8080 \
@@ -47,7 +102,7 @@ rkllm serve ./Qwen3.5-9B-w4a8.rkllm \
 Or via Nix on `aarch64-linux`:
 
 ```bash
-nix run github:datakurre/rkllm-cli -- serve ./Qwen3.5-9B-w4a8.rkllm \
+nix run github:datakurre/rkllm-cli -- serve ./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
   --model-name Qwen/Qwen3.5-9B \
   --max-context-len 16384 \
   --cpu-order 4,5,6,7 \
@@ -62,6 +117,8 @@ Key options:
 - `--thinking / --no-thinking` — default thinking mode (can be overridden per request via `enable_thinking`, `chat_template_kwargs.enable_thinking`, or `reasoning_effort`).
 - `--api-key` (or `RKLLM_API_KEY`) — optional Bearer token required on `/v1/*`.
 - `--webui / --no-webui` & `--webui-dir` (or `RKLLM_WEBUI_DIR`) — serves the built-in Elm PWA at `/` (pre-wired automatically in the Nix `rkllm-cli` package).
+- `--web-fetch / --no-web-fetch` — enables the SSRF-hardened `POST /v1/tools/fetch` endpoint for the WebUI's `web_fetch` tool.
+- `--pyodide-cache / --no-pyodide-cache`, `--pyodide-cache-dir` (`RKLLM_PYODIDE_CACHE_DIR`), `--pyodide-max-cache-mb` — SHA-256 verified pull-through cache at `/vendor/pyodide/*` for browser Python WASM analysis.
 
 ### Built-in Elm PWA Web UI (`webui/`)
 
@@ -69,13 +126,18 @@ Key options:
 
 - **Zero backend state or telemetry:** conversations, system prompt, and settings stay in browser `localStorage`.
 - **Full streaming & reasoning support:** streams SSE tokens from `/v1/chat/completions`, renders collapsible thinking/reasoning blocks and fenced code blocks with copy buttons, supports aborting generation mid-stream, and shows token/speed stats.
-- **Mobile PWA ready:** includes `manifest.webmanifest`, `icon.svg`, and an offline-shell service worker (`sw.js`) that bypasses `/v1/*` and `/health` so SSE streams are never buffered.
+- **Safe everyday tools (opt-in toggles in the composer):**
+  - **Web Fetch (`web_fetch`):** runs server-side via `POST /v1/tools/fetch` with strict SSRF protection (ports 80/443 only, `ip.is_global` + IPv4-mapped IPv6 unwrap blocking loopback, LAN, and Tailscale `100.64.0.0/10` / `fc00::/7`, DNS-pinned sockets with TLS hostname verification, manual redirect re-validation, 1.5 MB cap, HTML→Markdown extraction) and click-to-approve URL confirmation in the UI for model-generated URLs.
+  - **JS WASM (`run_js`):** QuickJS-WASM bundled via Nix (`/vendor/quickjs/*`, ~540 KB total) executing in a null-origin `<iframe sandbox="allow-scripts">` (`CSP: connect-src 'none'`) + Web Worker with 32 MB memory cap and 10s timeout—0 MB Mind2 RAM.
+  - **Python WASM (`run_python`):** Pyodide 314.0.8 executed inside the same null-origin browser sandbox, backed by Mind2's SHA-256 verified `/vendor/pyodide/*` pull-through cache (`numpy`, `pandas`, inline `matplotlib` charts).
+  - **Local file attachments (`+ File`):** attach `.csv`/`.json`/`.txt`/log/code files in browser memory only—mounted read-only as `FILES[filename]` (and `/files/<filename>` in Python) without uploading to Mind2.
+- **Mobile PWA ready:** includes `manifest.webmanifest`, `icon.svg`, and an offline-shell service worker (`sw.js`) that caches static/QuickJS assets while bypassing `/v1/*` and `/health` so SSE streams are never buffered.
 
 Build the Elm PWA standalone with Nix (works on both `x86_64-linux` and `aarch64-linux`):
 
 ```bash
 nix build .#webui
-rkllm serve ./Qwen3.5-9B-w4a8.rkllm --webui-dir ./result
+rkllm serve ./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm --webui-dir ./result
 ```
 
 When running the packaged `aarch64-linux` flake output (`nix run github:datakurre/rkllm-cli -- serve ...`), `RKLLM_WEBUI_DIR` is wrapped automatically.
@@ -112,7 +174,7 @@ The recommended setup keeps `rkllm serve` bound to loopback (`127.0.0.1`) and us
 On your Mind2 / RK3588 device:
 
 ```bash
-rkllm serve ./Qwen3.5-9B-w4a8.rkllm \
+rkllm serve ./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
   --model-name Qwen/Qwen3.5-9B \
   --host 127.0.0.1 \
   --port 8080 \
@@ -169,7 +231,7 @@ tailscale serve --https=443 off
 If you prefer binding directly to the Tailscale interface without HTTPS certificates:
 
 ```bash
-rkllm serve ./Qwen3.5-9B-w4a8.rkllm \
+rkllm serve ./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
   --model-name Qwen/Qwen3.5-9B \
   --host "$(tailscale ip -4)" \
   --port 8080 \
@@ -200,7 +262,7 @@ Environment=RKLLM_LOG_LEVEL=1
 # Environment=RKLLM_API_KEY=your-secret-token
 # Optional (if not using the Nix-wrapped binary):
 # Environment=RKLLM_WEBUI_DIR=/path/to/webui-dist
-ExecStart=/usr/local/bin/rkllm serve /home/defaultuser/models/Qwen3.5-9B-w4a8.rkllm \
+ExecStart=/usr/local/bin/rkllm serve /home/defaultuser/models/Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
   --model-name Qwen/Qwen3.5-9B \
   --host 127.0.0.1 \
   --port 8080 \
@@ -272,11 +334,15 @@ Notes for Pi:
 - **`apiKey`**: Use `"-"` when `rkllm serve` is running without `--api-key`, or `"$RKLLM_API_KEY"` (env var reference) if you enabled `--api-key` / `RKLLM_API_KEY`.
 - **`thinkingFormat: "qwen-chat-template"`**: Lets Pi's thinking-level toggle (`Shift+Tab` / `--thinking`) dynamically switch `chat_template_kwargs.enable_thinking` per request without restarting `rkllm serve`. (If you omit `thinkingFormat`, `rkllm serve` also maps OpenAI `reasoning_effort`.)
 - **`contextWindow`**: Match `--max-context-len` passed to `rkllm serve` so Pi triggers auto-compaction before hitting the NPU runtime context limit.
+- Add each model you want to use to the provider's `models` array, using its Server model ID from the table above as `id`. The example's `thinkingFormat` is for Qwen; omit it or use a separate provider configuration for Gemma 4.
 
-Launch Pi with the Mind2 model:
+Select any registered model by its Server model ID:
 
 ```bash
 pi --provider mind2 --model Qwen/Qwen3.5-9B
+pi --provider mind2 --model Qwen/Qwen3.5-4B
+pi --provider mind2 --model google/gemma-4-12B-it
+pi --provider mind2 --model google/gemma-4-E4B-it
 ```
 
 Or switch interactively inside a running Pi session with `/model`, or set it as your default in `~/.pi/agent/settings.json`:
@@ -338,12 +404,16 @@ Notes for OpenCode:
 - **Timeouts & `--checkpoint`**: OpenCode sends a large system prompt + tool definitions on every turn. Run `rkllm serve` with `--checkpoint` (for Qwen3.5 prefix reuse) and keep generous `timeout` / `headerTimeout` / `chunkTimeout` values (or `false`) so long RK3588 prefills and FIFO-queued background requests don't time out.
 - **`limit.context`**: Match `--max-context-len` passed to `rkllm serve` (e.g. `16384`) so OpenCode compacts context before hitting the NPU limit.
 - **`small_model`**: Pointing `small_model` at the same local model keeps title/summary generation on your Mind2; `rkllm serve` serializes any concurrent requests cleanly in FIFO order.
+- Add the selected Server model ID from the table above as a key under the provider's `models` object. The OpenCode model name is `mind2/<Server model ID>`.
 - **Older OpenCode versions**: If your OpenCode release uses the older deprecated `provider` key instead of `providers`, rename `providers` → `provider`, `package` → `npm`, and `settings` → `options`.
 
-Launch OpenCode with the Mind2 model (or switch inside OpenCode with `/models`):
+Launch OpenCode with any registered model (or switch inside OpenCode with `/models`):
 
 ```bash
 opencode -m mind2/Qwen/Qwen3.5-9B
+opencode -m mind2/Qwen/Qwen3.5-4B
+opencode -m mind2/google/gemma-4-12B-it
+opencode -m mind2/google/gemma-4-E4B-it
 ```
 
 #### Other Mobile & Web Clients (Maid, ChatterUI, Chatbox, Hollama, Open WebUI)
