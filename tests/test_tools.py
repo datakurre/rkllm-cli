@@ -4,6 +4,18 @@ from rkllm.pyodide_cache import PyodideCacheError
 from rkllm.server import create_app
 from rkllm.server import RKLLMServerEngine
 from rkllm.server import ServerConfig
+from rkllm.types import RKLLMInputType
+from rkllm.vision import decode_data_image_url
+from rkllm.vision import default_image_tags
+from rkllm.vision import preprocess_image_bytes
+from rkllm.vision import RKNN_QUERY_IN_OUT_NUM
+from rkllm.vision import RKNN_QUERY_INPUT_ATTR
+from rkllm.vision import RKNN_QUERY_OUTPUT_ATTR
+from rkllm.vision import RKNN_TENSOR_NHWC
+from rkllm.vision import RKNNImageEncoder
+from rkllm.vision import RknnInputOutputNum
+from rkllm.vision import RknnTensorAttr
+from rkllm.vision import VisionError
 from rkllm.web_fetch import extract_readable_text
 from rkllm.web_fetch import is_public_ip
 from rkllm.web_fetch import safe_web_fetch
@@ -13,11 +25,16 @@ from test_server import asgi_request
 from test_server import MockStreamingRKLLMLib
 from test_server import run_with_engine
 from typer.testing import CliRunner
+import base64
+import ctypes
+import gzip
 import hashlib
+import io
 import json
 import pytest
 import socket
-
+import struct
+import time
 
 # --- SSRF & web_fetch tests ---
 
@@ -198,6 +215,155 @@ def test_extract_readable_text_plain_and_json():
     assert text == '{"ok": true}'
 
 
+def test_safe_web_fetch_gzip_bounded_truncated_and_multimember():
+    def fake_resolver(host, port, type=0):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    # Multi-member gzip within max_bytes succeeds
+    multi_gz = gzip.compress(b"Hello ") + gzip.compress(b"world!")
+    seen = []
+
+    def multi_factory(scheme, host, pinned_ip, port, timeout):
+        return _FakeConn(
+            _FakeHTTPResponse(
+                200,
+                {"Content-Type": "text/plain", "Content-Encoding": "gzip"},
+                multi_gz,
+            ),
+            seen,
+        )
+
+    res = safe_web_fetch(
+        "https://public.example/multi",
+        max_bytes=1024,
+        resolver=fake_resolver,
+        connection_factory=multi_factory,
+    )
+    assert res.content == "Hello world!"
+
+    # Gzip bomb exceeding max_bytes must fail with 413 (never unbounded decompress)
+    bomb_gz = gzip.compress(b"A" * 50_000)
+
+    def bomb_factory(scheme, host, pinned_ip, port, timeout):
+        return _FakeConn(
+            _FakeHTTPResponse(
+                200,
+                {"Content-Type": "text/plain", "Content-Encoding": "gzip"},
+                bomb_gz,
+            ),
+            seen,
+        )
+
+    with pytest.raises(WebFetchError) as exc_bomb:
+        safe_web_fetch(
+            "https://public.example/bomb",
+            max_bytes=1024,
+            resolver=fake_resolver,
+            connection_factory=bomb_factory,
+        )
+    assert exc_bomb.value.status_code == 413
+
+    # Truncated/corrupt gzip must fail cleanly with 502 (not unhandled EOFError)
+    trunc_gz = gzip.compress(b"Hello truncated world!")[:-6]
+
+    def trunc_factory(scheme, host, pinned_ip, port, timeout):
+        return _FakeConn(
+            _FakeHTTPResponse(
+                200,
+                {"Content-Type": "text/plain", "Content-Encoding": "gzip"},
+                trunc_gz,
+            ),
+            seen,
+        )
+
+    with pytest.raises(WebFetchError) as exc_trunc:
+        safe_web_fetch(
+            "https://public.example/trunc",
+            max_bytes=1024,
+            resolver=fake_resolver,
+            connection_factory=trunc_factory,
+        )
+    assert exc_trunc.value.status_code == 502
+
+
+def test_safe_web_fetch_ipv6_host_dualstack_fallback_encoding_and_escaping():
+    seen = []
+    attempted_ips = []
+
+    # Dual-stack fallback: first validated IP fails with OSError, second succeeds
+    def dual_resolver(host, port, type=0):
+        return [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:2800:220:1::1", port)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+        ]
+
+    class _FailingConn:
+        def request(self, method, path, headers=None):
+            raise OSError("Network is unreachable")
+
+        def close(self):
+            pass
+
+    def dual_factory(scheme, host, pinned_ip, port, timeout):
+        attempted_ips.append(pinned_ip)
+        if pinned_ip == "2606:2800:220:1::1":
+            return _FailingConn()
+        return _FakeConn(
+            _FakeHTTPResponse(
+                200,
+                {"Content-Type": "text/plain"},
+                b"Safe </untrusted_web_content> body",
+            ),
+            seen,
+        )
+
+    res = safe_web_fetch(
+        'https://public.example/hello world?q=a b&x="1"',
+        resolver=dual_resolver,
+        connection_factory=dual_factory,
+    )
+    assert attempted_ips == ["2606:2800:220:1::1", "93.184.216.34"]
+    assert seen[-1][1] == "/hello%20world?q=a%20b&x=%221%22"
+    assert "</untrusted_web_content> body" not in res.wrapped_content
+    assert "&lt;/untrusted_web_content&gt;" in res.wrapped_content
+    assert "&quot;1&quot;" in res.wrapped_content
+
+    # Literal IPv6 URL formats bracketed Host header
+    ipv6_seen = []
+
+    def ipv6_factory(scheme, host, pinned_ip, port, timeout):
+        assert pinned_ip == "2606:2800:220:1::1"
+        return _FakeConn(
+            _FakeHTTPResponse(200, {"Content-Type": "text/plain"}, b"ok"),
+            ipv6_seen,
+        )
+
+    safe_web_fetch("https://[2606:2800:220:1::1]/", connection_factory=ipv6_factory)
+    assert ipv6_seen[0][2]["Host"] == "[2606:2800:220:1::1]"
+
+
+def test_safe_web_fetch_enforces_total_deadline():
+    def fake_resolver(host, port, type=0):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    class _SlowResp(_FakeHTTPResponse):
+        def read(self, n: int = -1) -> bytes:
+            time.sleep(0.06)
+            return b"a"
+
+    def slow_factory(scheme, host, pinned_ip, port, timeout):
+        return _FakeConn(_SlowResp(200, {"Content-Type": "text/plain"}, b""), [])
+
+    with pytest.raises(WebFetchError) as exc:
+        safe_web_fetch(
+            "https://public.example/slow",
+            timeout=0.1,
+            resolver=fake_resolver,
+            connection_factory=slow_factory,
+        )
+    assert exc.value.status_code == 504
+
+
 # --- Pyodide verified pull-through cache tests ---
 
 
@@ -293,9 +459,24 @@ def test_server_tools_fetch_sandbox_csp_and_vendor_routes(tmp_path):
     qjs_dir.mkdir(parents=True)
     (qjs_dir / "quickjs.js").write_text("var QuickJSBundle={};", encoding="utf-8")
     (qjs_dir / "emscripten-module.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00")
+    docs_dir = tmp_path / "vendor" / "docs"
+    docs_dir.mkdir(parents=True)
+    (docs_dir / "docs-parser.js").write_text(
+        "var DocsParserBundle={};", encoding="utf-8"
+    )
 
     py_wasm = b"\x00asm\x01\x00\x00\x00py"
-    py_lock = json.dumps({"packages": {}}).encode("utf-8")
+    py_wheel = b"PK\x03\x04wheel"
+    py_lock = json.dumps(
+        {
+            "packages": {
+                "demo": {
+                    "file_name": "demo-1.0.0-wasm32.whl",
+                    "sha256": hashlib.sha256(py_wheel).hexdigest(),
+                }
+            }
+        }
+    ).encode("utf-8")
     py_lock_path = tmp_path / "vendor" / "pyodide" / "pyodide-lock.json"
     py_lock_path.parent.mkdir(parents=True)
     py_lock_path.write_bytes(py_lock)
@@ -307,7 +488,7 @@ def test_server_tools_fetch_sandbox_csp_and_vendor_routes(tmp_path):
             "pyodide-lock.json": hashlib.sha256(py_lock).hexdigest(),
             "pyodide.asm.wasm": hashlib.sha256(py_wasm).hexdigest(),
         },
-        fetcher=lambda url, _m: py_wasm,
+        fetcher=lambda url, _m: py_wheel if url.endswith(".whl") else py_wasm,
     )
 
     fake = MockStreamingRKLLMLib()
@@ -319,25 +500,39 @@ def test_server_tools_fetch_sandbox_csp_and_vendor_routes(tmp_path):
     )
     engine = RKLLMServerEngine(cfg, rkllm_lib=fake)
     app = create_app(engine, pyodide_cache=py_cache)
+    auth_hdr = {"Authorization": "Bearer tok-123"}
 
     async def scenario(_unused):
-        s_h, _, b_h = await asgi_request(app, "GET", "/health")
+        s_h, h_h, b_h = await asgi_request(
+            app, "GET", "/health", headers={"Origin": "https://evil.example"}
+        )
         assert s_h == 200
+        assert h_h.get("access-control-allow-credentials") != "true"
         h = json.loads(b_h)
         assert h["web_fetch"] is True
         assert h["quickjs"] is True
         assert h["pyodide"] is True
+        assert h["docs"] is True
+        assert h["vision"] is False
 
-        # Sandbox iframe has strict connect-src 'none' CSP
+        # Host index.html serves strict CSP blocking external image egress
+        s_idx, h_idx, _ = await asgi_request(app, "GET", "/index.html")
+        assert s_idx == 200
+        assert "img-src 'self' data:" in h_idx["content-security-policy"]
+        assert "frame-ancestors 'self'" in h_idx["content-security-policy"]
+
+        # Sandbox iframe has strict connect-src 'none' and frame-ancestors 'self' CSP
         s_sb, h_sb, _ = await asgi_request(app, "GET", "/sandbox.html")
         assert s_sb == 200
         assert "connect-src 'none'" in h_sb["content-security-policy"]
         assert "default-src 'none'" in h_sb["content-security-policy"]
+        assert "frame-ancestors 'self'" in h_sb["content-security-policy"]
 
-        # QuickJS vendor assets served with proper MIME types
+        # QuickJS vendor assets served with proper MIME types and no-cache revalidation
         s_qj, h_qj, _ = await asgi_request(app, "GET", "/vendor/quickjs/quickjs.js")
         assert s_qj == 200
         assert "application/javascript" in h_qj["content-type"]
+        assert h_qj["cache-control"] == "no-cache"
 
         s_qw, h_qw, _ = await asgi_request(
             app, "GET", "/vendor/quickjs/emscripten-module.wasm"
@@ -348,28 +543,107 @@ def test_server_tools_fetch_sandbox_csp_and_vendor_routes(tmp_path):
         s_qbad, _, _ = await asgi_request(app, "GET", "/vendor/quickjs/secret.txt")
         assert s_qbad == 404
 
-        # Pyodide verified pull-through cache route
-        s_pw, h_pw, b_pw = await asgi_request(
+        # Docs parser bundle served with no-cache and allowlist
+        s_doc, h_doc, _ = await asgi_request(app, "GET", "/vendor/docs/docs-parser.js")
+        assert s_doc == 200
+        assert "application/javascript" in h_doc["content-type"]
+        assert h_doc["cache-control"] == "no-cache"
+
+        s_docbad, _, _ = await asgi_request(app, "GET", "/vendor/docs/other.js")
+        assert s_docbad == 404
+
+        # Pyodide verified pull-through cache route requires auth & same-origin
+        s_pnoauth, _, _ = await asgi_request(
             app, "GET", "/vendor/pyodide/pyodide.asm.wasm"
+        )
+        assert s_pnoauth == 401
+
+        s_pxorigin, _, _ = await asgi_request(
+            app,
+            "GET",
+            "/vendor/pyodide/pyodide.asm.wasm",
+            headers={**auth_hdr, "Origin": "https://evil.example"},
+        )
+        assert s_pxorigin == 403
+
+        s_pw, h_pw, b_pw = await asgi_request(
+            app,
+            "GET",
+            "/vendor/pyodide/pyodide.asm.wasm",
+            headers={
+                **auth_hdr,
+                "Host": "127.0.0.1:8080",
+                "Origin": "http://127.0.0.1:8080",
+            },
         )
         assert s_pw == 200
         assert "application/wasm" in h_pw["content-type"]
+        assert h_pw["cache-control"] == "no-cache"
         assert b_pw == py_wasm
 
-        s_pbad, _, _ = await asgi_request(app, "GET", "/vendor/pyodide/unknown.whl")
+        # Tailscale Serve reverse-proxy (X-Forwarded-Host matching Origin) is allowed
+        s_pfwd, _, _ = await asgi_request(
+            app,
+            "GET",
+            "/vendor/pyodide/pyodide.asm.wasm",
+            headers={
+                **auth_hdr,
+                "Host": "127.0.0.1:8080",
+                "X-Forwarded-Host": "mind2.example.ts.net",
+                "Origin": "https://mind2.example.ts.net",
+            },
+        )
+        assert s_pfwd == 200
+
+        # Versioned wheel gets immutable Cache-Control
+        s_pwhl, h_pwhl, b_pwhl = await asgi_request(
+            app,
+            "GET",
+            "/vendor/pyodide/demo-1.0.0-wasm32.whl",
+            headers=auth_hdr,
+        )
+        assert s_pwhl == 200
+        assert "immutable" in h_pwhl["cache-control"]
+        assert b_pwhl == py_wheel
+
+        s_pbad, _, _ = await asgi_request(
+            app, "GET", "/vendor/pyodide/unknown.whl", headers=auth_hdr
+        )
         assert s_pbad == 404
 
-        # /v1/tools/fetch requires Bearer auth and enforces SSRF blocklist
+        # /v1/tools/fetch requires Bearer auth, rejects cross-origin/cross-site, and enforces SSRF blocklist
         s_noauth, _, _ = await asgi_request(
             app, "POST", "/v1/tools/fetch", json_body={"url": "http://100.64.0.1/"}
         )
         assert s_noauth == 401
 
+        s_xorigin, _, _ = await asgi_request(
+            app,
+            "POST",
+            "/v1/tools/fetch",
+            headers={**auth_hdr, "Origin": "https://evil.example"},
+            json_body={"url": "https://public.example/"},
+        )
+        assert s_xorigin == 403
+
+        s_xsite, _, _ = await asgi_request(
+            app,
+            "POST",
+            "/v1/tools/fetch",
+            headers={**auth_hdr, "Sec-Fetch-Site": "cross-site"},
+            json_body={"url": "https://public.example/"},
+        )
+        assert s_xsite == 403
+
         s_ssrf, _, b_ssrf = await asgi_request(
             app,
             "POST",
             "/v1/tools/fetch",
-            headers={"Authorization": "Bearer tok-123"},
+            headers={
+                **auth_hdr,
+                "Host": "127.0.0.1:8080",
+                "Origin": "http://127.0.0.1:8080",
+            },
             json_body={"url": "http://100.64.0.1/secret"},
         )
         assert s_ssrf == 403
@@ -387,3 +661,313 @@ def test_serve_cli_has_tools_and_pyodide_options():
     assert "--pyodide-cache" in res.output
     assert "--pyodide-cache-dir" in res.output
     assert "--pyodide-max-cache-mb" in res.output
+    assert "--vision-model" in res.output
+    assert "--vision-keep-loaded" in res.output
+
+
+# --- Multimodal RKNN Vision Encoder & OpenAI image_url tests ---
+
+
+class _MockRKNNFn:
+    def __init__(self, impl):
+        self._impl = impl
+        self.argtypes = None
+        self.restype = None
+
+    def __call__(self, *args):
+        return self._impl(*args)
+
+
+class MockRKNNLib:
+    """Fake librknnrt.so supporting single- and multi-output (DeepStack) vision encoders."""
+
+    def __init__(
+        self,
+        *,
+        width: int = 32,
+        height: int = 32,
+        tokens: int = 4,
+        channels: int = 2,
+        n_outputs: int = 1,
+    ):
+        self.width = width
+        self.height = height
+        self.tokens = tokens
+        self.channels = channels
+        self.n_outputs = n_outputs
+
+        self.inits = 0
+        self.destroys = 0
+        self.runs = 0
+        self.core_masks: list[int] = []
+        self.last_input_bytes: bytes | None = None
+        self._out_buffers: list[ctypes.Array] = []
+
+        self.rknn_init = _MockRKNNFn(self._init)
+        self.rknn_destroy = _MockRKNNFn(self._destroy)
+        self.rknn_set_core_mask = _MockRKNNFn(self._set_core_mask)
+        self.rknn_query = _MockRKNNFn(self._query)
+        self.rknn_inputs_set = _MockRKNNFn(self._inputs_set)
+        self.rknn_run = _MockRKNNFn(self._run)
+        self.rknn_outputs_get = _MockRKNNFn(self._outputs_get)
+        self.rknn_outputs_release = _MockRKNNFn(self._outputs_release)
+
+    def _init(self, ctx_ptr, model_ptr, size, flag, extend):
+        self.inits += 1
+        ctx_ptr._obj.value = 0xBEEF + self.inits
+        return 0
+
+    def _destroy(self, ctx):
+        self.destroys += 1
+        return 0
+
+    def _set_core_mask(self, ctx, mask):
+        self.core_masks.append(int(mask))
+        return 0
+
+    def _query(self, ctx, cmd, info_ptr, size):
+        if cmd == RKNN_QUERY_IN_OUT_NUM:
+            obj = ctypes.cast(info_ptr, ctypes.POINTER(RknnInputOutputNum)).contents
+            obj.n_input = 1
+            obj.n_output = self.n_outputs
+            return 0
+        if cmd == RKNN_QUERY_INPUT_ATTR:
+            attr = ctypes.cast(info_ptr, ctypes.POINTER(RknnTensorAttr)).contents
+            attr.n_dims = 4
+            attr.fmt = RKNN_TENSOR_NHWC
+            attr.dims[0] = 1
+            attr.dims[1] = self.height
+            attr.dims[2] = self.width
+            attr.dims[3] = 3
+            attr.n_elems = self.width * self.height * 3
+            attr.size = attr.n_elems
+            return 0
+        if cmd == RKNN_QUERY_OUTPUT_ATTR:
+            attr = ctypes.cast(info_ptr, ctypes.POINTER(RknnTensorAttr)).contents
+            attr.n_dims = 3
+            attr.dims[0] = 1
+            attr.dims[1] = self.tokens
+            attr.dims[2] = self.channels
+            attr.n_elems = self.tokens * self.channels
+            attr.size = attr.n_elems * 4
+            return 0
+        return -1
+
+    def _inputs_set(self, ctx, n_inputs, inp_ptr):
+        inp = inp_ptr._obj
+        self.last_input_bytes = ctypes.string_at(inp.buf, inp.size)
+        return 0
+
+    def _run(self, ctx, extend):
+        self.runs += 1
+        return 0
+
+    def _outputs_get(self, ctx, n_outputs, out_arr, extend):
+        self._out_buffers = []
+        for out_idx in range(n_outputs):
+            vals = [
+                float((out_idx + 1) * 100 + t * 10 + c)
+                for t in range(self.tokens)
+                for c in range(self.channels)
+            ]
+            raw = struct.pack(f"<{len(vals)}f", *vals)
+            buf = ctypes.create_string_buffer(raw, len(raw))
+            self._out_buffers.append(buf)
+            out_arr[out_idx].buf = ctypes.addressof(buf)
+            out_arr[out_idx].size = len(raw)
+        return 0
+
+    def _outputs_release(self, ctx, n_outputs, out_arr):
+        self._out_buffers = []
+        return 0
+
+
+def _make_sample_png(width: int = 20, height: int = 10, color=(200, 50, 10)) -> bytes:
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (width, height), color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_decode_data_image_url_blocks_remote_ssrf_and_svg():
+    png = _make_sample_png()
+    data_url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+    assert decode_data_image_url(data_url) == png
+
+    for bad in [
+        "http://127.0.0.1/secret.png",
+        "https://example.com/a.jpg",
+        "file:///etc/passwd",
+        "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+        "data:text/plain;base64,SGVsbG8=",
+    ]:
+        with pytest.raises(VisionError):
+            decode_data_image_url(bad)
+
+    with pytest.raises(VisionError) as exc_big:
+        decode_data_image_url(data_url, max_bytes=10)
+    assert exc_big.value.status_code == 413
+
+
+def test_rknn_vision_encoder_deepstack_interleaving_cache_and_on_demand():
+    png = _make_sample_png(width=20, height=10, color=(255, 0, 0))
+    rgb = preprocess_image_bytes(png, 32, 32)
+    assert len(rgb) == 32 * 32 * 3
+    # Top row should be gray padding (127, 127, 127) from expand2square on 20x10 image
+    assert rgb[:3] == bytes([127, 127, 127])
+
+    # Multi-output DeepStack interleaving + LRU cache hit
+    mock_rknn = MockRKNNLib(width=32, height=32, tokens=2, channels=2, n_outputs=2)
+    enc = RKNNImageEncoder(
+        "/models/qwen35_vision.rknn",
+        core_num=3,
+        keep_loaded=True,
+        rknn_lib=mock_rknn,
+    )
+    enc.start()
+    assert mock_rknn.inits == 1
+    assert mock_rknn.core_masks == [7]  # RKNN_NPU_CORE_0_1_2
+
+    res1 = enc.encode_image_bytes(png)
+    assert mock_rknn.runs == 1
+    assert res1.n_image_tokens == 2
+    assert res1.n_outputs == 2
+    floats = struct.unpack(f"<{res1.float_count}f", res1.embed_bytes)
+    # Token 0: out0[0]=[100,101], out1[0]=[200,201]; Token 1: out0[1]=[110,111], out1[1]=[210,211]
+    assert floats == (100.0, 101.0, 200.0, 201.0, 110.0, 111.0, 210.0, 211.0)
+
+    # Second encode hits SHA-256 LRU cache without calling rknn_run again
+    res2 = enc.encode_image_bytes(png)
+    assert mock_rknn.runs == 1
+    assert res2.embed_bytes == res1.embed_bytes
+    enc.stop()
+    assert mock_rknn.destroys == 1
+
+    # On-demand mode (keep_loaded=False) loads and destroys RKNN context around encode
+    mock_ondemand = MockRKNNLib(width=32, height=32, tokens=2, channels=2, n_outputs=1)
+    enc2 = RKNNImageEncoder(
+        "/models/qwen35_vision.rknn",
+        keep_loaded=False,
+        cache_size=0,
+        rknn_lib=mock_ondemand,
+    )
+    enc2.start()
+    assert mock_ondemand.inits == 0
+    enc2.encode_image_bytes(png)
+    assert mock_ondemand.inits == 1
+    assert mock_ondemand.destroys == 1
+
+
+def test_server_multimodal_chat_completion_and_domain_id():
+    png = _make_sample_png(width=24, height=24, color=(0, 128, 255))
+    data_url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+
+    # 1. Server without --vision-model rejects image_url with 400
+    fake_text_only = MockStreamingRKLLMLib()
+    cfg_no_vis = ServerConfig(
+        model_path="/models/Qwen3.5-4B.rkllm",
+        model_name="Qwen/Qwen3.5-4B",
+    )
+    eng_no_vis = RKLLMServerEngine(cfg_no_vis, rkllm_lib=fake_text_only)
+    app_no_vis = create_app(eng_no_vis)
+
+    async def no_vis_scenario(_unused):
+        status, _, body = await asgi_request(
+            app_no_vis,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": data_url}},
+                            {"type": "text", "text": "What is this?"},
+                        ],
+                    }
+                ]
+            },
+        )
+        assert status == 400
+        assert "--vision-model" in json.loads(body)["error"]["message"]
+
+    run_with_engine(eng_no_vis, no_vis_scenario)
+
+    # 2. Server with --vision-model uses base_domain_id=1 and RKLLM_INPUT_MULTIMODAL
+    fake_llm = MockStreamingRKLLMLib(responses=[[b"A blue square."]])
+    fake_rknn = MockRKNNLib(width=32, height=32, tokens=4, channels=2, n_outputs=1)
+    cfg_vis = ServerConfig(
+        model_path="/models/Qwen3.5-9B.rkllm",
+        model_name="Qwen/Qwen3.5-9B",
+        vision_model_path="/models/qwen35_vision_rk3588.rknn",
+    )
+    eng_vis = RKLLMServerEngine(cfg_vis, rkllm_lib=fake_llm, rknn_lib=fake_rknn)
+    app_vis = create_app(eng_vis)
+
+    async def vis_scenario(_unused):
+        assert fake_llm.init_param.extend_param.base_domain_id == 1
+
+        s_h, _, b_h = await asgi_request(app_vis, "GET", "/health")
+        assert s_h == 200
+        assert json.loads(b_h)["vision"] is True
+
+        # Remote http:// image_url is blocked with 400 (no SSRF)
+        s_ssrf, _, _ = await asgi_request(
+            app_vis,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": "http://127.0.0.1/a.png"},
+                            }
+                        ],
+                    }
+                ]
+            },
+        )
+        assert s_ssrf == 400
+
+        # Valid base64 photo encodes via RKNN and invokes RKLLM_INPUT_MULTIMODAL
+        s_ok, _, b_ok = await asgi_request(
+            app_vis,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": data_url}},
+                            {"type": "text", "text": "What color is this?"},
+                        ],
+                    }
+                ]
+            },
+        )
+        assert s_ok == 200
+        assert json.loads(b_ok)["choices"][0]["message"]["content"] == "A blue square."
+        assert len(fake_llm.runs) == 1
+        run = fake_llm.runs[0]
+        assert run["input_type"] == RKLLMInputType.RKLLM_INPUT_MULTIMODAL
+        assert "<image>" in run["prompt"]
+        assert run["n_image"] == 1
+        assert run["n_image_tokens"] == 4
+        assert run["image_width"] == 32
+        assert run["image_height"] == 32
+        assert run["image_start"] == "<|vision_start|>"
+        assert run["image_end"] == "<|vision_end|>"
+        assert run["image_content"] == "<|image_pad|>"
+        assert run["embed_first4"] == [100.0, 101.0, 110.0, 111.0]
+
+    run_with_engine(eng_vis, vis_scenario)
+    assert default_image_tags("google/gemma-4-E4B-it") == (
+        "<|image>",
+        "<image|>",
+        "<|image|>",
+    )

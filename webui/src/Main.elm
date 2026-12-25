@@ -1,7 +1,7 @@
 port module Main exposing (main)
 
 import Browser
-import Html exposing (Html, aside, button, code, details, div, footer, h1, h2, header, img, input, label, li, main_, p, pre, span, strong, summary, text, textarea, ul)
+import Html exposing (Html, aside, button, code, details, div, footer, h1, h2, header, img, input, label, li, main_, option, p, pre, select, span, strong, summary, text, textarea, ul)
 import Html.Attributes as Attr
 import Html.Events as Events
 import Http
@@ -22,13 +22,28 @@ port startStream : Encode.Value -> Cmd msg
 port abortStream : () -> Cmd msg
 
 
+port abortTool : () -> Cmd msg
+
+
+port resetPythonSandbox : () -> Cmd msg
+
+
 port executeTool : Encode.Value -> Cmd msg
 
 
 port pickFiles : () -> Cmd msg
 
 
+port pickPhotos : () -> Cmd msg
+
+
+port removeBinaryFile : String -> Cmd msg
+
+
 port copyText : String -> Cmd msg
+
+
+port downloadTranscript : Encode.Value -> Cmd msg
 
 
 port scrollBottom : () -> Cmd msg
@@ -41,6 +56,12 @@ port onToolResult : (Encode.Value -> msg) -> Sub msg
 
 
 port onFilesAttached : (Encode.Value -> msg) -> Sub msg
+
+
+port onPhotosAttached : (Encode.Value -> msg) -> Sub msg
+
+
+port onFilesSkipped : (Encode.Value -> msg) -> Sub msg
 
 
 
@@ -96,6 +117,18 @@ type alias AttachedFile =
     { name : String
     , size : Int
     , content : String
+    , kind : String
+    , summary : String
+    , sectionCount : Int
+    , sheetNames : List String
+    , isBinary : Bool
+    , scanned : Bool
+    }
+
+
+type alias AttachedPhoto =
+    { name : String
+    , dataUrl : String
     }
 
 
@@ -143,6 +176,8 @@ type alias Conversation =
 type alias HealthInfo =
     { status : String
     , model : String
+    , models : List String
+    , switchingTo : Maybe String
     , busy : Bool
     , queued : Int
     , maxContextLen : Int
@@ -151,6 +186,8 @@ type alias HealthInfo =
     , webFetch : Bool
     , quickjs : Bool
     , pyodide : Bool
+    , docs : Bool
+    , vision : Bool
     }
 
 
@@ -174,6 +211,7 @@ type alias Model =
     , draft : String
     , settings : Settings
     , health : HealthState
+    , switchingModel : Maybe String
     , streaming : Bool
     , runningTool : Maybe ToolCall
     , toolQueue : List ToolCall
@@ -181,6 +219,7 @@ type alias Model =
     , toolRound : Int
     , lastUserPrompt : String
     , attachedFiles : List AttachedFile
+    , pendingPhotos : List AttachedPhoto
     , errorBanner : Maybe String
     , statusNotice : Maybe String
     , sidebarOpen : Bool
@@ -264,6 +303,7 @@ init rawFlags =
             , draft = ""
             , settings = settings
             , health = HealthLoading
+            , switchingModel = Nothing
             , streaming = False
             , runningTool = Nothing
             , toolQueue = []
@@ -271,6 +311,7 @@ init rawFlags =
             , toolRound = 0
             , lastUserPrompt = ""
             , attachedFiles = []
+            , pendingPhotos = []
             , errorBanner = Nothing
             , statusNotice = Nothing
             , sidebarOpen = False
@@ -288,6 +329,8 @@ init rawFlags =
 type Msg
     = GotHealth (Result Http.Error HealthInfo)
     | RefreshHealth
+    | SelectModel String
+    | GotSwitchModel (Result Http.Error HealthInfo)
     | UpdateDraft String
     | SendPrompt
     | SendStarter String
@@ -298,7 +341,11 @@ type Msg
     | DenyPendingTool
     | PickFiles
     | FilesAttached Decode.Value
+    | FilesSkipped Decode.Value
     | RemoveAttachedFile String
+    | PickPhotos
+    | PhotosAttached Decode.Value
+    | RemovePendingPhoto Int
     | NewChat
     | SelectChat String
     | DeleteChat String
@@ -317,6 +364,7 @@ type Msg
     | ClearKvCache
     | GotClearKvCache (Result Http.Error ())
     | CopyCode String String
+    | DownloadTranscript String
     | DismissError
     | NoOp
 
@@ -327,7 +375,10 @@ type Msg
 
 isBusy : Model -> Bool
 isBusy model =
-    model.streaming || model.runningTool /= Nothing || model.pendingApproval /= Nothing
+    model.streaming
+        || model.runningTool /= Nothing
+        || model.pendingApproval /= Nothing
+        || model.switchingModel /= Nothing
 
 
 update : Msg -> Model -> ( Model, Cmd Msg )
@@ -341,6 +392,56 @@ update msg model =
 
         RefreshHealth ->
             ( model, fetchHealth )
+
+        SelectModel targetModel ->
+            let
+                currentModel =
+                    case model.health of
+                        HealthOk h ->
+                            h.model
+
+                        _ ->
+                            ""
+            in
+            if isBusy model || String.isEmpty (String.trim targetModel) || targetModel == currentModel then
+                ( model, Cmd.none )
+
+            else
+                ( { model
+                    | switchingModel = Just targetModel
+                    , errorBanner = Nothing
+                    , statusNotice = Just ("Loading " ++ targetModel ++ " on NPU…")
+                  }
+                , postSelectModel model.settings.apiKey targetModel
+                )
+
+        GotSwitchModel (Ok info) ->
+            let
+                nextPhotos =
+                    if info.vision then
+                        model.pendingPhotos
+
+                    else
+                        []
+            in
+            ( { model
+                | health = HealthOk info
+                , switchingModel = Nothing
+                , pendingPhotos = nextPhotos
+                , errorBanner = Nothing
+                , statusNotice = Just ("Switched to " ++ info.model ++ ".")
+              }
+            , Cmd.none
+            )
+
+        GotSwitchModel (Err _) ->
+            ( { model
+                | switchingModel = Nothing
+                , errorBanner = Just "Failed to switch NPU model. Check API key or server logs."
+                , statusNotice = Nothing
+              }
+            , fetchHealth
+            )
 
         UpdateDraft val ->
             ( { model | draft = val }, Cmd.none )
@@ -360,11 +461,22 @@ update msg model =
                 , abortStream ()
                 )
 
+            else if model.runningTool /= Nothing then
+                ( { model
+                    | runningTool = Nothing
+                    , toolQueue = []
+                    , pendingApproval = Nothing
+                    , statusNotice = Just "Tool execution stopped."
+                  }
+                , abortTool ()
+                )
+
             else
                 ( { model
                     | runningTool = Nothing
                     , toolQueue = []
                     , pendingApproval = Nothing
+                    , statusNotice = Just "Cancelled."
                   }
                 , Cmd.none
                 )
@@ -504,28 +616,34 @@ update msg model =
                     ( model, Cmd.none )
 
         ToolResultReceived rawVal ->
-            case Decode.decodeValue toolResultDecoder rawVal of
-                Ok res ->
-                    let
-                        toolName =
-                            model.runningTool
-                                |> Maybe.map .name
-                                |> Maybe.withDefault "tool"
+            case ( model.runningTool, Decode.decodeValue toolResultDecoder rawVal ) of
+                ( Just activeCall, Ok res ) ->
+                    if activeCall.id /= res.callId then
+                        -- Ignore stale/aborted tool results from previous runs
+                        ( model, Cmd.none )
 
-                        withResult =
-                            appendToolResultMessage
-                                { callId = res.callId
-                                , name = toolName
-                                , ok = res.ok
-                                , output = res.output
-                                , images = res.images
-                                }
-                                { model | runningTool = Nothing }
-                    in
-                    continueAfterToolResult withResult
+                    else
+                        let
+                            safeImages =
+                                List.filter isSafePngDataUrl res.images
 
-                Err _ ->
+                            withResult =
+                                appendToolResultMessage
+                                    { callId = res.callId
+                                    , name = activeCall.name
+                                    , ok = res.ok
+                                    , output = res.output
+                                    , images = safeImages
+                                    }
+                                    { model | runningTool = Nothing }
+                        in
+                        continueAfterToolResult withResult
+
+                ( Just _, Err _ ) ->
                     ( { model | runningTool = Nothing }, Cmd.none )
+
+                ( Nothing, _ ) ->
+                    ( model, Cmd.none )
 
         PickFiles ->
             ( model, pickFiles () )
@@ -553,10 +671,82 @@ update msg model =
                 Err _ ->
                     ( model, Cmd.none )
 
+        FilesSkipped rawVal ->
+            case Decode.decodeValue (Decode.list Decode.string) rawVal of
+                Ok skippedNames ->
+                    if List.isEmpty skippedNames then
+                        ( model, Cmd.none )
+
+                    else
+                        ( { model
+                            | errorBanner =
+                                Just
+                                    ("Skipped attachment(s): "
+                                        ++ String.join ", " skippedNames
+                                    )
+                          }
+                        , Cmd.none
+                        )
+
+                Err _ ->
+                    ( model, Cmd.none )
+
         RemoveAttachedFile fname ->
             ( { model | attachedFiles = List.filter (\f -> f.name /= fname) model.attachedFiles }
-            , Cmd.none
+            , removeBinaryFile fname
             )
+
+        PickPhotos ->
+            ( model, pickPhotos () )
+
+        PhotosAttached rawVal ->
+            case Decode.decodeValue (Decode.list attachedPhotoDecoder) rawVal of
+                Ok newPhotos ->
+                    let
+                        visionReady =
+                            case model.health of
+                                HealthOk h ->
+                                    h.vision
+
+                                _ ->
+                                    False
+
+                        safePhotos =
+                            List.filter (\p -> isSafeDataImageUrl p.dataUrl) newPhotos
+
+                        merged =
+                            List.take 4 (model.pendingPhotos ++ safePhotos)
+                    in
+                    if not visionReady then
+                        ( { model
+                            | errorBanner = Just "Server is running without --vision-model; photo input is unavailable."
+                          }
+                        , Cmd.none
+                        )
+
+                    else if List.isEmpty safePhotos then
+                        ( model, Cmd.none )
+
+                    else
+                        ( { model
+                            | pendingPhotos = merged
+                            , statusNotice = Just ("Attached " ++ String.fromInt (List.length merged) ++ " photo(s) for multimodal vision.")
+                          }
+                        , Cmd.none
+                        )
+
+                Err _ ->
+                    ( model, Cmd.none )
+
+        RemovePendingPhoto idx ->
+            let
+                remaining =
+                    model.pendingPhotos
+                        |> List.indexedMap Tuple.pair
+                        |> List.filter (\( i, _ ) -> i /= idx)
+                        |> List.map Tuple.second
+            in
+            ( { model | pendingPhotos = remaining }, Cmd.none )
 
         NewChat ->
             if isBusy model then
@@ -582,7 +772,7 @@ update msg model =
                             , toolRound = 0
                         }
                 in
-                ( updated, persist updated )
+                ( updated, Cmd.batch [ persist updated, resetPythonSandbox () ] )
 
         SelectChat cid ->
             if isBusy model then
@@ -599,7 +789,7 @@ update msg model =
                             , toolRound = 0
                         }
                 in
-                ( updated, Cmd.batch [ persist updated, scrollBottom () ] )
+                ( updated, Cmd.batch [ persist updated, resetPythonSandbox (), scrollBottom () ] )
 
         DeleteChat cid ->
             if isBusy model then
@@ -689,6 +879,15 @@ update msg model =
         CopyCode blockId content ->
             ( { model | copiedBlockId = Just blockId }, copyText content )
 
+        DownloadTranscript fmt ->
+            let
+                payload =
+                    encodeTranscriptExport fmt model
+            in
+            ( { model | statusNotice = Just ("Downloaded transcript (." ++ fmt ++ ").") }
+            , downloadTranscript payload
+            )
+
         DismissError ->
             ( { model | errorBanner = Nothing }, Cmd.none )
 
@@ -710,8 +909,18 @@ sendUserMessage rawText model =
     let
         trimmed =
             String.trim rawText
+
+        photoUrls =
+            List.map .dataUrl model.pendingPhotos
+
+        effectiveContent =
+            if String.isEmpty trimmed && not (List.isEmpty photoUrls) then
+                "Describe this image."
+
+            else
+                trimmed
     in
-    if isBusy model || String.isEmpty trimmed then
+    if isBusy model || (String.isEmpty trimmed && List.isEmpty photoUrls) then
         ( model, Cmd.none )
 
     else
@@ -719,14 +928,14 @@ sendUserMessage rawText model =
             userMsg =
                 { id = model.nextMsgId
                 , role = UserRole
-                , content = trimmed
+                , content = effectiveContent
                 , reasoning = ""
                 , stats = Nothing
                 , toolCalls = []
                 , toolCallId = Nothing
                 , toolName = Nothing
                 , toolOk = True
-                , images = []
+                , images = photoUrls
                 }
 
             assistantMsg =
@@ -739,7 +948,7 @@ sendUserMessage rawText model =
                             let
                                 newTitle =
                                     if List.isEmpty conv.messages then
-                                        truncateTitle trimmed
+                                        truncateTitle effectiveContent
 
                                     else
                                         conv.title
@@ -759,12 +968,13 @@ sendUserMessage rawText model =
                     | conversations = updatedConvs
                     , nextMsgId = model.nextMsgId + 2
                     , draft = ""
+                    , pendingPhotos = []
                     , streaming = True
                     , runningTool = Nothing
                     , toolQueue = []
                     , pendingApproval = Nothing
                     , toolRound = 0
-                    , lastUserPrompt = trimmed
+                    , lastUserPrompt = effectiveContent
                     , errorBanner = Nothing
                     , statusNotice = Nothing
                     , copiedBlockId = Nothing
@@ -872,7 +1082,7 @@ processNextToolCall model =
 
                     userExplicitlyTypedUrl =
                         not (String.isEmpty targetUrl)
-                            && String.contains targetUrl model.lastUserPrompt
+                            && promptContainsExactUrl targetUrl model.lastUserPrompt
                 in
                 if model.settings.confirmWebFetch && not userExplicitlyTypedUrl then
                     let
@@ -899,6 +1109,12 @@ processNextToolCall model =
                     label =
                         if nextCall.name == "run_python" then
                             "Running Python WASM sandbox…"
+
+                        else if nextCall.name == "read_document" then
+                            "Reading attached document…"
+
+                        else if nextCall.name == "search_document" then
+                            "Searching attached document…"
 
                         else
                             "Running JS WASM sandbox…"
@@ -973,6 +1189,67 @@ extractUrlArg : String -> String
 extractUrlArg rawArgs =
     Decode.decodeString (Decode.field "url" Decode.string) rawArgs
         |> Result.withDefault rawArgs
+
+
+isSafePngDataUrl : String -> Bool
+isSafePngDataUrl url =
+    String.startsWith "data:image/png;base64," url
+
+
+isSafeDataImageUrl : String -> Bool
+isSafeDataImageUrl url =
+    String.startsWith "data:image/png;base64," url
+        || String.startsWith "data:image/jpeg;base64," url
+        || String.startsWith "data:image/webp;base64," url
+
+
+promptContainsExactUrl : String -> String -> Bool
+promptContainsExactUrl targetUrl prompt =
+    let
+        trimmedTarget =
+            String.trim targetUrl
+
+        stripLeading ch s =
+            if String.startsWith ch s then
+                stripLeading ch (String.dropLeft 1 s)
+
+            else
+                s
+
+        stripTrailing ch s =
+            if String.endsWith ch s then
+                stripTrailing ch (String.dropRight 1 s)
+
+            else
+                s
+
+        cleanToken tok =
+            tok
+                |> stripLeading "("
+                |> stripLeading "["
+                |> stripLeading "<"
+                |> stripLeading "\""
+                |> stripLeading "'"
+                |> stripTrailing "."
+                |> stripTrailing ","
+                |> stripTrailing ";"
+                |> stripTrailing ":"
+                |> stripTrailing "!"
+                |> stripTrailing "?"
+                |> stripTrailing ")"
+                |> stripTrailing "]"
+                |> stripTrailing ">"
+                |> stripTrailing "\""
+                |> stripTrailing "'"
+    in
+    if String.isEmpty trimmedTarget then
+        False
+
+    else
+        prompt
+            |> String.words
+            |> List.map cleanToken
+            |> List.member trimmedTarget
 
 
 truncateTitle : String -> String
@@ -1136,8 +1413,88 @@ buildEnabledTools model =
 
             else
                 []
+        docTools =
+            if not (List.isEmpty model.attachedFiles) then
+                [ Encode.object
+                    [ ( "type", Encode.string "function" )
+                    , ( "function"
+                      , Encode.object
+                            [ ( "name", Encode.string "read_document" )
+                            , ( "description", Encode.string "Read a page, slide, sheet, or section of a user-attached PDF, Office document (DOCX/PPTX/XLSX/ODT/ODS/ODP), or text file." )
+                            , ( "parameters"
+                              , Encode.object
+                                    [ ( "type", Encode.string "object" )
+                                    , ( "properties"
+                                      , Encode.object
+                                            [ ( "file"
+                                              , Encode.object
+                                                    [ ( "type", Encode.string "string" )
+                                                    , ( "description", Encode.string "Exact filename of the attached file." )
+                                                    ]
+                                              )
+                                            , ( "section"
+                                              , Encode.object
+                                                    [ ( "type", Encode.string "string" )
+                                                    , ( "description", Encode.string "Optional page/slide/section number or range (e.g. '1', '1-3') or sheet name (e.g. 'Sheet1')." )
+                                                    ]
+                                              )
+                                            , ( "start"
+                                              , Encode.object
+                                                    [ ( "type", Encode.string "integer" )
+                                                    , ( "description", Encode.string "Optional character offset (default 0)." )
+                                                    ]
+                                              )
+                                            , ( "limit"
+                                              , Encode.object
+                                                    [ ( "type", Encode.string "integer" )
+                                                    , ( "description", Encode.string "Optional max characters to return (default 12000, max 16000)." )
+                                                    ]
+                                              )
+                                            ]
+                                      )
+                                    , ( "required", Encode.list Encode.string [ "file" ] )
+                                    ]
+                              )
+                            ]
+                      )
+                    ]
+                , Encode.object
+                    [ ( "type", Encode.string "function" )
+                    , ( "function"
+                      , Encode.object
+                            [ ( "name", Encode.string "search_document" )
+                            , ( "description", Encode.string "Search for keywords across all pages, slides, sheets, or lines of an attached document and return matching snippets with locations." )
+                            , ( "parameters"
+                              , Encode.object
+                                    [ ( "type", Encode.string "object" )
+                                    , ( "properties"
+                                      , Encode.object
+                                            [ ( "file"
+                                              , Encode.object
+                                                    [ ( "type", Encode.string "string" )
+                                                    , ( "description", Encode.string "Exact filename of the attached file." )
+                                                    ]
+                                              )
+                                            , ( "query"
+                                              , Encode.object
+                                                    [ ( "type", Encode.string "string" )
+                                                    , ( "description", Encode.string "Case-insensitive search query." )
+                                                    ]
+                                              )
+                                            ]
+                                      )
+                                    , ( "required", Encode.list Encode.string [ "file", "query" ] )
+                                    ]
+                              )
+                            ]
+                      )
+                    ]
+                ]
+
+            else
+                []
     in
-    webFetchTool ++ jsTool ++ pyTool
+    docTools ++ webFetchTool ++ jsTool ++ pyTool
 
 
 
@@ -1149,6 +1506,27 @@ fetchHealth =
     Http.get
         { url = "/health"
         , expect = Http.expectJson GotHealth healthDecoder
+        }
+
+
+postSelectModel : String -> String -> Cmd Msg
+postSelectModel apiKey targetModel =
+    let
+        headers =
+            if String.isEmpty (String.trim apiKey) then
+                []
+
+            else
+                [ Http.header "Authorization" ("Bearer " ++ String.trim apiKey) ]
+    in
+    Http.request
+        { method = "POST"
+        , headers = headers
+        , url = "/v1/models/select"
+        , body = Http.jsonBody (Encode.object [ ( "model", Encode.string targetModel ) ])
+        , expect = Http.expectJson GotSwitchModel healthDecoder
+        , timeout = Just 180000
+        , tracker = Nothing
         }
 
 
@@ -1194,6 +1572,8 @@ subscriptions _ =
         [ onStreamEvent StreamEventReceived
         , onToolResult ToolResultReceived
         , onFilesAttached FilesAttached
+        , onPhotosAttached PhotosAttached
+        , onFilesSkipped FilesSkipped
         ]
 
 
@@ -1315,33 +1695,96 @@ viewChatItem model conv =
 viewTopbar : Model -> Html Msg
 viewTopbar model =
     let
-        ( dotClass, pillLabel ) =
+        ( dotClass, pillContent ) =
             case model.health of
                 HealthLoading ->
-                    ( "status-dot", "Connecting..." )
+                    ( "status-dot"
+                    , [ span [ Attr.class "model-pill-name" ] [ text "Connecting..." ] ]
+                    )
 
                 HealthError _ ->
-                    ( "status-dot err", "Server offline" )
+                    ( "status-dot err"
+                    , [ span [ Attr.class "model-pill-name" ] [ text "Server offline" ] ]
+                    )
 
                 HealthOk h ->
                     let
-                        busySuffix =
-                            if h.queued > 0 then
-                                " (" ++ String.fromInt h.queued ++ " queued)"
+                        isSwitching =
+                            model.switchingModel /= Nothing || h.switchingTo /= Nothing
 
-                            else if h.busy || isBusy model then
-                                " · busy"
+                        dot =
+                            if h.busy || isBusy model || isSwitching then
+                                "status-dot busy"
 
                             else
-                                ""
-                    in
-                    ( if h.busy || isBusy model then
-                        "status-dot busy"
+                                "status-dot ok"
 
-                      else
-                        "status-dot ok"
-                    , h.model ++ busySuffix
-                    )
+                        availableModels =
+                            if List.isEmpty h.models then
+                                [ h.model ]
+
+                            else if List.member h.model h.models then
+                                h.models
+
+                            else
+                                h.model :: h.models
+
+                        shownModel =
+                            model.switchingModel
+                                |> Maybe.withDefault
+                                    (h.switchingTo |> Maybe.withDefault h.model)
+                    in
+                    if List.length availableModels > 1 then
+                        ( dot
+                        , [ select
+                                [ Attr.class "model-select"
+                                , Attr.attribute "aria-label" "Select active NPU model"
+                                , Attr.title "Switch active RKLLM model on NPU"
+                                , Attr.disabled (isBusy model)
+                                , Events.onInput SelectModel
+                                ]
+                                (List.map
+                                    (\mid ->
+                                        option
+                                            [ Attr.value mid
+                                            , Attr.selected (mid == shownModel)
+                                            ]
+                                            [ text
+                                                (if model.switchingModel == Just mid || h.switchingTo == Just mid then
+                                                    mid ++ " (loading…)"
+
+                                                 else
+                                                    mid
+                                                )
+                                            ]
+                                    )
+                                    availableModels
+                                )
+                          ]
+                        )
+
+                    else
+                        let
+                            busySuffix =
+                                if h.queued > 0 then
+                                    " (" ++ String.fromInt h.queued ++ " queued)"
+
+                                else if h.busy || isBusy model then
+                                    " · busy"
+
+                                else
+                                    ""
+                        in
+                        ( dot
+                        , [ span
+                                [ Attr.class "model-pill-name"
+                                , Events.onClick RefreshHealth
+                                , Attr.style "cursor" "pointer"
+                                , Attr.title "Click to refresh server status"
+                                ]
+                                [ text (h.model ++ busySuffix) ]
+                          ]
+                        )
     in
     header [ Attr.class "topbar" ]
         [ div [ Attr.class "topbar-left" ]
@@ -1351,18 +1794,26 @@ viewTopbar model =
                 , Events.onClick ToggleSidebar
                 ]
                 [ text "☰" ]
-            , div
-                [ Attr.class "model-pill"
-                , Attr.title "Click to refresh server status"
-                , Events.onClick RefreshHealth
-                , Attr.style "cursor" "pointer"
-                ]
-                [ span [ Attr.class dotClass ] []
-                , span [ Attr.class "model-pill-name" ] [ text pillLabel ]
-                ]
+            , div [ Attr.class "model-pill" ]
+                (span
+                    [ Attr.class dotClass
+                    , Attr.title "Click to refresh server status"
+                    , Attr.style "cursor" "pointer"
+                    , Events.onClick RefreshHealth
+                    ]
+                    []
+                    :: pillContent
+                )
             ]
         , div [ Attr.class "topbar-right" ]
             [ button
+                [ Attr.class "btn"
+                , Attr.title "Download full transcript as Markdown (includes reasoning, tool calls, stats, settings & client logs)"
+                , Attr.disabled (List.isEmpty (activeConversation model).messages)
+                , Events.onClick (DownloadTranscript "md")
+                ]
+                [ text "Export" ]
+            , button
                 [ Attr.class "btn"
                 , Attr.disabled (isBusy model)
                 , Events.onClick NewChat
@@ -1492,6 +1943,16 @@ viewEmptyState model =
                                 "JS WASM: unavailable"
                             )
                         ]
+                    , if h.docs then
+                        span [ Attr.class "chip" ] [ text "Docs & PDF: ready" ]
+
+                      else
+                        text ""
+                    , if h.vision then
+                        span [ Attr.class "chip" ] [ text "Vision: ready" ]
+
+                      else
+                        text ""
                     ]
 
                 _ ->
@@ -1523,9 +1984,24 @@ viewMessage : Maybe String -> Bool -> ChatMessage -> Html Msg
 viewMessage copiedBlockId isActiveStream message =
     case message.role of
         UserRole ->
+            let
+                safePhotos =
+                    List.filter isSafeDataImageUrl message.images
+            in
             div [ Attr.class "msg user" ]
                 [ span [ Attr.class "msg-role" ] [ text "You" ]
-                , div [ Attr.class "bubble" ] [ text message.content ]
+                , div [ Attr.class "bubble" ]
+                    [ if List.isEmpty safePhotos then
+                        text ""
+
+                      else
+                        div [ Attr.class "user-images" ]
+                            (List.map
+                                (\srcUrl -> img [ Attr.src srcUrl, Attr.alt "Attached photo" ] [])
+                                safePhotos
+                            )
+                    , text message.content
+                    ]
                 ]
 
         ToolRole ->
@@ -1557,14 +2033,18 @@ viewMessage copiedBlockId isActiveStream message =
                             ]
                         , div [ Attr.class "tool-body" ] [ text message.content ]
                         ]
-                    , if List.isEmpty message.images then
+                    , let
+                        safeImgs =
+                            List.filter isSafePngDataUrl message.images
+                      in
+                      if List.isEmpty safeImgs then
                         text ""
 
                       else
                         div [ Attr.class "tool-images" ]
                             (List.map
                                 (\srcUrl -> img [ Attr.src srcUrl, Attr.alt "Chart output" ] [])
-                                message.images
+                                safeImgs
                             )
                     ]
                 ]
@@ -1685,24 +2165,55 @@ formatOneDecimal value =
 viewComposer : Model -> Html Msg
 viewComposer model =
     let
-        ( srvFetch, srvQjs, srvPy ) =
+        caps =
             case model.health of
                 HealthOk h ->
-                    ( h.webFetch, h.quickjs, h.pyodide )
+                    { webFetch = h.webFetch
+                    , quickjs = h.quickjs
+                    , pyodide = h.pyodide
+                    , vision = h.vision
+                    }
 
                 _ ->
-                    ( True, True, True )
+                    { webFetch = True
+                    , quickjs = True
+                    , pyodide = True
+                    , vision = False
+                    }
+
+        srvFetch =
+            caps.webFetch
+
+        srvQjs =
+            caps.quickjs
+
+        srvPy =
+            caps.pyodide
+
+        srvVision =
+            caps.vision
+
+        hasAttachments =
+            not (List.isEmpty model.attachedFiles) || not (List.isEmpty model.pendingPhotos)
     in
     footer [ Attr.class "composer-wrap" ]
-        [ if List.isEmpty model.attachedFiles then
+        [ if not hasAttachments then
             text ""
 
           else
             div [ Attr.class "attached-bar" ]
                 (List.map
                     (\f ->
-                        span [ Attr.class "file-chip" ]
-                            [ text (f.name ++ " (" ++ String.fromInt (max 1 (f.size // 1024)) ++ " KB)")
+                        let
+                            meta =
+                                if not (String.isEmpty f.summary) then
+                                    " · " ++ f.summary
+
+                                else
+                                    " (" ++ String.fromInt (max 1 (f.size // 1024)) ++ " KB)"
+                        in
+                        span [ Attr.class "file-chip", Attr.title (f.name ++ meta) ]
+                            [ text (f.name ++ meta)
                             , button
                                 [ Attr.title "Remove file"
                                 , Events.onClick (RemoveAttachedFile f.name)
@@ -1711,15 +2222,39 @@ viewComposer model =
                             ]
                     )
                     model.attachedFiles
+                    ++ List.indexedMap
+                        (\idx photo ->
+                            span [ Attr.class "photo-chip", Attr.title photo.name ]
+                                [ img [ Attr.src photo.dataUrl, Attr.alt photo.name ] []
+                                , span [] [ text photo.name ]
+                                , button
+                                    [ Attr.title "Remove photo"
+                                    , Events.onClick (RemovePendingPhoto idx)
+                                    ]
+                                    [ text "×" ]
+                                ]
+                        )
+                        model.pendingPhotos
                 )
         , div [ Attr.class "composer" ]
             [ button
                 [ Attr.class "btn btn-sm"
-                , Attr.title "Attach local CSV/JSON/text files for WASM sandbox analysis (stays in browser)"
+                , Attr.title "Attach PDF, Office (DOCX/PPTX/XLSX/ODT/ODS/ODP), CSV/JSON/text files in browser (parsed in null-origin sandbox)"
                 , Attr.disabled (isBusy model)
                 , Events.onClick PickFiles
                 ]
                 [ text "+ File" ]
+            , if srvVision then
+                button
+                    [ Attr.class "btn btn-sm"
+                    , Attr.title "Take a photo or choose an image for multimodal vision"
+                    , Attr.disabled (isBusy model)
+                    , Events.onClick PickPhotos
+                    ]
+                    [ text "+ Photo" ]
+
+              else
+                text ""
             , textarea
                 [ Attr.placeholder "Message RKLLM… (Enter to send, Shift+Enter for newline)"
                 , Attr.rows 1
@@ -1739,7 +2274,7 @@ viewComposer model =
               else
                 button
                     [ Attr.class "btn btn-primary"
-                    , Attr.disabled (String.isEmpty (String.trim model.draft))
+                    , Attr.disabled (String.isEmpty (String.trim model.draft) && List.isEmpty model.pendingPhotos)
                     , Events.onClick SendPrompt
                     ]
                     [ text "Send" ]
@@ -1899,12 +2434,21 @@ viewSettingsModal model =
                     []
                 ]
             , div [ Attr.class "modal-actions" ]
-                [ button
-                    [ Attr.class "btn"
-                    , Attr.disabled (isBusy model)
-                    , Events.onClick ClearKvCache
+                [ div [ Attr.style "display" "flex", Attr.style "gap" "8px", Attr.style "flex-wrap" "wrap" ]
+                    [ button
+                        [ Attr.class "btn"
+                        , Attr.disabled (isBusy model)
+                        , Events.onClick ClearKvCache
+                        ]
+                        [ text "Clear NPU KV Cache" ]
+                    , button
+                        [ Attr.class "btn"
+                        , Attr.title "Download full structured transcript + client event log as JSON (API key redacted)"
+                        , Attr.disabled (List.isEmpty (activeConversation model).messages)
+                        , Events.onClick (DownloadTranscript "json")
+                        ]
+                        [ text "Export JSON" ]
                     ]
-                    [ text "Clear NPU KV Cache" ]
                 , button
                     [ Attr.class "btn btn-primary"
                     , Events.onClick ToggleSettings
@@ -2197,6 +2741,8 @@ healthDecoder =
     Decode.succeed HealthInfo
         |> andMap (Decode.field "status" Decode.string)
         |> andMap (Decode.field "model" Decode.string)
+        |> andMap (optionalField "models" (Decode.list Decode.string) [])
+        |> andMap (optionalField "switching_to" (Decode.nullable Decode.string) Nothing)
         |> andMap (Decode.field "busy" Decode.bool)
         |> andMap (Decode.field "queued" Decode.int)
         |> andMap (Decode.field "max_context_len" Decode.int)
@@ -2205,6 +2751,8 @@ healthDecoder =
         |> andMap (optionalField "web_fetch" Decode.bool False)
         |> andMap (optionalField "quickjs" Decode.bool False)
         |> andMap (optionalField "pyodide" Decode.bool False)
+        |> andMap (optionalField "docs" Decode.bool False)
+        |> andMap (optionalField "vision" Decode.bool False)
 
 
 type StreamEvent
@@ -2266,10 +2814,23 @@ toolResultDecoder =
 
 attachedFileDecoder : Decoder AttachedFile
 attachedFileDecoder =
-    Decode.map3 AttachedFile
+    Decode.succeed AttachedFile
+        |> andMap (Decode.field "name" Decode.string)
+        |> andMap (Decode.field "size" Decode.int)
+        |> andMap (optionalField "content" Decode.string "")
+        |> andMap (optionalField "kind" Decode.string "text")
+        |> andMap (optionalField "summary" Decode.string "")
+        |> andMap (optionalField "sectionCount" Decode.int 0)
+        |> andMap (optionalField "sheetNames" (Decode.list Decode.string) [])
+        |> andMap (optionalField "isBinary" Decode.bool False)
+        |> andMap (optionalField "scanned" Decode.bool False)
+
+
+attachedPhotoDecoder : Decoder AttachedPhoto
+attachedPhotoDecoder =
+    Decode.map2 AttachedPhoto
         (Decode.field "name" Decode.string)
-        (Decode.field "size" Decode.int)
-        (Decode.field "content" Decode.string)
+        (Decode.field "dataUrl" Decode.string)
 
 
 encodeSettings : Settings -> Encode.Value
@@ -2284,6 +2845,118 @@ encodeSettings s =
         , ( "enableJsSandbox", Encode.bool s.enableJsSandbox )
         , ( "enablePySandbox", Encode.bool s.enablePySandbox )
         , ( "confirmWebFetch", Encode.bool s.confirmWebFetch )
+        ]
+
+
+encodeTranscriptExport : String -> Model -> Encode.Value
+encodeTranscriptExport fmt model =
+    let
+        conv =
+            activeConversation model
+
+        s =
+            model.settings
+
+        encodeExportMsg m =
+            Encode.object
+                [ ( "id", Encode.int m.id )
+                , ( "role"
+                  , Encode.string
+                        (case m.role of
+                            UserRole ->
+                                "user"
+
+                            AssistantRole ->
+                                "assistant"
+
+                            ToolRole ->
+                                "tool"
+                        )
+                  )
+                , ( "content", Encode.string m.content )
+                , ( "reasoning", Encode.string m.reasoning )
+                , ( "toolCalls", Encode.list encodeToolCall m.toolCalls )
+                , ( "toolCallId"
+                  , Maybe.map Encode.string m.toolCallId |> Maybe.withDefault Encode.null
+                  )
+                , ( "toolName"
+                  , Maybe.map Encode.string m.toolName |> Maybe.withDefault Encode.null
+                  )
+                , ( "toolOk", Encode.bool m.toolOk )
+                , ( "imageCount", Encode.int (List.length m.images) )
+                , ( "stats"
+                  , case m.stats of
+                        Just st ->
+                            Encode.object
+                                [ ( "promptTokens", Encode.int st.promptTokens )
+                                , ( "completionTokens", Encode.int st.completionTokens )
+                                , ( "elapsedMs", Encode.int st.elapsedMs )
+                                ]
+
+                        Nothing ->
+                            Encode.null
+                  )
+                ]
+
+        encodeHealthVal =
+            case model.health of
+                HealthOk h ->
+                    Encode.object
+                        [ ( "status", Encode.string h.status )
+                        , ( "model", Encode.string h.model )
+                        , ( "maxContextLen", Encode.int h.maxContextLen )
+                        , ( "chatTemplate", Encode.string h.chatTemplate )
+                        , ( "checkpoint", Encode.bool h.checkpoint )
+                        , ( "webFetch", Encode.bool h.webFetch )
+                        , ( "quickjs", Encode.bool h.quickjs )
+                        , ( "pyodide", Encode.bool h.pyodide )
+                        , ( "docs", Encode.bool h.docs )
+                        , ( "vision", Encode.bool h.vision )
+                        ]
+
+                HealthError err ->
+                    Encode.object [ ( "error", Encode.string err ) ]
+
+                HealthLoading ->
+                    Encode.null
+
+        encodeFileMeta f =
+            Encode.object
+                [ ( "name", Encode.string f.name )
+                , ( "kind", Encode.string f.kind )
+                , ( "size", Encode.int f.size )
+                , ( "summary", Encode.string f.summary )
+                , ( "sectionCount", Encode.int f.sectionCount )
+                , ( "sheetNames", Encode.list Encode.string f.sheetNames )
+                , ( "isBinary", Encode.bool f.isBinary )
+                , ( "scanned", Encode.bool f.scanned )
+                ]
+    in
+    Encode.object
+        [ ( "format", Encode.string fmt )
+        , ( "conversation"
+          , Encode.object
+                [ ( "id", Encode.string conv.id )
+                , ( "title", Encode.string conv.title )
+                , ( "messages", Encode.list encodeExportMsg conv.messages )
+                ]
+          )
+        , ( "settings"
+          , Encode.object
+                [ ( "systemPrompt", Encode.string s.systemPrompt )
+                , ( "enableThinking", Encode.bool s.enableThinking )
+                , ( "temperature", Encode.string s.temperature )
+                , ( "maxTokens", Encode.string s.maxTokens )
+                , ( "enableWebFetch", Encode.bool s.enableWebFetch )
+                , ( "enableJsSandbox", Encode.bool s.enableJsSandbox )
+                , ( "enablePySandbox", Encode.bool s.enablePySandbox )
+                , ( "confirmWebFetch", Encode.bool s.confirmWebFetch )
+                ]
+          )
+        , ( "health", encodeHealthVal )
+        , ( "attachedFiles", Encode.list encodeFileMeta model.attachedFiles )
+        , ( "errorBanner", Maybe.map Encode.string model.errorBanner |> Maybe.withDefault Encode.null )
+        , ( "statusNotice", Maybe.map Encode.string model.statusNotice |> Maybe.withDefault Encode.null )
         ]
 
 
@@ -2342,7 +3015,8 @@ encodeMessage m =
                     Encode.null
           )
         , ( "toolOk", Encode.bool m.toolOk )
-        , ( "images", Encode.list Encode.string m.images )
+        -- Omit large base64 PNGs from localStorage so chats/settings never hit the 5 MB quota
+        , ( "images", Encode.list Encode.string [] )
         , ( "stats"
           , case m.stats of
                 Just st ->
@@ -2372,8 +3046,8 @@ encodeOpenAiToolCall tc =
         ]
 
 
-attachedFilesSummary : List AttachedFile -> String
-attachedFilesSummary files =
+attachedFilesSummary : Bool -> List AttachedFile -> String
+attachedFilesSummary hasSandbox files =
     if List.isEmpty files then
         ""
 
@@ -2381,16 +3055,44 @@ attachedFilesSummary files =
         let
             describe f =
                 let
+                    infoPart =
+                        if not (String.isEmpty f.summary) then
+                            " [" ++ f.kind ++ ": " ++ f.summary ++ "]"
+
+                        else
+                            " (" ++ String.fromInt f.size ++ " bytes)"
+
                     firstLine =
-                        f.content
-                            |> String.split "\n"
-                            |> List.head
-                            |> Maybe.withDefault ""
-                            |> String.left 120
+                        if f.isBinary then
+                            ""
+
+                        else
+                            let
+                                preview =
+                                    f.content
+                                        |> String.split "\n"
+                                        |> List.head
+                                        |> Maybe.withDefault ""
+                                        |> String.left 120
+                            in
+                            if String.isEmpty preview then
+                                ""
+
+                            else
+                                ", first line: " ++ preview
                 in
-                "- " ++ f.name ++ " (" ++ String.fromInt f.size ++ " bytes), first line: " ++ firstLine
+                "- " ++ f.name ++ infoPart ++ firstLine
+
+            sandboxHint =
+                if hasSandbox then
+                    " Extracted text is also in FILES[filename], and raw files (including .xlsx/.xls/.ods for pandas engine='calamine') are mounted at /files/<filename> in Python."
+
+                else
+                    ""
         in
-        "\n\nAttached local files available read-only inside FILES[filename] (and /files/<filename> in Python):\n"
+        "\n\nAttached local documents/files (use read_document or search_document to inspect pages, slides, sheets, or sections):"
+            ++ sandboxHint
+            ++ "\n"
             ++ String.join "\n" (List.map describe files)
 
 
@@ -2408,11 +3110,9 @@ encodeStreamRequest req =
             String.trim req.settings.systemPrompt
 
         filesNote =
-            if req.settings.enableJsSandbox || req.settings.enablePySandbox then
-                attachedFilesSummary req.attachedFiles
-
-            else
-                ""
+            attachedFilesSummary
+                (req.settings.enableJsSandbox || req.settings.enablePySandbox)
+                req.attachedFiles
 
         fullSystem =
             sysBase ++ filesNote
@@ -2433,10 +3133,45 @@ encodeStreamRequest req =
                 (\m ->
                     case m.role of
                         UserRole ->
-                            Encode.object
-                                [ ( "role", Encode.string "user" )
-                                , ( "content", Encode.string m.content )
-                                ]
+                            let
+                                safeImgs =
+                                    List.filter isSafeDataImageUrl m.images
+                            in
+                            if List.isEmpty safeImgs then
+                                Encode.object
+                                    [ ( "role", Encode.string "user" )
+                                    , ( "content", Encode.string m.content )
+                                    ]
+
+                            else
+                                let
+                                    imgParts =
+                                        List.map
+                                            (\u ->
+                                                Encode.object
+                                                    [ ( "type", Encode.string "image_url" )
+                                                    , ( "image_url"
+                                                      , Encode.object [ ( "url", Encode.string u ) ]
+                                                      )
+                                                    ]
+                                            )
+                                            safeImgs
+
+                                    textParts =
+                                        if String.isEmpty m.content then
+                                            []
+
+                                        else
+                                            [ Encode.object
+                                                [ ( "type", Encode.string "text" )
+                                                , ( "text", Encode.string m.content )
+                                                ]
+                                            ]
+                                in
+                                Encode.object
+                                    [ ( "role", Encode.string "user" )
+                                    , ( "content", Encode.list identity (imgParts ++ textParts) )
+                                    ]
 
                         AssistantRole ->
                             let

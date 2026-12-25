@@ -1,15 +1,15 @@
 from dataclasses import dataclass
 from html.parser import HTMLParser
+from urllib.parse import quote
 from urllib.parse import urljoin
 from urllib.parse import urlparse
-import gzip
 import http.client
 import ipaddress
 import re
 import socket
 import ssl
+import time
 import zlib
-
 
 ALLOWED_SCHEMES = ("http", "https")
 ALLOWED_PORTS = {80, 443}
@@ -65,11 +65,31 @@ class WebFetchResult:
 
     @property
     def wrapped_content(self) -> str:
-        header = f"Title: {self.title}\n\n" if self.title else ""
+        safe_url = (
+            self.final_url.replace("&", "&amp;")
+            .replace('"', "&quot;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\r", "")
+            .replace("\n", "")
+        )
+        safe_content = re.sub(
+            r"</untrusted_web_content\s*>",
+            "&lt;/untrusted_web_content&gt;",
+            self.content,
+            flags=re.IGNORECASE,
+        )
+        safe_title = re.sub(
+            r"</untrusted_web_content\s*>",
+            "&lt;/untrusted_web_content&gt;",
+            self.title,
+            flags=re.IGNORECASE,
+        )
+        header = f"Title: {safe_title}\n\n" if safe_title else ""
         note = "\n\n[Truncated]" if self.truncated else ""
         return (
-            f'<untrusted_web_content url="{self.final_url}">\n'
-            f"{header}{self.content}{note}\n"
+            f'<untrusted_web_content url="{safe_url}">\n'
+            f"{header}{safe_content}{note}\n"
             "</untrusted_web_content>"
         )
 
@@ -107,12 +127,32 @@ def is_public_ip(ip_str: str) -> bool:
     return True
 
 
-def validate_url_and_resolve(
+def _encode_path_and_query(path: str, query: str) -> str:
+    encoded_path = quote(path or "/", safe="/:@!$&'()*+,;=%-._~")
+    if query:
+        encoded_query = quote(query, safe="/?:@!$&'()*+,;=%-._~")
+        return f"{encoded_path}?{encoded_query}"
+    return encoded_path
+
+
+def _format_host_header(scheme: str, hostname: str, port: int) -> str:
+    host_display = hostname
+    try:
+        if isinstance(ipaddress.ip_address(hostname), ipaddress.IPv6Address):
+            host_display = f"[{hostname}]"
+    except ValueError:
+        pass
+    if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        return host_display
+    return f"{host_display}:{port}"
+
+
+def validate_url_and_resolve_all(
     url: str,
     *,
     resolver=socket.getaddrinfo,
-) -> tuple[str, str, int, str, str]:
-    """Validate URL scheme/host/port/DNS and return (scheme, host, port, path_and_query, pinned_ip)."""
+) -> tuple[str, str, int, str, list[str]]:
+    """Validate URL scheme/host/port/DNS and return (scheme, host, port, path_and_query, pinned_ips)."""
     parsed = urlparse(url.strip())
     scheme = parsed.scheme.lower()
     if scheme not in ALLOWED_SCHEMES:
@@ -171,9 +211,19 @@ def validate_url_and_resolve(
                 status_code=403,
             )
 
-    path_and_query = parsed.path or "/"
-    if parsed.query:
-        path_and_query = f"{path_and_query}?{parsed.query}"
+    path_and_query = _encode_path_and_query(parsed.path, parsed.query)
+    return scheme, hostname, port, path_and_query, resolved_ips
+
+
+def validate_url_and_resolve(
+    url: str,
+    *,
+    resolver=socket.getaddrinfo,
+) -> tuple[str, str, int, str, str]:
+    """Validate URL scheme/host/port/DNS and return (scheme, host, port, path_and_query, pinned_ip)."""
+    scheme, hostname, port, path_and_query, resolved_ips = validate_url_and_resolve_all(
+        url, resolver=resolver
+    )
     return scheme, hostname, port, path_and_query, resolved_ips[0]
 
 
@@ -200,14 +250,65 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         )
 
 
+def _decompress_gzip_bounded(raw: bytes, max_bytes: int) -> bytes:
+    """Decompress single- or multi-member gzip strictly within max_bytes."""
+    remaining = raw
+    out_chunks: list[bytes] = []
+    total = 0
+    while remaining:
+        try:
+            decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            budget = max_bytes - total + 1
+            part = decomp.decompress(remaining, budget)
+            total += len(part)
+            if total > max_bytes or decomp.unconsumed_tail:
+                raise WebFetchError(
+                    f"Decompressed response exceeded maximum size ({max_bytes} bytes).",
+                    status_code=413,
+                )
+            out_chunks.append(part)
+            flushed = decomp.flush(max_bytes - total + 1)
+            total += len(flushed)
+            if total > max_bytes or not decomp.eof:
+                if total > max_bytes:
+                    raise WebFetchError(
+                        f"Decompressed response exceeded maximum size ({max_bytes} bytes).",
+                        status_code=413,
+                    )
+                raise WebFetchError(
+                    "Truncated or invalid gzip response from upstream.",
+                    status_code=502,
+                )
+            out_chunks.append(flushed)
+            remaining = decomp.unused_data
+        except zlib.error as exc:
+            raise WebFetchError(
+                f"Invalid gzip response from upstream: {exc}",
+                status_code=502,
+            ) from exc
+    return b"".join(out_chunks)
+
+
 def _read_bounded_body(
     response: http.client.HTTPResponse,
     max_bytes: int,
+    *,
+    deadline: float | None = None,
+    sock: socket.socket | None = None,
 ) -> bytes:
     encoding = (response.getheader("Content-Encoding") or "").lower().strip()
     raw_chunks: list[bytes] = []
     total = 0
     while True:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise WebFetchError("Upstream request timed out.", status_code=504)
+            if sock is not None:
+                try:
+                    sock.settimeout(remaining)
+                except OSError:
+                    pass
         chunk = response.read(16384)
         if not chunk:
             break
@@ -219,18 +320,8 @@ def _read_bounded_body(
             )
         raw_chunks.append(chunk)
     raw = b"".join(raw_chunks)
-    if encoding == "gzip":
-        try:
-            decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
-            out = decomp.decompress(raw, max_bytes + 1)
-            if len(out) > max_bytes or decomp.unconsumed_tail:
-                raise WebFetchError(
-                    f"Decompressed response exceeded maximum size ({max_bytes} bytes).",
-                    status_code=413,
-                )
-            return out
-        except zlib.error:
-            return gzip.decompress(raw)[:max_bytes]
+    if encoding in ("gzip", "x-gzip"):
+        return _decompress_gzip_bounded(raw, max_bytes)
     return raw
 
 
@@ -375,88 +466,119 @@ def safe_web_fetch(
     """Fetch a public HTTP/HTTPS URL with strict SSRF, DNS-pinning, and size guardrails."""
     clamped_chars = max(500, min(32_000, int(max_chars)))
     current_url = url.strip()
+    deadline = time.monotonic() + max(0.1, float(timeout))
 
     for _hop in range(max_redirects + 1):
-        scheme, hostname, port, path_and_query, pinned_ip = validate_url_and_resolve(
-            current_url, resolver=resolver
+        scheme, hostname, port, path_and_query, resolved_ips = (
+            validate_url_and_resolve_all(current_url, resolver=resolver)
         )
-        if connection_factory is not None:
-            conn = connection_factory(scheme, hostname, pinned_ip, port, timeout)
-        elif scheme == "https":
-            conn = _PinnedHTTPSConnection(hostname, pinned_ip, port, timeout)
-        else:
-            conn = _PinnedHTTPConnection(hostname, pinned_ip, port, timeout)
+        host_header = _format_host_header(scheme, hostname, port)
+        last_exc: Exception | None = None
+        next_redirect_url: str | None = None
 
-        try:
-            host_header = (
-                hostname
-                if (scheme == "http" and port == 80)
-                or (scheme == "https" and port == 443)
-                else f"{hostname}:{port}"
-            )
-            conn.request(
-                "GET",
-                path_and_query,
-                headers={
-                    "Host": host_header,
-                    "User-Agent": USER_AGENT,
-                    "Accept": "text/html, text/markdown, text/plain, application/json;q=0.9, */*;q=0.1",
-                    "Accept-Encoding": "gzip, identity",
-                    "Connection": "close",
-                },
-            )
-            resp = conn.getresponse()
-            status = resp.status
-
-            if status in (301, 302, 303, 307, 308):
-                location = resp.getheader("Location")
-                resp.read(0)
-                if not location:
-                    raise WebFetchError(
-                        f"Redirect ({status}) without Location header.", status_code=502
-                    )
-                current_url = urljoin(current_url, location)
-                continue
-
-            if status >= 400:
+        for idx, pinned_ip in enumerate(resolved_ips):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise WebFetchError(
-                    f"Upstream returned HTTP {status} for {current_url}.",
-                    status_code=502,
+                    f"Timed out fetching '{current_url}'.", status_code=504
                 )
 
-            content_type = resp.getheader("Content-Type") or "text/plain"
-            mime = content_type.split(";", 1)[0].strip().lower()
-            if mime not in ALLOWED_CONTENT_TYPES:
-                raise WebFetchError(
-                    f"Unsupported content type '{mime}'.",
-                    status_code=415,
-                )
+            if connection_factory is not None:
+                conn = connection_factory(scheme, hostname, pinned_ip, port, remaining)
+            elif scheme == "https":
+                conn = _PinnedHTTPSConnection(hostname, pinned_ip, port, remaining)
+            else:
+                conn = _PinnedHTTPConnection(hostname, pinned_ip, port, remaining)
 
-            body = _read_bounded_body(resp, max_bytes=max_bytes)
-            title, text = extract_readable_text(body, content_type)
-            truncated = len(text) > clamped_chars
-            if truncated:
-                text = text[:clamped_chars]
-            return WebFetchResult(
-                url=url,
-                final_url=current_url,
-                status=status,
-                content_type=mime,
-                title=title,
-                content=text,
-                truncated=truncated,
-            )
-        except WebFetchError:
-            raise
-        except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
-            raise WebFetchError(
-                f"Failed to fetch '{current_url}': {exc}", status_code=502
-            ) from exc
-        finally:
             try:
-                conn.close()
-            except Exception:
-                pass
+                conn.request(
+                    "GET",
+                    path_and_query,
+                    headers={
+                        "Host": host_header,
+                        "User-Agent": USER_AGENT,
+                        "Accept": "text/html, text/markdown, text/plain, application/json;q=0.9, */*;q=0.1",
+                        "Accept-Encoding": "gzip, identity",
+                        "Connection": "close",
+                    },
+                )
+                resp = conn.getresponse()
+                status = resp.status
+
+                if status in (301, 302, 303, 307, 308):
+                    location = resp.getheader("Location")
+                    resp.read(0)
+                    if not location:
+                        raise WebFetchError(
+                            f"Redirect ({status}) without Location header.",
+                            status_code=502,
+                        )
+                    next_redirect_url = urljoin(current_url, location)
+                    break
+
+                if status >= 400:
+                    raise WebFetchError(
+                        f"Upstream returned HTTP {status} for {current_url}.",
+                        status_code=502,
+                    )
+
+                content_type = resp.getheader("Content-Type") or "text/plain"
+                mime = content_type.split(";", 1)[0].strip().lower()
+                if mime not in ALLOWED_CONTENT_TYPES:
+                    raise WebFetchError(
+                        f"Unsupported content type '{mime}'.",
+                        status_code=415,
+                    )
+
+                body = _read_bounded_body(
+                    resp,
+                    max_bytes=max_bytes,
+                    deadline=deadline,
+                    sock=getattr(conn, "sock", None),
+                )
+                title, text = extract_readable_text(body, content_type)
+                truncated = len(text) > clamped_chars
+                if truncated:
+                    text = text[:clamped_chars]
+                return WebFetchResult(
+                    url=url,
+                    final_url=current_url,
+                    status=status,
+                    content_type=mime,
+                    title=title,
+                    content=text,
+                    truncated=truncated,
+                )
+            except WebFetchError:
+                raise
+            except (TimeoutError, socket.timeout) as exc:
+                last_exc = exc
+                if idx + 1 < len(resolved_ips) and deadline - time.monotonic() > 0:
+                    continue
+                raise WebFetchError(
+                    f"Timed out fetching '{current_url}': {exc}", status_code=504
+                ) from exc
+            except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
+                last_exc = exc
+                # Retry next validated IP (e.g. IPv6 -> IPv4 fallback on IPv4-only networks)
+                if idx + 1 < len(resolved_ips) and isinstance(exc, OSError):
+                    continue
+                raise WebFetchError(
+                    f"Failed to fetch '{current_url}': {exc}", status_code=502
+                ) from exc
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        if next_redirect_url is not None:
+            current_url = next_redirect_url
+            continue
+        if last_exc is not None:
+            raise WebFetchError(
+                f"Failed to fetch '{current_url}': {last_exc}", status_code=502
+            ) from last_exc
 
     raise WebFetchError(
         f"Too many redirects (>{max_redirects}) fetching '{url}'.",

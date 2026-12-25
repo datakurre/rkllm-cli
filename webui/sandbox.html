@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src blob:; connect-src 'none';" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src blob:; connect-src 'none'; frame-ancestors 'self';" />
   <title>RKLLM WASM Sandbox</title>
 </head>
 <body>
@@ -10,9 +10,68 @@
 (function () {
   "use strict";
 
+  const MAX_OUTPUT_CHARS = 24 * 1024;
+  const MAX_IMAGES = 4;
+  const MAX_IMAGE_CHARS = 2 * 1024 * 1024;
+  const MAX_PY_ASSET_REQS_PER_JOB = 64;
+  const DATA_PNG_RE = /^data:image\/png;base64,[A-Za-z0-9+/=]+$/;
+
+  function capText(val) {
+    const s = typeof val === "string" ? val : "";
+    if (s.length <= MAX_OUTPUT_CHARS) return s;
+    return s.slice(0, MAX_OUTPUT_CHARS) + "\n...[truncated]";
+  }
+
+  function sanitizeImages(list) {
+    if (!Array.isArray(list)) return [];
+    const safe = [];
+    for (const item of list) {
+      if (safe.length >= MAX_IMAGES) break;
+      if (
+        typeof item === "string" &&
+        item.length <= MAX_IMAGE_CHARS &&
+        DATA_PNG_RE.test(item)
+      ) {
+        safe.push(item);
+      }
+    }
+    return safe;
+  }
+
   const QUICKJS_WORKER_SRC = `
     "use strict";
     let qjsModule = null;
+    const MAX_LOG_CHARS = ${MAX_OUTPUT_CHARS};
+
+    function safeStringify(val, space) {
+      if (typeof val === "string") return val;
+      if (typeof val === "bigint") return val.toString() + "n";
+      const seen = new WeakSet();
+      try {
+        return JSON.stringify(val, (_k, v) => {
+          if (typeof v === "bigint") return v.toString() + "n";
+          if (typeof v === "object" && v !== null) {
+            if (seen.has(v)) return "[Circular]";
+            seen.add(v);
+          }
+          return v;
+        }, space);
+      } catch (_) {
+        return String(val);
+      }
+    }
+
+    function appendBounded(buf, line) {
+      if (buf.truncated) return;
+      const piece = buf.text.length > 0 ? ("\\n" + line) : line;
+      if (buf.text.length + piece.length > MAX_LOG_CHARS) {
+        const avail = Math.max(0, MAX_LOG_CHARS - buf.text.length);
+        buf.text += piece.slice(0, avail) + "\\n...[truncated]";
+        buf.truncated = true;
+      } else {
+        buf.text += piece;
+      }
+    }
 
     self.onmessage = async (event) => {
       const msg = event.data;
@@ -20,6 +79,9 @@
       const { id, code, files, timeoutMs, memoryLimitBytes, bundleText, wasmBytes } = msg;
       try {
         if (!qjsModule) {
+          if (!bundleText || !wasmBytes) {
+            throw new Error("QuickJS WASM assets missing for worker initialization");
+          }
           const bUrl = URL.createObjectURL(new Blob([bundleText], { type: "application/javascript" }));
           importScripts(bUrl);
           URL.revokeObjectURL(bUrl);
@@ -33,23 +95,21 @@
         runtime.setInterruptHandler(() => Date.now() > deadline);
 
         const vm = runtime.newContext();
-        const logs = [];
-        const errors = [];
+        const stdoutBuf = { text: "", truncated: false };
+        const stderrBuf = { text: "", truncated: false };
 
         try {
-          // Provide read-only console.log / console.error
+          // Provide read-only console.log / console.error with bounded output
           const consoleObj = vm.newObject();
           const logFn = vm.newFunction("log", (...args) => {
-            logs.push(args.map((a) => {
-              const v = vm.dump(a);
-              return typeof v === "string" ? v : JSON.stringify(v);
-            }).join(" "));
+            if (stdoutBuf.truncated) return;
+            const line = args.map((a) => safeStringify(vm.dump(a))).join(" ");
+            appendBounded(stdoutBuf, line);
           });
           const errFn = vm.newFunction("error", (...args) => {
-            errors.push(args.map((a) => {
-              const v = vm.dump(a);
-              return typeof v === "string" ? v : JSON.stringify(v);
-            }).join(" "));
+            if (stderrBuf.truncated) return;
+            const line = args.map((a) => safeStringify(vm.dump(a))).join(" ");
+            appendBounded(stderrBuf, line);
           });
           vm.setProp(consoleObj, "log", logFn);
           vm.setProp(consoleObj, "info", logFn);
@@ -63,25 +123,34 @@
           // Inject read-only FILES map from attached browser files
           const filesJson = JSON.stringify(files || {});
           const initFiles = vm.evalCode(
-            "const FILES = Object.freeze(" + filesJson + "); globalThis.FILES = FILES;"
+            "globalThis.FILES = Object.freeze(" + filesJson + ");"
           );
           if (initFiles.error) {
+            const initErr = safeStringify(vm.dump(initFiles.error));
             initFiles.error.dispose();
-          } else {
-            initFiles.value.dispose();
-          }
-
-          const result = vm.evalCode(code, "sandbox.js");
-          if (result.error) {
-            const errVal = vm.dump(result.error);
-            result.error.dispose();
-            const errText = typeof errVal === "string" ? errVal : JSON.stringify(errVal);
             self.postMessage({
               id,
               ok: false,
-              stdout: logs.join("\\n"),
-              stderr: errors.join("\\n"),
-              error: errText,
+              stdout: "",
+              stderr: "",
+              error: "Failed to mount attached FILES in sandbox: " + initErr,
+              images: []
+            });
+            return;
+          }
+          initFiles.value.dispose();
+
+          const codeStr = typeof code === "string" ? code : String(code ?? "");
+          const result = vm.evalCode(codeStr, "sandbox.js");
+          if (result.error) {
+            const errVal = vm.dump(result.error);
+            result.error.dispose();
+            self.postMessage({
+              id,
+              ok: false,
+              stdout: stdoutBuf.text,
+              stderr: stderrBuf.text,
+              error: safeStringify(errVal),
               images: []
             });
             return;
@@ -91,13 +160,16 @@
           result.value.dispose();
           let valueText = "";
           if (dumped !== undefined) {
-            valueText = typeof dumped === "string" ? dumped : JSON.stringify(dumped, null, 2);
+            valueText = safeStringify(dumped, 2);
+            if (valueText.length > MAX_LOG_CHARS) {
+              valueText = valueText.slice(0, MAX_LOG_CHARS) + "\\n...[truncated]";
+            }
           }
           self.postMessage({
             id,
             ok: true,
-            stdout: logs.join("\\n"),
-            stderr: errors.join("\\n"),
+            stdout: stdoutBuf.text,
+            stderr: stderrBuf.text,
             result: valueText,
             images: []
           });
@@ -124,6 +196,8 @@
     let coreAssets = null;
     let assetReqSeq = 1;
     const pendingAssetReqs = new Map();
+    const MAX_OUT_CHARS = ${MAX_OUTPUT_CHARS};
+    const MAX_FIGS = ${MAX_IMAGES};
 
     function requestAssetFromHost(filename) {
       return new Promise((resolve, reject) => {
@@ -169,6 +243,9 @@
 
     async function ensurePyodide(assets) {
       if (pyodide) return pyodide;
+      if (!assets || !assets["pyodide.mjs"] || !assets["pyodide.asm.mjs"]) {
+        throw new Error("Pyodide core assets missing for worker initialization");
+      }
       coreAssets = assets;
       const pyodideUrl = URL.createObjectURL(
         new Blob([assets["pyodide.mjs"]], { type: "application/javascript" })
@@ -209,62 +286,86 @@
       }
       if (msg.type !== "exec") return;
 
-      const { id, code, files, packages, assets } = msg;
+      const { id, code, files, binaryFiles, packages, assets } = msg;
+      const codeStr = typeof code === "string" ? code : String(code ?? "");
       try {
         const py = await ensurePyodide(assets);
         if (Array.isArray(packages) && packages.length > 0) {
           await py.loadPackage(packages);
         }
         try {
-          await py.loadPackagesFromImports(code);
+          await py.loadPackagesFromImports(codeStr);
         } catch (_) {}
 
-        py.globals.set("__rkllm_code__", code);
+        py.globals.set("__rkllm_code__", codeStr);
         py.globals.set("__rkllm_files_json__", JSON.stringify(files || {}));
+        const binMap = new Map();
+        if (binaryFiles && typeof binaryFiles === "object") {
+          for (const [k, buf] of Object.entries(binaryFiles)) {
+            if (buf instanceof ArrayBuffer) {
+              binMap.set(k, new Uint8Array(buf));
+            } else if (ArrayBuffer.isView(buf)) {
+              binMap.set(k, new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+            }
+          }
+        }
+        py.globals.set("__rkllm_bin_files__", binMap);
 
         const wrapper = [
-          "import io, json, os, sys, base64, contextlib, pathlib",
-          "os.environ['MPLBACKEND'] = 'Agg'",
-          "__files__ = json.loads(__rkllm_files_json__)",
-          "__fdir__ = pathlib.Path('/files')",
-          "__fdir__.mkdir(exist_ok=True)",
-          "for __p__ in __fdir__.iterdir():",
-          "    if __p__.is_file(): __p__.unlink()",
-          "for __name__, __content__ in __files__.items():",
-          "    __safe__ = pathlib.Path(__name__).name",
-          "    if __safe__:",
-          "        (__fdir__ / __safe__).write_text(__content__, encoding='utf-8')",
-          "__stdout__, __stderr__ = io.StringIO(), io.StringIO()",
-          "__ns__ = {'FILES': dict(__files__)}",
-          "__err__ = None",
-          "with contextlib.redirect_stdout(__stdout__), contextlib.redirect_stderr(__stderr__):",
-          "    try:",
-          "        exec(compile(__rkllm_code__, 'sandbox.py', 'exec'), __ns__)",
-          "    except Exception as __e__:",
-          "        import traceback",
-          "        __err__ = traceback.format_exc()",
-          "__imgs__ = []",
-          "if 'matplotlib.pyplot' in sys.modules:",
-          "    import matplotlib.pyplot as __plt__",
-          "    for __num__ in __plt__.get_fignums():",
-          "        __fig__ = __plt__.figure(__num__)",
-          "        __buf__ = io.BytesIO()",
-          "        __fig__.savefig(__buf__, format='png', bbox_inches='tight', dpi=120)",
-          "        __imgs__.append('data:image/png;base64,' + base64.b64encode(__buf__.getvalue()).decode('ascii'))",
-          "    __plt__.close('all')",
-          "json.dumps({'ok': __err__ is None, 'stdout': __stdout__.getvalue(), 'stderr': __stderr__.getvalue(), 'error': __err__, 'images': __imgs__})"
+          "def __rkllm_run__(__code__, __files_json__, __bin_files__):",
+          "    import io, json, os, sys, base64, contextlib, pathlib, traceback",
+          "    _dumps = json.dumps",
+          "    _b64encode = base64.b64encode",
+          "    _max_out = " + MAX_OUT_CHARS,
+          "    _max_figs = " + MAX_FIGS,
+          "    def _cap(s):",
+          "        return s if len(s) <= _max_out else s[:_max_out] + '\\n...[truncated]'",
+          "    os.environ['MPLBACKEND'] = 'Agg'",
+          "    __files__ = json.loads(__files_json__)",
+          "    __fdir__ = pathlib.Path('/files')",
+          "    __fdir__.mkdir(exist_ok=True)",
+          "    for __p__ in __fdir__.iterdir():",
+          "        if __p__.is_file(): __p__.unlink()",
+          "    for __name__, __content__ in __files__.items():",
+          "        __safe__ = pathlib.Path(__name__).name",
+          "        if __safe__ and __safe__ not in ('.', '..'):",
+          "            (__fdir__ / __safe__).write_text(__content__, encoding='utf-8')",
+          "    if __bin_files__ is not None:",
+          "        for __bname__, __bview__ in __bin_files__.items():",
+          "            __safe__ = pathlib.Path(str(__bname__)).name",
+          "            if __safe__ and __safe__ not in ('.', '..'):",
+          "                (__fdir__ / __safe__).write_bytes(bytes(__bview__.to_py()))",
+          "    __stdout__, __stderr__ = io.StringIO(), io.StringIO()",
+          "    __ns__ = {'FILES': dict(__files__)}",
+          "    __err__ = None",
+          "    with contextlib.redirect_stdout(__stdout__), contextlib.redirect_stderr(__stderr__):",
+          "        try:",
+          "            exec(compile(__code__, 'sandbox.py', 'exec'), __ns__)",
+          "        except (Exception, SystemExit):",
+          "            __err__ = traceback.format_exc()",
+          "    __imgs__ = []",
+          "    if 'matplotlib.pyplot' in sys.modules:",
+          "        import matplotlib.pyplot as __plt__",
+          "        for __num__ in list(__plt__.get_fignums())[:_max_figs]:",
+          "            __fig__ = __plt__.figure(__num__)",
+          "            __buf__ = io.BytesIO()",
+          "            __fig__.savefig(__buf__, format='png', bbox_inches='tight', dpi=120)",
+          "            __imgs__.append('data:image/png;base64,' + _b64encode(__buf__.getvalue()).decode('ascii'))",
+          "        __plt__.close('all')",
+          "    return _dumps({'ok': __err__ is None, 'stdout': _cap(__stdout__.getvalue()), 'stderr': _cap(__stderr__.getvalue()), 'error': _cap(__err__) if __err__ else '', 'images': __imgs__})",
+          "__rkllm_run__(__rkllm_code__, __rkllm_files_json__, __rkllm_bin_files__)"
         ].join("\\n");
 
         const rawJson = await py.runPythonAsync(wrapper);
         const parsed = JSON.parse(rawJson);
         self.postMessage({
           id,
-          ok: parsed.ok,
+          ok: Boolean(parsed.ok),
           stdout: parsed.stdout || "",
           stderr: parsed.stderr || "",
           result: "",
           error: parsed.error || "",
-          images: parsed.images || []
+          images: Array.isArray(parsed.images) ? parsed.images : []
         });
       } catch (err) {
         self.postMessage({
@@ -279,12 +380,42 @@
     };
   `;
 
+  const DOCS_WORKER_SRC = `
+    "use strict";
+    let docsLoaded = false;
+
+    self.onmessage = async (event) => {
+      const msg = event.data;
+      if (!msg || msg.type !== "parse") return;
+      const { id, filename, bytes, bundleText } = msg;
+      try {
+        if (!docsLoaded) {
+          if (!bundleText) {
+            throw new Error("Document parser bundle missing for worker initialization");
+          }
+          const bUrl = URL.createObjectURL(new Blob([bundleText], { type: "application/javascript" }));
+          importScripts(bUrl);
+          URL.revokeObjectURL(bUrl);
+          docsLoaded = true;
+        }
+        const parsed = await self.DocsParserBundle.parseDocument(new Uint8Array(bytes), filename);
+        self.postMessage({ id, ok: true, doc: parsed });
+      } catch (err) {
+        self.postMessage({
+          id,
+          ok: false,
+          error: (err && err.message) ? err.message : String(err)
+        });
+      }
+    };
+  `;
+
   const slog = (...args) => console.info("[rkllm-sandbox]", ...args);
   const swarn = (...args) => console.warn("[rkllm-sandbox]", ...args);
 
   let quickjsWorker = null;
   let pyodideWorker = null;
-  let activePyodideTimer = null;
+  let docsWorker = null;
   const activeJobs = new Map();
   const pendingPyAssetProxy = new Map();
   let proxySeq = 1;
@@ -297,35 +428,96 @@
     return worker;
   }
 
-  function ensureQuickJSWorker() {
-    if (quickjsWorker) return quickjsWorker;
-    quickjsWorker = makeWorker(QUICKJS_WORKER_SRC);
-    quickjsWorker.onmessage = (ev) => {
-      const data = ev.data;
-      const job = activeJobs.get(data.id);
-      if (!job) return;
-      clearTimeout(job.timer);
-      activeJobs.delete(data.id);
-      slog("run-js done", { id: data.id, ok: data.ok, ms: Math.round(performance.now() - job.t0) });
-      window.parent.postMessage({ type: "sandbox-result", ...data }, "*");
-    };
-    quickjsWorker.onerror = (err) => {
-      for (const [id, job] of activeJobs.entries()) {
-        if (job.kind === "js") {
-          clearTimeout(job.timer);
-          activeJobs.delete(id);
+  function resetWorker(kind, failMessage) {
+    if (kind === "js" && quickjsWorker) {
+      quickjsWorker.terminate();
+      quickjsWorker = null;
+      window.parent.postMessage({ type: "sandbox-worker-reset", kind: "js" }, "*");
+    } else if (kind === "python" && pyodideWorker) {
+      pyodideWorker.terminate();
+      pyodideWorker = null;
+      pendingPyAssetProxy.clear();
+      window.parent.postMessage({ type: "sandbox-worker-reset", kind: "python" }, "*");
+    } else if (kind === "docs" && docsWorker) {
+      docsWorker.terminate();
+      docsWorker = null;
+      window.parent.postMessage({ type: "sandbox-worker-reset", kind: "docs" }, "*");
+    }
+    for (const [id, job] of activeJobs.entries()) {
+      if (job.kind === kind) {
+        clearTimeout(job.timer);
+        activeJobs.delete(id);
+        if (failMessage) {
           window.parent.postMessage({
             type: "sandbox-result",
             id,
             ok: false,
             stdout: "",
             stderr: "",
-            error: err.message || "QuickJS worker error",
+            error: failMessage,
             images: []
           }, "*");
         }
       }
-      quickjsWorker = null;
+    }
+  }
+
+  function ensureDocsWorker() {
+    if (docsWorker) return docsWorker;
+    docsWorker = makeWorker(DOCS_WORKER_SRC);
+    docsWorker.onmessage = (ev) => {
+      const data = ev.data;
+      if (!data || typeof data.id !== "number") return;
+      const job = activeJobs.get(data.id);
+      if (!job || job.kind !== "docs") return;
+      clearTimeout(job.timer);
+      activeJobs.delete(data.id);
+      slog("parse-doc done", { id: data.id, ok: Boolean(data.ok), ms: Math.round(performance.now() - job.t0) });
+      window.parent.postMessage({
+        type: "sandbox-result",
+        id: data.id,
+        ok: Boolean(data.ok),
+        doc: data.doc || null,
+        error: capText(data.error)
+      }, "*");
+    };
+    docsWorker.onerror = (err) => {
+      resetWorker("docs", (err && err.message) || "Document parser worker error");
+    };
+    return docsWorker;
+  }
+
+  function activePythonJob() {
+    for (const job of activeJobs.values()) {
+      if (job.kind === "python") return job;
+    }
+    return null;
+  }
+
+  function ensureQuickJSWorker() {
+    if (quickjsWorker) return quickjsWorker;
+    quickjsWorker = makeWorker(QUICKJS_WORKER_SRC);
+    quickjsWorker.onmessage = (ev) => {
+      const data = ev.data;
+      if (!data || typeof data.id !== "number") return;
+      const job = activeJobs.get(data.id);
+      if (!job || job.kind !== "js") return;
+      clearTimeout(job.timer);
+      activeJobs.delete(data.id);
+      slog("run-js done", { id: data.id, ok: Boolean(data.ok), ms: Math.round(performance.now() - job.t0) });
+      window.parent.postMessage({
+        type: "sandbox-result",
+        id: data.id,
+        ok: Boolean(data.ok),
+        stdout: capText(data.stdout),
+        stderr: capText(data.stderr),
+        result: capText(data.result),
+        error: capText(data.error),
+        images: []
+      }, "*");
+    };
+    quickjsWorker.onerror = (err) => {
+      resetWorker("js", (err && err.message) || "QuickJS worker error");
     };
     return quickjsWorker;
   }
@@ -335,7 +527,20 @@
     pyodideWorker = makeWorker(PYODIDE_WORKER_SRC);
     pyodideWorker.onmessage = (ev) => {
       const data = ev.data;
-      if (data && data.type === "pyodide-asset-request") {
+      if (!data) return;
+      if (data.type === "pyodide-asset-request") {
+        const job = activePythonJob();
+        if (!job || job.assetReqs >= MAX_PY_ASSET_REQS_PER_JOB) {
+          swarn("blocked pyodide asset request outside active job or over cap", data.filename);
+          pyodideWorker.postMessage({
+            type: "pyodide-asset-response",
+            reqId: data.reqId,
+            ok: false,
+            error: "Pyodide asset request rejected"
+          });
+          return;
+        }
+        job.assetReqs += 1;
         const proxyId = proxySeq++;
         pendingPyAssetProxy.set(proxyId, data.reqId);
         window.parent.postMessage({
@@ -345,35 +550,32 @@
         }, "*");
         return;
       }
+      if (typeof data.id !== "number") return;
       const job = activeJobs.get(data.id);
-      if (!job) return;
+      if (!job || job.kind !== "python") return;
       clearTimeout(job.timer);
       activeJobs.delete(data.id);
-      slog("run-python done", { id: data.id, ok: data.ok, images: (data.images || []).length, ms: Math.round(performance.now() - job.t0) });
-      window.parent.postMessage({ type: "sandbox-result", ...data }, "*");
+      const safeImgs = sanitizeImages(data.images);
+      slog("run-python done", { id: data.id, ok: Boolean(data.ok), images: safeImgs.length, ms: Math.round(performance.now() - job.t0) });
+      window.parent.postMessage({
+        type: "sandbox-result",
+        id: data.id,
+        ok: Boolean(data.ok),
+        stdout: capText(data.stdout),
+        stderr: capText(data.stderr),
+        result: capText(data.result),
+        error: capText(data.error),
+        images: safeImgs
+      }, "*");
     };
     pyodideWorker.onerror = (err) => {
-      for (const [id, job] of activeJobs.entries()) {
-        if (job.kind === "python") {
-          clearTimeout(job.timer);
-          activeJobs.delete(id);
-          window.parent.postMessage({
-            type: "sandbox-result",
-            id,
-            ok: false,
-            stdout: "",
-            stderr: "",
-            error: err.message || "Pyodide worker error",
-            images: []
-          }, "*");
-        }
-      }
-      pyodideWorker = null;
+      resetWorker("python", (err && err.message) || "Pyodide worker error");
     };
     return pyodideWorker;
   }
 
   window.addEventListener("message", (event) => {
+    if (event.source !== window.parent) return;
     const msg = event.data;
     if (!msg) return;
 
@@ -382,17 +584,33 @@
       return;
     }
 
+    if (msg.type === "abort-tool") {
+      for (const job of Array.from(activeJobs.values())) {
+        resetWorker(job.kind, "Execution cancelled by user.");
+      }
+      return;
+    }
+
+    if (msg.type === "reset-python") {
+      if (pyodideWorker) {
+        slog("resetting pyodide worker");
+        resetWorker("python", null);
+      }
+      return;
+    }
+
     if (msg.type === "sandbox-pyodide-asset-response") {
       const reqId = pendingPyAssetProxy.get(msg.proxyId);
       if (reqId === undefined || !pyodideWorker) return;
       pendingPyAssetProxy.delete(msg.proxyId);
+      const transfer = (msg.ok && msg.bytes instanceof ArrayBuffer) ? [msg.bytes] : [];
       pyodideWorker.postMessage({
         type: "pyodide-asset-response",
         reqId,
         ok: msg.ok,
         bytes: msg.bytes,
         error: msg.error
-      });
+      }, transfer);
       return;
     }
 
@@ -400,71 +618,82 @@
       const worker = ensureQuickJSWorker();
       const timeoutMs = msg.timeoutMs || 10000;
       const t0 = performance.now();
-      slog("run-js start", { id: msg.id, codeChars: (msg.code || "").length, timeoutMs });
+      const codeStr = typeof msg.code === "string" ? msg.code : String(msg.code ?? "");
+      slog("run-js start", { id: msg.id, codeChars: codeStr.length, timeoutMs });
       const timer = setTimeout(() => {
         if (!activeJobs.has(msg.id)) return;
-        activeJobs.delete(msg.id);
         swarn("run-js timeout, terminating worker", { id: msg.id, timeoutMs });
-        if (quickjsWorker) {
-          quickjsWorker.terminate();
-          quickjsWorker = null;
-        }
-        window.parent.postMessage({
-          type: "sandbox-result",
-          id: msg.id,
-          ok: false,
-          stdout: "",
-          stderr: "",
-          error: "Execution timed out after " + timeoutMs + "ms (worker terminated).",
-          images: []
-        }, "*");
+        resetWorker("js", "Execution timed out after " + timeoutMs + "ms (worker terminated).");
       }, timeoutMs + 500);
       activeJobs.set(msg.id, { kind: "js", timer, t0 });
+      const transfer = (msg.wasmBytes instanceof ArrayBuffer) ? [msg.wasmBytes] : [];
       worker.postMessage({
         type: "exec",
         id: msg.id,
-        code: msg.code,
+        code: codeStr,
         files: msg.files || {},
         timeoutMs,
         memoryLimitBytes: msg.memoryLimitBytes || 32 * 1024 * 1024,
         bundleText: msg.bundleText,
         wasmBytes: msg.wasmBytes
-      });
+      }, transfer);
+      return;
+    }
+
+    if (msg.type === "parse-doc") {
+      const worker = ensureDocsWorker();
+      const timeoutMs = msg.timeoutMs || 20000;
+      const t0 = performance.now();
+      slog("parse-doc start", { id: msg.id, filename: msg.filename, bytes: msg.bytes ? msg.bytes.byteLength : 0 });
+      const timer = setTimeout(() => {
+        if (!activeJobs.has(msg.id)) return;
+        swarn("parse-doc timeout, terminating worker", { id: msg.id, timeoutMs });
+        resetWorker("docs", "Document parsing timed out after " + timeoutMs + "ms.");
+      }, timeoutMs);
+      activeJobs.set(msg.id, { kind: "docs", timer, t0 });
+      const transfer = (msg.bytes instanceof ArrayBuffer) ? [msg.bytes] : [];
+      worker.postMessage({
+        type: "parse",
+        id: msg.id,
+        filename: msg.filename,
+        bytes: msg.bytes,
+        bundleText: msg.bundleText
+      }, transfer);
       return;
     }
 
     if (msg.type === "run-python") {
       const worker = ensurePyodideWorker();
-      const timeoutMs = msg.timeoutMs || 30000;
+      const timeoutMs = msg.timeoutMs || 45000;
       const t0 = performance.now();
-      slog("run-python start", { id: msg.id, codeChars: (msg.code || "").length, packages: msg.packages || [], timeoutMs });
+      const codeStr = typeof msg.code === "string" ? msg.code : String(msg.code ?? "");
+      slog("run-python start", { id: msg.id, codeChars: codeStr.length, packages: msg.packages || [], timeoutMs });
       const timer = setTimeout(() => {
         if (!activeJobs.has(msg.id)) return;
-        activeJobs.delete(msg.id);
         swarn("run-python timeout, terminating worker", { id: msg.id, timeoutMs });
-        if (pyodideWorker) {
-          pyodideWorker.terminate();
-          pyodideWorker = null;
-        }
-        window.parent.postMessage({
-          type: "sandbox-result",
-          id: msg.id,
-          ok: false,
-          stdout: "",
-          stderr: "",
-          error: "Python execution timed out after " + timeoutMs + "ms (worker terminated).",
-          images: []
-        }, "*");
+        resetWorker("python", "Python execution timed out after " + timeoutMs + "ms (worker terminated).");
       }, timeoutMs);
-      activeJobs.set(msg.id, { kind: "python", timer, t0 });
+      activeJobs.set(msg.id, { kind: "python", timer, t0, assetReqs: 0 });
+      const transfer = [];
+      if (msg.assets && typeof msg.assets === "object") {
+        for (const buf of Object.values(msg.assets)) {
+          if (buf instanceof ArrayBuffer) transfer.push(buf);
+        }
+      }
+      if (msg.binaryFiles && typeof msg.binaryFiles === "object") {
+        for (const buf of Object.values(msg.binaryFiles)) {
+          if (buf instanceof ArrayBuffer) transfer.push(buf);
+        }
+      }
       worker.postMessage({
         type: "exec",
         id: msg.id,
-        code: msg.code,
+        code: codeStr,
         files: msg.files || {},
+        binaryFiles: msg.binaryFiles || {},
         packages: msg.packages || [],
         assets: msg.assets
-      });
+      }, transfer);
     }
   });
 

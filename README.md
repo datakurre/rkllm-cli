@@ -111,6 +111,7 @@ nix run github:datakurre/rkllm-cli -- serve ./Qwen3.5-9B-rk3588-w4a8-opt-1-hybri
 ```
 
 Key options:
+- `-c, --config` (`RKLLM_CONFIG`) — TOML or JSON configuration file defining server defaults and multiple switchable models (omit the positional `MODEL` argument when using `--config`).
 - `--max-context-len` (default `8192`) and `--max-new-tokens` (default `-1`, resolved to `max_context_len`).
 - `--chat-template auto|chatml|gemma4|hf|runtime` — auto-detects ChatML (Qwen2.5/3/3.5), Gemma 4, Hugging Face (`--tokenizer`), or RKLLM runtime default.
 - `--checkpoint / --no-checkpoint` — enables RKLLM v2.0.0 in-memory prefix checkpointing (recommended for Qwen3.5 / linear-attention models). When disabled, the KV cache is cleared between independent requests.
@@ -119,6 +120,54 @@ Key options:
 - `--webui / --no-webui` & `--webui-dir` (or `RKLLM_WEBUI_DIR`) — serves the built-in Elm PWA at `/` (pre-wired automatically in the Nix `rkllm-cli` package).
 - `--web-fetch / --no-web-fetch` — enables the SSRF-hardened `POST /v1/tools/fetch` endpoint for the WebUI's `web_fetch` tool.
 - `--pyodide-cache / --no-pyodide-cache`, `--pyodide-cache-dir` (`RKLLM_PYODIDE_CACHE_DIR`), `--pyodide-max-cache-mb` — SHA-256 verified pull-through cache at `/vendor/pyodide/*` for browser Python WASM analysis.
+- `--vision-model` (`RKLLM_VISION_MODEL`), `--vision-core-num`, `--vision-keep-loaded / --no-vision-keep-loaded`, `--image-start`, `--image-end`, `--image-content` — optional matching `.rknn` vision encoder for multimodal photo/image input (automatically sets `base_domain_id=1` on RK3588 and enables OpenAI `image_url` data URIs + the WebUI **+ Photo** camera button).
+
+#### Configuration file & dynamic model switching (`--config`)
+
+Create a TOML (or JSON) config file (e.g. `rkllm.toml`) to define all your local models once and switch between them at runtime from the WebUI topbar dropdown, `POST /v1/models/select`, or automatically whenever an OpenAI client (`pi`, `opencode`, etc.) requests another configured `"model"` ID:
+
+```toml
+[server]
+host = "127.0.0.1"
+port = 8080
+default_model = "Qwen/Qwen3.5-9B"
+perf = true
+
+[defaults]
+max_context_len = 16384
+cpu_order = "4,5,6,7"
+
+[models."Qwen/Qwen3.5-9B"]
+model = "./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm"
+# vision_model = "./qwen3.5_vision_rk3588.rknn"
+chat_template = "chatml"
+checkpoint = true
+
+[models."Qwen/Qwen3.5-4B"]
+model = "./Qwen3.5-4B-rk3588-w8a8-opt-1-hybrid-ratio-0.0.rkllm"
+chat_template = "chatml"
+checkpoint = true
+
+[models."google/gemma-4-12B-it"]
+model = "./gemma-4-12B-it-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm"
+chat_template = "gemma4"
+checkpoint = false
+
+[models."google/gemma-4-E4B-it"]
+model = "./gemma-4-E4B-it-rk3588-w8a8-opt-1-hybrid-ratio-0.0.rkllm"
+chat_template = "gemma4"
+checkpoint = false
+```
+
+Start the server with the config file (relative paths are resolved relative to the config file's directory; explicit CLI flags override `[server]` values):
+
+```bash
+rkllm serve --config ./rkllm.toml
+# Or override the initially loaded model:
+rkllm serve --config ./rkllm.toml --model-name Qwen/Qwen3.5-4B
+```
+
+Because RK3588 shares unified RAM with the NPU, only one model is resident at a time: switching unloads the current `.rkllm` (and `.rknn` vision encoder) under the FIFO NPU lock before loading the requested model.
 
 ### Built-in Elm PWA Web UI (`webui/`)
 
@@ -130,7 +179,8 @@ Key options:
   - **Web Fetch (`web_fetch`):** runs server-side via `POST /v1/tools/fetch` with strict SSRF protection (ports 80/443 only, `ip.is_global` + IPv4-mapped IPv6 unwrap blocking loopback, LAN, and Tailscale `100.64.0.0/10` / `fc00::/7`, DNS-pinned sockets with TLS hostname verification, manual redirect re-validation, 1.5 MB cap, HTML→Markdown extraction) and click-to-approve URL confirmation in the UI for model-generated URLs.
   - **JS WASM (`run_js`):** QuickJS-WASM bundled via Nix (`/vendor/quickjs/*`, ~540 KB total) executing in a null-origin `<iframe sandbox="allow-scripts">` (`CSP: connect-src 'none'`) + Web Worker with 32 MB memory cap and 10s timeout—0 MB Mind2 RAM.
   - **Python WASM (`run_python`):** Pyodide 314.0.8 executed inside the same null-origin browser sandbox, backed by Mind2's SHA-256 verified `/vendor/pyodide/*` pull-through cache (`numpy`, `pandas`, inline `matplotlib` charts).
-  - **Local file attachments (`+ File`):** attach `.csv`/`.json`/`.txt`/log/code files in browser memory only—mounted read-only as `FILES[filename]` (and `/files/<filename>` in Python) without uploading to Mind2.
+  - **Local document & file attachments (`+ File`):** attach **PDF** (`.pdf`), **Office** (`.docx`, `.pptx`, `.xlsx`, `.xls`, `.odt`, `.ods`, `.odp` up to 15 MB), and `.csv`/`.json`/`.txt`/log/code files (up to 2 MB) in browser memory—parsed inside the null-origin sandbox via Nix-bundled `fflate` + `txml` + `unpdf` (`/vendor/docs/docs-parser.js`) and exposed via built-in `read_document` / `search_document` tools (plus `FILES[filename]` and raw binary `/files/<filename>` in Python WASM for `pandas.read_excel(..., engine="calamine")`).
+  - **Multimodal camera & photo input (`+ Photo`):** automatically enabled when `rkllm serve` is started with `--vision-model <encoder.rknn>`—supports taking a photo on mobile, picking images, or pasting from clipboard (resized client-side and sent as base64 `image_url` to RKNN + `RKLLM_INPUT_MULTIMODAL`).
 - **Mobile PWA ready:** includes `manifest.webmanifest`, `icon.svg`, and an offline-shell service worker (`sw.js`) that caches static/QuickJS assets while bypassing `/v1/*` and `/health` so SSE streams are never buffered.
 
 Build the Elm PWA standalone with Nix (works on both `x86_64-linux` and `aarch64-linux`):

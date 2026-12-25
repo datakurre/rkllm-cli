@@ -25,6 +25,21 @@ let
     url = "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/pyodide-lock.json";
     hash = "sha256-XcL8EZEIvBSMdFfchudnW1yH4cr9QgucNMHq73s2wBA=";
   };
+
+  fflateTarball = fetchurl {
+    url = "https://registry.npmjs.org/fflate/-/fflate-0.8.4.tgz";
+    hash = "sha256-+3QqK7vWpor+gUpgrhCeGEM+L+5KakmA897AFBMGyVI=";
+  };
+
+  txmlTarball = fetchurl {
+    url = "https://registry.npmjs.org/txml/-/txml-6.0.4.tgz";
+    hash = "sha256-54IXLORRDU+x2OLCdSZonY/2taPzkGzw7jf+rsQkjMI=";
+  };
+
+  unpdfTarball = fetchurl {
+    url = "https://registry.npmjs.org/unpdf/-/unpdf-3.1.0.tgz";
+    hash = "sha256-6tw5rkwgDZ+IVyykhio5JxHZtaFmokJoHHBHAC09d60=";
+  };
 in
 stdenv.mkDerivation {
   pname = "rkllm-webui";
@@ -38,6 +53,7 @@ stdenv.mkDerivation {
       ../webui/index.html
       ../webui/sandbox.html
       ../webui/quickjs-entry.mjs
+      ../webui/docs-entry.mjs
       ../webui/manifest.webmanifest
       ../webui/sw.js
       ../webui/icon.svg
@@ -60,12 +76,15 @@ stdenv.mkDerivation {
 
     elm make src/Main.elm --optimize --output=elm.js
 
-    mkdir -p node_modules/quickjs-emscripten-core node_modules/@jitl/quickjs-ffi-types node_modules/@jitl/quickjs-wasmfile-release-sync
+    mkdir -p node_modules/quickjs-emscripten-core node_modules/@jitl/quickjs-ffi-types node_modules/@jitl/quickjs-wasmfile-release-sync node_modules/fflate node_modules/txml node_modules/unpdf
     tar -xzf ${quickjsCoreTarball} --strip-components=1 -C node_modules/quickjs-emscripten-core
     tar -xzf ${quickjsFfiTypesTarball} --strip-components=1 -C node_modules/@jitl/quickjs-ffi-types
     tar -xzf ${quickjsWasmTarball} --strip-components=1 -C node_modules/@jitl/quickjs-wasmfile-release-sync
+    tar -xzf ${fflateTarball} --strip-components=1 -C node_modules/fflate
+    tar -xzf ${txmlTarball} --strip-components=1 -C node_modules/txml
+    tar -xzf ${unpdfTarball} --strip-components=1 -C node_modules/unpdf
 
-    mkdir -p vendor/quickjs vendor/pyodide
+    mkdir -p vendor/quickjs vendor/pyodide vendor/docs
     esbuild quickjs-entry.mjs \
       --bundle \
       --format=iife \
@@ -77,15 +96,25 @@ stdenv.mkDerivation {
     cp node_modules/@jitl/quickjs-wasmfile-release-sync/dist/emscripten-module.wasm vendor/quickjs/
     cp ${pyodideLockJson} vendor/pyodide/pyodide-lock.json
 
+    esbuild docs-entry.mjs \
+      --bundle \
+      --format=iife \
+      --global-name=DocsParserBundle \
+      --minify \
+      --platform=browser \
+      --define:import.meta.url=\"https://sandbox.invalid/docs-parser.js\" \
+      --outfile=vendor/docs/docs-parser.js
+
     runHook postBuild
   '';
 
   installPhase = ''
     runHook preInstall
-    mkdir -p $out/vendor/quickjs $out/vendor/pyodide
+    mkdir -p $out/vendor/quickjs $out/vendor/pyodide $out/vendor/docs
     cp index.html sandbox.html elm.js manifest.webmanifest sw.js icon.svg $out/
     cp vendor/quickjs/quickjs.js vendor/quickjs/emscripten-module.wasm $out/vendor/quickjs/
     cp vendor/pyodide/pyodide-lock.json $out/vendor/pyodide/
+    cp vendor/docs/docs-parser.js $out/vendor/docs/
     runHook postInstall
   '';
 

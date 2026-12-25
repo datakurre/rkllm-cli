@@ -63,6 +63,7 @@
                   ]
                 );
             librkllmrt = pkgsAarch64.callPackage ./pkgs/librkllmrt.nix { };
+            librknnrt = pkgsAarch64.callPackage ./pkgs/librknnrt.nix { };
             inherit (pkgsAarch64.callPackages pyproject-nix.build.util { }) mkApplication;
           in
           (mkApplication {
@@ -74,6 +75,7 @@
               postInstall = (old.postInstall or "") + ''
                 wrapProgram $out/bin/rkllm \
                   --set-default LIBRKLLMRT_PATH ${librkllmrt}/lib/librkllmrt.so \
+                  --set-default LIBRKNNRT_PATH ${librknnrt}/lib/librknnrt.so \
                   --set-default RKLLM_WEBUI_DIR ${webuiAarch64}
               '';
               meta = (old.meta or { }) // {

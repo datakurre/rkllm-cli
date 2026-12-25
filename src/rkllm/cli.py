@@ -9,7 +9,6 @@ import os
 import sys
 import typer
 
-
 cli = typer.Typer(help="RKLLM Runtime v2.0.0 CLI")
 
 
@@ -321,12 +320,22 @@ def derive_model_name(model: str, model_path: str, is_local: bool) -> str:
 
 @cli.command(name="serve", no_args_is_help=True)
 def serve(
+    ctx: typer.Context,
     model: Annotated[
-        str,
+        str | None,
         typer.Argument(
-            help="Local path to a .rkllm file or a Hugging Face repository ID."
+            help="Local path to a .rkllm file or a Hugging Face repository ID (omit when using --config)."
         ),
-    ],
+    ] = None,
+    config: Annotated[
+        str | None,
+        typer.Option(
+            "-c",
+            "--config",
+            envvar="RKLLM_CONFIG",
+            help="TOML or JSON config file defining server defaults and multiple switchable models.",
+        ),
+    ] = None,
     model_file: Annotated[
         str | None,
         typer.Option(
@@ -422,6 +431,45 @@ def serve(
         str | None,
         typer.Option(help="Optional path to a saved prompt cache file to reuse."),
     ] = None,
+    vision_model: Annotated[
+        str | None,
+        typer.Option(
+            "--vision-model",
+            envvar="RKLLM_VISION_MODEL",
+            help="Optional path to a matching .rknn vision encoder model for multimodal image/photo input.",
+        ),
+    ] = None,
+    vision_core_num: Annotated[
+        int,
+        typer.Option(
+            help="Number of NPU cores (1-3) for the .rknn vision encoder (default 3 on RK3588).",
+        ),
+    ] = 3,
+    vision_keep_loaded: Annotated[
+        bool,
+        typer.Option(
+            "--vision-keep-loaded/--no-vision-keep-loaded",
+            help="Keep .rknn vision encoder resident in RAM (use --no-vision-keep-loaded to load on demand and save RAM).",
+        ),
+    ] = True,
+    image_start: Annotated[
+        str | None,
+        typer.Option(
+            help="Override multimodal image start tag (defaults to <|vision_start|> for Qwen or <|image> for Gemma 4).",
+        ),
+    ] = None,
+    image_end: Annotated[
+        str | None,
+        typer.Option(
+            help="Override multimodal image end tag (defaults to <|vision_end|> for Qwen or <image|> for Gemma 4).",
+        ),
+    ] = None,
+    image_content: Annotated[
+        str | None,
+        typer.Option(
+            help="Override multimodal image pad tag (defaults to <|image_pad|> for Qwen or <|image|> for Gemma 4).",
+        ),
+    ] = None,
     api_key: Annotated[
         str | None,
         typer.Option(
@@ -482,11 +530,129 @@ def serve(
         typer.Option(help="Uvicorn log level (critical, error, warning, info, debug)."),
     ] = "info",
 ):
+    from click.core import ParameterSource
     from rkllm.chat import resolve_chat_template
+    from rkllm.config import ConfigError
+    from rkllm.config import load_serve_config
     from rkllm.server import create_app
     from rkllm.server import RKLLMServerEngine
     from rkllm.server import ServerConfig
     import uvicorn
+
+    def _from_cli(param_name: str) -> bool:
+        return ctx.get_parameter_source(param_name) == ParameterSource.COMMANDLINE
+
+    if config:
+        try:
+            file_cfg = load_serve_config(config)
+        except ConfigError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+
+        eff_host = (
+            host if (_from_cli("host") or file_cfg.host is None) else file_cfg.host
+        )
+        eff_port = (
+            port if (_from_cli("port") or file_cfg.port is None) else file_cfg.port
+        )
+        eff_api_key = (
+            api_key
+            if (_from_cli("api_key") or file_cfg.api_key is None)
+            else file_cfg.api_key
+        )
+        eff_webui = (
+            webui if (_from_cli("webui") or file_cfg.webui is None) else file_cfg.webui
+        )
+        eff_webui_dir = (
+            webui_dir
+            if (_from_cli("webui_dir") or file_cfg.webui_dir is None)
+            else file_cfg.webui_dir
+        )
+        eff_web_fetch = (
+            web_fetch
+            if (_from_cli("web_fetch") or file_cfg.web_fetch is None)
+            else file_cfg.web_fetch
+        )
+        eff_pyodide_cache = (
+            pyodide_cache
+            if (_from_cli("pyodide_cache") or file_cfg.pyodide_cache is None)
+            else file_cfg.pyodide_cache
+        )
+        eff_pyodide_cache_dir = (
+            pyodide_cache_dir
+            if (_from_cli("pyodide_cache_dir") or file_cfg.pyodide_cache_dir is None)
+            else file_cfg.pyodide_cache_dir
+        )
+        eff_pyodide_max_cache_mb = (
+            pyodide_max_cache_mb
+            if (
+                _from_cli("pyodide_max_cache_mb")
+                or file_cfg.pyodide_max_cache_mb is None
+            )
+            else file_cfg.pyodide_max_cache_mb
+        )
+        eff_perf = (
+            perf if (_from_cli("perf") or file_cfg.perf is None) else file_cfg.perf
+        )
+        eff_log_level = (
+            log_level
+            if (_from_cli("log_level") or file_cfg.log_level is None)
+            else file_cfg.log_level
+        )
+
+        selected_name = model_name or model or file_cfg.default_model
+        assert selected_name is not None
+        if selected_name not in file_cfg.models:
+            raise typer.BadParameter(
+                f"Model '{selected_name}' not found in '{config}'. "
+                f"Available: {', '.join(file_cfg.models.keys())}"
+            )
+        selected_profile = file_cfg.models[selected_name]
+        server_cfg = ServerConfig(
+            model_path=selected_profile.model_path,
+            model_name=selected_name,
+            chat_template=selected_profile.chat_template,
+            tokenizer=selected_profile.tokenizer,
+            max_context_len=selected_profile.max_context_len,
+            max_new_tokens=selected_profile.max_new_tokens,
+            top_k=selected_profile.top_k,
+            top_p=selected_profile.top_p,
+            temperature=selected_profile.temperature,
+            repeat_penalty=selected_profile.repeat_penalty,
+            frequency_penalty=selected_profile.frequency_penalty,
+            presence_penalty=selected_profile.presence_penalty,
+            embed_flash=selected_profile.embed_flash,
+            enabled_cpus_order=selected_profile.enabled_cpus_order,
+            enable_thinking=selected_profile.enable_thinking,
+            checkpoint=selected_profile.checkpoint,
+            checkpoint_interval=selected_profile.checkpoint_interval,
+            checkpoint_max_count=selected_profile.checkpoint_max_count,
+            lora_model_path=selected_profile.lora_model_path,
+            prompt_cache_path=selected_profile.prompt_cache_path,
+            vision_model_path=selected_profile.vision_model_path,
+            vision_core_num=selected_profile.vision_core_num,
+            vision_keep_loaded=selected_profile.vision_keep_loaded,
+            base_domain_id=selected_profile.base_domain_id,
+            image_start=selected_profile.image_start,
+            image_end=selected_profile.image_end,
+            image_content=selected_profile.image_content,
+            api_key=eff_api_key,
+            webui_dir=eff_webui_dir if eff_webui else None,
+            enable_web_fetch=eff_web_fetch,
+            enable_pyodide_cache=eff_pyodide_cache,
+            pyodide_cache_dir=eff_pyodide_cache_dir,
+            pyodide_max_cache_mb=eff_pyodide_max_cache_mb,
+            show_perf=eff_perf,
+            models=file_cfg.models,
+        )
+        engine = RKLLMServerEngine(server_cfg)
+        app = create_app(engine)
+        uvicorn.run(app, host=eff_host, port=eff_port, log_level=eff_log_level)
+        return
+
+    if not model:
+        raise typer.BadParameter(
+            "Provide a MODEL path/repo or pass --config <rkllm.toml>."
+        )
 
     enabled_cpus_order = parse_cpu_order(cpu_order)
     model_path, is_local = resolve_model_path(model, model_file=model_file)
@@ -501,7 +667,7 @@ def serve(
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
 
-    config = ServerConfig(
+    server_cfg = ServerConfig(
         model_path=model_path,
         model_name=advertised_name,
         chat_template=chat_template,
@@ -520,6 +686,12 @@ def serve(
         checkpoint_max_count=checkpoint_max_count,
         lora_model_path=lora_model_path,
         prompt_cache_path=prompt_cache_path,
+        vision_model_path=vision_model,
+        vision_core_num=vision_core_num,
+        vision_keep_loaded=vision_keep_loaded,
+        image_start=image_start,
+        image_end=image_end,
+        image_content=image_content,
         api_key=api_key,
         webui_dir=webui_dir if webui else None,
         enable_web_fetch=web_fetch,
@@ -528,7 +700,7 @@ def serve(
         pyodide_max_cache_mb=pyodide_max_cache_mb,
         show_perf=perf,
     )
-    engine = RKLLMServerEngine(config)
+    engine = RKLLMServerEngine(server_cfg)
     app = create_app(engine)
     uvicorn.run(app, host=host, port=port, log_level=log_level)
 

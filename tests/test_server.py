@@ -155,6 +155,24 @@ class MockStreamingRKLLMLib:
         elif inp.input_type == RKLLMInputType.RKLLM_INPUT_TOKEN:
             n = inp.token_input.n_tokens
             record["tokens"] = [inp.token_input.input_ids[i] for i in range(n)]
+        elif inp.input_type == RKLLMInputType.RKLLM_INPUT_MULTIMODAL:
+            mm = inp.multimodal_input
+            record["prompt"] = mm.prompt.decode("utf-8")
+            record["n_image"] = mm.image.n_image
+            record["n_image_tokens"] = mm.image.n_image_tokens
+            record["image_width"] = mm.image.image_width
+            record["image_height"] = mm.image.image_height
+            record["image_start"] = (
+                mm.image.image_start.decode("utf-8") if mm.image.image_start else ""
+            )
+            record["image_end"] = (
+                mm.image.image_end.decode("utf-8") if mm.image.image_end else ""
+            )
+            record["image_content"] = (
+                mm.image.image_content.decode("utf-8") if mm.image.image_content else ""
+            )
+            if bool(mm.image.image_embed) and mm.image.n_image_tokens > 0:
+                record["embed_first4"] = [mm.image.image_embed[i] for i in range(4)]
         self.runs.append(record)
         self._run_order.append(record.get("prompt", ""))
 

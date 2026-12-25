@@ -5,7 +5,6 @@ import json
 import re
 import uuid
 
-
 SUPPORTED_CHAT_TEMPLATES = ("auto", "chatml", "gemma4", "hf", "runtime")
 
 _THINK_OPEN_TAGS = (
@@ -81,13 +80,15 @@ def resolve_chat_template(
     return "runtime"
 
 
-def extract_message_text(content: Any) -> str:
+def extract_message_parts(content: Any) -> tuple[str, list[str]]:
+    """Extract (text_with_image_placeholders, image_urls) from OpenAI message content."""
     if content is None:
-        return ""
+        return "", []
     if isinstance(content, str):
-        return content
+        return content, []
     if isinstance(content, list):
         parts: list[str] = []
+        images: list[str] = []
         for part in content:
             if isinstance(part, str):
                 if part:
@@ -98,8 +99,34 @@ def extract_message_text(content: Any) -> str:
                     text = part.get("text")
                     if isinstance(text, str) and text:
                         parts.append(text)
-        return "\n".join(parts)
-    return str(content)
+                elif part_type in ("image_url", "input_image"):
+                    img_val = part.get("image_url")
+                    url = (
+                        img_val.get("url")
+                        if isinstance(img_val, dict)
+                        else (img_val if isinstance(img_val, str) else None)
+                    )
+                    if isinstance(url, str) and url.strip():
+                        images.append(url.strip())
+                        parts.append("<image>")
+        if images:
+            # Sanitize literal "<image>" in non-image text parts so placeholder count == len(images)
+            sanitized: list[str] = []
+            img_idx = 0
+            for p in parts:
+                if p == "<image>" and img_idx < len(images):
+                    sanitized.append("<image>")
+                    img_idx += 1
+                else:
+                    sanitized.append(p.replace("<image>", "< image >"))
+            parts = sanitized
+        return "\n".join(parts), images
+    return str(content), []
+
+
+def extract_message_text(content: Any) -> str:
+    text, _images = extract_message_parts(content)
+    return text
 
 
 def format_assistant_tool_calls(
@@ -273,6 +300,7 @@ class PreparedPrompt:
     system_prompt: str = ""
     runtime_tools_json: str | None = None
     prefilled_thinking: bool = False
+    images: list[str] = field(default_factory=list)
 
 
 def _combine_system_sections(*sections: str) -> str:
@@ -354,6 +382,7 @@ def prepare_chat_prompt(
 
     if template == "chatml":
         out: list[str] = []
+        collected_images: list[str] = []
         if system_prompt:
             out.append(f"<|im_start|>system\n{system_prompt}<|im_end|>\n")
         last_user_idx = -1
@@ -376,7 +405,7 @@ def prepare_chat_prompt(
                 joined_tools = "\n".join(tool_chunks)
                 out.append(f"<|im_start|>user\n{joined_tools}<|im_end|>\n")
                 continue
-            content = extract_message_text(msg.get("content"))
+            content, msg_images = extract_message_parts(msg.get("content"))
             if role == "assistant":
                 tc_text = format_assistant_tool_calls(
                     msg.get("tool_calls"), xml_format=use_xml_tools
@@ -404,6 +433,8 @@ def prepare_chat_prompt(
                     out.append(f"<|im_start|>assistant\n{body}<|im_end|>\n")
                 i += 1
                 continue
+            if msg_images:
+                collected_images.extend(msg_images)
             if content:
                 out.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
             i += 1
@@ -420,16 +451,18 @@ def prepare_chat_prompt(
             role="user",
             system_prompt=system_prompt,
             prefilled_thinking=prefilled_thinking,
+            images=collected_images,
         )
 
     if template == "gemma4":
         out = []
+        collected_images = []
         if enable_thinking or system_prompt:
             think_marker = "<|think|>\n" if enable_thinking else ""
             out.append(f"<|turn>system\n{think_marker}{system_prompt}<turn|>\n")
         for msg in dialogue:
             role = msg.get("role", "user")
-            content = extract_message_text(msg.get("content"))
+            content, msg_images = extract_message_parts(msg.get("content"))
             if role == "assistant":
                 tc_text = format_assistant_tool_calls(
                     msg.get("tool_calls"), xml_format=use_xml_tools
@@ -443,6 +476,8 @@ def prepare_chat_prompt(
                 content = f"<tool_response>\n{content}\n</tool_response>"
                 gemma_role = "user"
             else:
+                if msg_images:
+                    collected_images.extend(msg_images)
                 gemma_role = "user"
             if content:
                 out.append(f"<|turn>{gemma_role}\n{content}<turn|>\n")
@@ -451,21 +486,27 @@ def prepare_chat_prompt(
             prompt_or_tokens="".join(out),
             role="user",
             system_prompt=system_prompt,
+            images=collected_images,
         )
 
     # Fallback: "runtime" template (uses RKLLM built-in chat template & set_function_tools)
     runtime_tools_json = (
         json.dumps(active_tools, ensure_ascii=False) if active_tools else None
     )
+    collected_images = []
     if len(dialogue) == 1 and dialogue[0].get("role") in ("user", "tool"):
-        prompt_text = extract_message_text(dialogue[0].get("content"))
+        prompt_text, msg_images = extract_message_parts(dialogue[0].get("content"))
+        if dialogue[0].get("role") == "user" and msg_images:
+            collected_images.extend(msg_images)
         input_role = dialogue[0].get("role", "user")
     else:
         lines: list[str] = []
         for msg in dialogue:
             role = msg.get("role", "user")
             label = role.capitalize()
-            content = extract_message_text(msg.get("content"))
+            content, msg_images = extract_message_parts(msg.get("content"))
+            if role == "user" and msg_images:
+                collected_images.extend(msg_images)
             if role == "assistant":
                 tc_text = format_assistant_tool_calls(msg.get("tool_calls"))
                 if tc_text:
@@ -483,6 +524,7 @@ def prepare_chat_prompt(
         role=input_role,
         system_prompt=system_prompt,
         runtime_tools_json=runtime_tools_json,
+        images=collected_images,
     )
 
 

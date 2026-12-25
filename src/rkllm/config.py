@@ -1,0 +1,321 @@
+from dataclasses import dataclass
+from dataclasses import field
+from pathlib import Path
+from rkllm.chat import resolve_chat_template
+from typing import Any
+import json
+import os
+import tomllib
+
+
+class ConfigError(ValueError):
+    """Raised when an RKLLM configuration file is missing or invalid."""
+
+
+def normalize_cpu_order(value: Any) -> list[int] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        if not value.strip():
+            return None
+        try:
+            cpus = [int(part.strip()) for part in value.split(",") if part.strip()]
+        except ValueError as exc:
+            raise ConfigError(
+                "cpu_order must be a comma-separated list of integers or list of ints, e.g. '4,5,6,7'"
+            ) from exc
+    elif isinstance(value, list):
+        if not value:
+            return None
+        cpus = []
+        for item in value:
+            if isinstance(item, bool) or not isinstance(item, int):
+                raise ConfigError("cpu_order list entries must be integers")
+            cpus.append(item)
+    else:
+        raise ConfigError("cpu_order must be a string or list of integers")
+
+    if not cpus or len(cpus) > 8:
+        raise ConfigError("cpu_order must contain between 1 and 8 CPU IDs")
+    if len(set(cpus)) != len(cpus):
+        raise ConfigError("cpu_order must not contain duplicate CPU IDs")
+    if any(cpu < 0 or cpu > 31 for cpu in cpus):
+        raise ConfigError("CPU IDs in cpu_order must be between 0 and 31")
+    return cpus
+
+
+def _resolve_path_value(
+    raw: str | None,
+    base_dir: Path,
+    *,
+    allow_hf_repo: bool = False,
+) -> str | None:
+    if raw is None:
+        return None
+    val = str(raw).strip()
+    if not val:
+        return None
+    expanded = Path(os.path.expanduser(val))
+    if expanded.is_absolute():
+        return str(expanded)
+    candidate = (base_dir / expanded).resolve()
+    if not allow_hf_repo:
+        return str(candidate)
+    if candidate.exists() or val.startswith(("./", "../")) or val.endswith(".rkllm"):
+        return str(candidate)
+    return val
+
+
+@dataclass
+class ModelProfile:
+    model_name: str
+    model_path: str
+    model_file: str | None = None
+    chat_template: str = "auto"
+    tokenizer: str | None = None
+    max_context_len: int = 8192
+    max_new_tokens: int = -1
+    top_k: int = 1
+    top_p: float = 0.9
+    temperature: float = 0.8
+    repeat_penalty: float = 1.1
+    frequency_penalty: float = 0.0
+    presence_penalty: float = 0.0
+    embed_flash: int = 1
+    enabled_cpus_order: list[int] | None = None
+    enable_thinking: bool = False
+    checkpoint: bool = False
+    checkpoint_interval: int = 128
+    checkpoint_max_count: int = 2
+    lora_model_path: str | None = None
+    prompt_cache_path: str | None = None
+    vision_model_path: str | None = None
+    vision_core_num: int = 3
+    vision_keep_loaded: bool = True
+    base_domain_id: int | None = None
+    image_start: str | None = None
+    image_end: str | None = None
+    image_content: str | None = None
+
+
+@dataclass
+class ServeFileConfig:
+    config_path: Path
+    models: dict[str, ModelProfile] = field(default_factory=dict)
+    default_model: str | None = None
+    host: str | None = None
+    port: int | None = None
+    api_key: str | None = None
+    webui: bool | None = None
+    webui_dir: str | None = None
+    web_fetch: bool | None = None
+    pyodide_cache: bool | None = None
+    pyodide_cache_dir: str | None = None
+    pyodide_max_cache_mb: int | None = None
+    perf: bool | None = None
+    log_level: str | None = None
+
+
+def _pick(
+    entry: dict[str, Any], defaults: dict[str, Any], *keys: str, fallback: Any = None
+) -> Any:
+    for k in keys:
+        if k in entry and entry[k] is not None:
+            return entry[k]
+    for k in keys:
+        if k in defaults and defaults[k] is not None:
+            return defaults[k]
+    return fallback
+
+
+def _as_embed_flash(val: Any) -> int:
+    if isinstance(val, bool):
+        return 1 if val else 0
+    return 1 if int(val) else 0
+
+
+def _parse_model_profile(
+    model_id: str,
+    entry: dict[str, Any],
+    defaults: dict[str, Any],
+    base_dir: Path,
+) -> ModelProfile:
+    raw_model = _pick(entry, defaults, "model", "model_path")
+    if not isinstance(raw_model, str) or not raw_model.strip():
+        raise ConfigError(
+            f"Model '{model_id}' is missing required 'model' (or 'model_path') setting."
+        )
+    model_path = _resolve_path_value(raw_model, base_dir, allow_hf_repo=True)
+    assert model_path is not None
+
+    model_file = _pick(entry, defaults, "model_file")
+    chat_template = str(_pick(entry, defaults, "chat_template", fallback="auto"))
+    tokenizer_raw = _pick(entry, defaults, "tokenizer")
+    tokenizer = (
+        _resolve_path_value(str(tokenizer_raw), base_dir, allow_hf_repo=True)
+        if tokenizer_raw is not None
+        else None
+    )
+
+    try:
+        resolve_chat_template(
+            chat_template,
+            f"{model_id} {model_path}",
+            has_hf_tokenizer=(tokenizer is not None),
+        )
+    except ValueError as exc:
+        raise ConfigError(f"Model '{model_id}': {exc}") from exc
+
+    max_context_len = int(_pick(entry, defaults, "max_context_len", fallback=8192))
+    if max_context_len <= 0:
+        raise ConfigError(f"Model '{model_id}': max_context_len must be > 0.")
+
+    raw_cpu = _pick(entry, defaults, "cpu_order", "enabled_cpus_order")
+    cpus = normalize_cpu_order(raw_cpu)
+
+    base_domain_raw = _pick(entry, defaults, "base_domain_id")
+    base_domain_id = int(base_domain_raw) if base_domain_raw is not None else None
+
+    lora_raw = _pick(entry, defaults, "lora_model_path", "lora_model")
+    prompt_cache_raw = _pick(entry, defaults, "prompt_cache_path", "prompt_cache")
+    vision_raw = _pick(entry, defaults, "vision_model", "vision_model_path")
+
+    return ModelProfile(
+        model_name=model_id,
+        model_path=model_path,
+        model_file=str(model_file) if model_file is not None else None,
+        chat_template=chat_template,
+        tokenizer=tokenizer,
+        max_context_len=max_context_len,
+        max_new_tokens=int(_pick(entry, defaults, "max_new_tokens", fallback=-1)),
+        top_k=int(_pick(entry, defaults, "top_k", fallback=1)),
+        top_p=float(_pick(entry, defaults, "top_p", fallback=0.9)),
+        temperature=float(_pick(entry, defaults, "temperature", fallback=0.8)),
+        repeat_penalty=float(_pick(entry, defaults, "repeat_penalty", fallback=1.1)),
+        frequency_penalty=float(
+            _pick(entry, defaults, "frequency_penalty", fallback=0.0)
+        ),
+        presence_penalty=float(
+            _pick(entry, defaults, "presence_penalty", fallback=0.0)
+        ),
+        embed_flash=_as_embed_flash(_pick(entry, defaults, "embed_flash", fallback=1)),
+        enabled_cpus_order=cpus,
+        enable_thinking=bool(
+            _pick(entry, defaults, "thinking", "enable_thinking", fallback=False)
+        ),
+        checkpoint=bool(_pick(entry, defaults, "checkpoint", fallback=False)),
+        checkpoint_interval=int(
+            _pick(entry, defaults, "checkpoint_interval", fallback=128)
+        ),
+        checkpoint_max_count=int(
+            _pick(entry, defaults, "checkpoint_max_count", fallback=2)
+        ),
+        lora_model_path=_resolve_path_value(lora_raw, base_dir),
+        prompt_cache_path=_resolve_path_value(prompt_cache_raw, base_dir),
+        vision_model_path=_resolve_path_value(vision_raw, base_dir),
+        vision_core_num=int(_pick(entry, defaults, "vision_core_num", fallback=3)),
+        vision_keep_loaded=bool(
+            _pick(entry, defaults, "vision_keep_loaded", fallback=True)
+        ),
+        base_domain_id=base_domain_id,
+        image_start=_pick(entry, defaults, "image_start"),
+        image_end=_pick(entry, defaults, "image_end"),
+        image_content=_pick(entry, defaults, "image_content"),
+    )
+
+
+def load_serve_config(path: str | Path) -> ServeFileConfig:
+    """Load an RKLLM TOML or JSON server configuration file."""
+    cfg_path = Path(os.path.expanduser(str(path))).resolve()
+    if not cfg_path.is_file():
+        raise ConfigError(f"Configuration file not found: {cfg_path}")
+
+    raw_bytes = cfg_path.read_bytes()
+    try:
+        if cfg_path.suffix.lower() == ".json":
+            data = json.loads(raw_bytes.decode("utf-8"))
+        else:
+            data = tomllib.loads(raw_bytes.decode("utf-8"))
+    except Exception as exc:
+        raise ConfigError(f"Failed to parse config file '{cfg_path}': {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise ConfigError(
+            f"Config file '{cfg_path}' must contain a top-level table/object."
+        )
+
+    base_dir = cfg_path.parent
+    server_sec = data.get("server") or {}
+    defaults_sec = data.get("defaults") or {}
+    if not isinstance(server_sec, dict):
+        raise ConfigError("[server] section must be a table.")
+    if not isinstance(defaults_sec, dict):
+        raise ConfigError("[defaults] section must be a table.")
+
+    raw_models = data.get("models")
+    models: dict[str, ModelProfile] = {}
+
+    if isinstance(raw_models, dict):
+        for model_id, entry in raw_models.items():
+            if not isinstance(entry, dict):
+                raise ConfigError(f"Model entry '{model_id}' must be a table.")
+            mid = str(model_id).strip()
+            if not mid:
+                raise ConfigError("Model ID cannot be empty.")
+            models[mid] = _parse_model_profile(mid, entry, defaults_sec, base_dir)
+    elif isinstance(raw_models, list):
+        for idx, entry in enumerate(raw_models):
+            if not isinstance(entry, dict):
+                raise ConfigError(f"models[{idx}] must be a table.")
+            mid_raw = entry.get("id") or entry.get("name") or entry.get("model_name")
+            if not isinstance(mid_raw, str) or not mid_raw.strip():
+                raise ConfigError(
+                    f"models[{idx}] is missing required 'id' (or 'name') field."
+                )
+            mid = mid_raw.strip()
+            if mid in models:
+                raise ConfigError(f"Duplicate model ID '{mid}' in config.")
+            models[mid] = _parse_model_profile(mid, entry, defaults_sec, base_dir)
+    else:
+        raise ConfigError(
+            "Config file must define at least one model under [models.<id>] or [[models]]."
+        )
+
+    if not models:
+        raise ConfigError("Config file must define at least one model.")
+
+    default_model = server_sec.get("default_model") or data.get("default_model")
+    if default_model is not None:
+        default_model = str(default_model).strip()
+        if default_model not in models:
+            raise ConfigError(
+                f"default_model '{default_model}' is not defined in [models]. "
+                f"Available: {', '.join(models.keys())}"
+            )
+    else:
+        default_model = next(iter(models.keys()))
+
+    return ServeFileConfig(
+        config_path=cfg_path,
+        models=models,
+        default_model=default_model,
+        host=str(server_sec["host"]) if "host" in server_sec else None,
+        port=int(server_sec["port"]) if "port" in server_sec else None,
+        api_key=str(server_sec["api_key"]) if server_sec.get("api_key") else None,
+        webui=bool(server_sec["webui"]) if "webui" in server_sec else None,
+        webui_dir=_resolve_path_value(server_sec.get("webui_dir"), base_dir),
+        web_fetch=bool(server_sec["web_fetch"]) if "web_fetch" in server_sec else None,
+        pyodide_cache=(
+            bool(server_sec["pyodide_cache"]) if "pyodide_cache" in server_sec else None
+        ),
+        pyodide_cache_dir=_resolve_path_value(
+            server_sec.get("pyodide_cache_dir"), base_dir
+        ),
+        pyodide_max_cache_mb=(
+            int(server_sec["pyodide_max_cache_mb"])
+            if "pyodide_max_cache_mb" in server_sec
+            else None
+        ),
+        perf=bool(server_sec["perf"]) if "perf" in server_sec else None,
+        log_level=str(server_sec["log_level"]) if "log_level" in server_sec else None,
+    )

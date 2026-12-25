@@ -19,23 +19,31 @@ from pydantic import Field
 from rkllm.chat import OutputStreamParser
 from rkllm.chat import prepare_chat_prompt
 from rkllm.chat import resolve_chat_template
+from rkllm.config import ModelProfile
 from rkllm.pyodide_cache import PyodideAssetCache
 from rkllm.pyodide_cache import PyodideCacheError
 from rkllm.RKLLM import RKLLM
 from rkllm.types import LLMCallState
 from rkllm.types import RKLLMCheckpointParam
 from rkllm.types import RKLLMSamplingParam
+from rkllm.vision import decode_data_image_url
+from rkllm.vision import default_image_tags
+from rkllm.vision import DEFAULT_MAX_IMAGES_PER_REQUEST
+from rkllm.vision import MultiModalImageBatch
+from rkllm.vision import RKNNImageEncoder
+from rkllm.vision import VisionError
 from rkllm.web_fetch import DEFAULT_MAX_CHARS
 from rkllm.web_fetch import safe_web_fetch
 from rkllm.web_fetch import WebFetchError
 from typing import Any
+from urllib.parse import urlparse
 import asyncio
+import hmac
 import json
 import logging
 import sys
 import time
 import uuid
-
 
 logger = logging.getLogger("rkllm.server")
 
@@ -62,6 +70,13 @@ class ServerConfig:
     checkpoint_max_count: int = 2
     lora_model_path: str | None = None
     prompt_cache_path: str | None = None
+    vision_model_path: str | None = None
+    vision_core_num: int = 3
+    vision_keep_loaded: bool = True
+    base_domain_id: int | None = None
+    image_start: str | None = None
+    image_end: str | None = None
+    image_content: str | None = None
     api_key: str | None = None
     webui_dir: str | None = None
     enable_web_fetch: bool = True
@@ -69,6 +84,7 @@ class ServerConfig:
     pyodide_cache_dir: str | None = None
     pyodide_max_cache_mb: int = 500
     show_perf: bool = False
+    models: dict[str, ModelProfile] | None = None
     created: int = field(default_factory=lambda: int(time.time()))
 
 
@@ -149,6 +165,12 @@ class WebFetchRequest(BaseModel):
     max_chars: int = DEFAULT_MAX_CHARS
 
 
+class SelectModelRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    model: str = Field(..., min_length=1, max_length=512)
+
+
 def _normalize_stop(stop: str | list[str] | None) -> list[str]:
     if stop is None:
         return []
@@ -219,91 +241,324 @@ def _finish_reason(
     return "stop"
 
 
+def _profile_from_server_config(config: ServerConfig) -> ModelProfile:
+    return ModelProfile(
+        model_name=config.model_name,
+        model_path=config.model_path,
+        chat_template=config.chat_template,
+        tokenizer=config.tokenizer,
+        max_context_len=config.max_context_len,
+        max_new_tokens=config.max_new_tokens,
+        top_k=config.top_k,
+        top_p=config.top_p,
+        temperature=config.temperature,
+        repeat_penalty=config.repeat_penalty,
+        frequency_penalty=config.frequency_penalty,
+        presence_penalty=config.presence_penalty,
+        embed_flash=config.embed_flash,
+        enabled_cpus_order=config.enabled_cpus_order,
+        enable_thinking=config.enable_thinking,
+        checkpoint=config.checkpoint,
+        checkpoint_interval=config.checkpoint_interval,
+        checkpoint_max_count=config.checkpoint_max_count,
+        lora_model_path=config.lora_model_path,
+        prompt_cache_path=config.prompt_cache_path,
+        vision_model_path=config.vision_model_path,
+        vision_core_num=config.vision_core_num,
+        vision_keep_loaded=config.vision_keep_loaded,
+        base_domain_id=config.base_domain_id,
+        image_start=config.image_start,
+        image_end=config.image_end,
+        image_content=config.image_content,
+    )
+
+
 class RKLLMServerEngine:
-    """Owns a single RKLLM handle behind a strict FIFO asyncio.Lock."""
+    """Owns a single active RKLLM handle behind a strict FIFO asyncio.Lock, with dynamic model switching."""
 
     def __init__(
         self,
         config: ServerConfig,
         *,
         model: RKLLM | None = None,
+        vision_encoder: RKNNImageEncoder | None = None,
         hf_tokenizer: Any = None,
         rkllm_lib: Any = None,
+        rknn_lib: Any = None,
+        model_resolver: Any = None,
     ):
         self.config = config
         self._external_model = model is not None
+        self._external_vision = vision_encoder is not None
+        self._external_hf_tokenizer = hf_tokenizer is not None
         self.model: RKLLM | None = model
+        self.vision_encoder: RKNNImageEncoder | None = vision_encoder
         self.hf_tokenizer = hf_tokenizer
         self._rkllm_lib = rkllm_lib
-        self._model_hint = f"{config.model_name} {config.model_path}"
-        self.chat_template = resolve_chat_template(
-            config.chat_template,
-            self._model_hint,
-            has_hf_tokenizer=(hf_tokenizer is not None or config.tokenizer is not None),
-        )
+        self._rknn_lib = rknn_lib
+        self._model_resolver = model_resolver
+
+        if config.models:
+            self.model_profiles: dict[str, ModelProfile] = dict(config.models)
+            if config.model_name not in self.model_profiles:
+                raise ValueError(
+                    f"Initial model '{config.model_name}' is not in configured models: "
+                    f"{', '.join(self.model_profiles.keys())}"
+                )
+        else:
+            self.model_profiles = {
+                config.model_name: _profile_from_server_config(config)
+            }
+
+        self.active_model_name: str = config.model_name
+        self._apply_profile_metadata(self.model_profiles[self.active_model_name])
+
         self._lock = asyncio.Lock()
         self._executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="rkllm-npu"
         )
         self._busy = False
         self._queued = 0
+        self._switching_to: str | None = None
         self._started = False
+
+    def _apply_profile_metadata(self, profile: ModelProfile) -> None:
+        self.config.model_name = profile.model_name
+        self.config.model_path = profile.model_path
+        self.config.chat_template = profile.chat_template
+        self.config.tokenizer = profile.tokenizer
+        self.config.max_context_len = profile.max_context_len
+        self.config.max_new_tokens = profile.max_new_tokens
+        self.config.top_k = profile.top_k
+        self.config.top_p = profile.top_p
+        self.config.temperature = profile.temperature
+        self.config.repeat_penalty = profile.repeat_penalty
+        self.config.frequency_penalty = profile.frequency_penalty
+        self.config.presence_penalty = profile.presence_penalty
+        self.config.embed_flash = profile.embed_flash
+        self.config.enabled_cpus_order = profile.enabled_cpus_order
+        self.config.enable_thinking = profile.enable_thinking
+        self.config.checkpoint = profile.checkpoint
+        self.config.checkpoint_interval = profile.checkpoint_interval
+        self.config.checkpoint_max_count = profile.checkpoint_max_count
+        self.config.lora_model_path = profile.lora_model_path
+        self.config.prompt_cache_path = profile.prompt_cache_path
+        self.config.vision_model_path = profile.vision_model_path
+        self.config.vision_core_num = profile.vision_core_num
+        self.config.vision_keep_loaded = profile.vision_keep_loaded
+        self.config.base_domain_id = profile.base_domain_id
+        self.config.image_start = profile.image_start
+        self.config.image_end = profile.image_end
+        self.config.image_content = profile.image_content
+
+        self._model_hint = f"{profile.model_name} {profile.model_path}"
+        self.chat_template = resolve_chat_template(
+            profile.chat_template,
+            self._model_hint,
+            has_hf_tokenizer=(
+                self._external_hf_tokenizer or profile.tokenizer is not None
+            ),
+        )
+        default_start, default_end, default_content = default_image_tags(
+            self._model_hint
+        )
+        self.image_start = (
+            profile.image_start if profile.image_start is not None else default_start
+        )
+        self.image_end = (
+            profile.image_end if profile.image_end is not None else default_end
+        )
+        self.image_content = (
+            profile.image_content
+            if profile.image_content is not None
+            else default_content
+        )
+
+    @property
+    def has_vision(self) -> bool:
+        return self.vision_encoder is not None or bool(self.config.vision_model_path)
+
+    @property
+    def switching_to(self) -> str | None:
+        return self._switching_to
 
     @property
     def busy(self) -> bool:
-        return self._busy
+        return self._busy or self._switching_to is not None
 
     @property
     def queued(self) -> int:
         return self._queued
 
-    def start(self) -> None:
-        if self._started:
-            return
-        if self.hf_tokenizer is None and self.config.tokenizer:
+    def resolve_requested_model(self, requested: str | None) -> str:
+        if not requested or requested == "rkllm" or requested == self.active_model_name:
+            return self.active_model_name
+        if requested in self.model_profiles:
+            return requested
+        if len(self.model_profiles) == 1:
+            return self.active_model_name
+        available = ", ".join(self.model_profiles.keys())
+        raise KeyError(f"Model '{requested}' not found. Available models: {available}")
+
+    def _resolve_profile_model_path(self, profile: ModelProfile) -> str:
+        if self._model_resolver is not None:
+            resolved = self._model_resolver(profile.model_path, profile.model_file)
+            return resolved[0] if isinstance(resolved, tuple) else str(resolved)
+        if self._rkllm_lib is not None or Path(profile.model_path).is_file():
+            return profile.model_path
+        # Only attempt Hugging Face download if not a local path pattern
+        if not profile.model_path.startswith(
+            ("/", "./", "../", "~")
+        ) and not profile.model_path.endswith(".rkllm"):
+            from rkllm.cli import resolve_model_path
+
+            resolved_path, _is_local = resolve_model_path(
+                profile.model_path, model_file=profile.model_file
+            )
+            return resolved_path
+        return profile.model_path
+
+    def _unload_active_sync(self) -> None:
+        if self.vision_encoder is not None and not self._external_vision:
+            self.vision_encoder.stop()
+            self.vision_encoder = None
+        if self.model is not None and not self._external_model:
+            self.model.release()
+            self.model = None
+        if not self._external_hf_tokenizer:
+            self.hf_tokenizer = None
+
+    def _load_profile_sync(self, profile: ModelProfile) -> None:
+        self._apply_profile_metadata(profile)
+
+        if self.hf_tokenizer is None and profile.tokenizer:
             from transformers import AutoTokenizer
 
             self.hf_tokenizer = AutoTokenizer.from_pretrained(
-                self.config.tokenizer, trust_remote_code=True
+                profile.tokenizer, trust_remote_code=True
             )
             self.chat_template = resolve_chat_template(
-                self.config.chat_template,
+                profile.chat_template,
                 self._model_hint,
                 has_hf_tokenizer=True,
             )
 
         if self.model is None:
+            resolved_path = self._resolve_profile_model_path(profile)
+            # On RK3588/RK3576, running RKNN vision encoder alongside RKLLM requires
+            # base_domain_id=1 so RKNN and RKLLM do not share NPU domain 0.
+            will_have_vision = self.vision_encoder is not None or bool(
+                profile.vision_model_path
+            )
+            effective_domain_id = (
+                profile.base_domain_id
+                if profile.base_domain_id is not None
+                else (1 if will_have_vision else 0)
+            )
             self.model = RKLLM(
-                self.config.model_path,
-                lora_model_path=self.config.lora_model_path,
-                prompt_cache_path=self.config.prompt_cache_path,
+                resolved_path,
+                lora_model_path=profile.lora_model_path,
+                prompt_cache_path=profile.prompt_cache_path,
                 callback=None,
-                max_context_len=self.config.max_context_len,
-                max_new_tokens=self.config.max_new_tokens,
-                top_k=self.config.top_k,
-                top_p=self.config.top_p,
-                temperature=self.config.temperature,
-                repeat_penalty=self.config.repeat_penalty,
-                frequency_penalty=self.config.frequency_penalty,
-                presence_penalty=self.config.presence_penalty,
-                embed_flash=self.config.embed_flash,
-                enabled_cpus_order=self.config.enabled_cpus_order,
+                max_context_len=profile.max_context_len,
+                max_new_tokens=profile.max_new_tokens,
+                top_k=profile.top_k,
+                top_p=profile.top_p,
+                temperature=profile.temperature,
+                repeat_penalty=profile.repeat_penalty,
+                frequency_penalty=profile.frequency_penalty,
+                presence_penalty=profile.presence_penalty,
+                base_domain_id=effective_domain_id,
+                embed_flash=profile.embed_flash,
+                enabled_cpus_order=profile.enabled_cpus_order,
                 rkllm_lib=self._rkllm_lib,
             )
+
+        if self.vision_encoder is None and profile.vision_model_path:
+            self.vision_encoder = RKNNImageEncoder(
+                profile.vision_model_path,
+                core_num=profile.vision_core_num,
+                keep_loaded=profile.vision_keep_loaded,
+                rknn_lib=self._rknn_lib,
+            )
+        if self.vision_encoder is not None and not self._external_vision:
+            self.vision_encoder.start()
 
         if self.chat_template in ("chatml", "gemma4"):
             # We render complete role-delimited prompts ourselves; disable
             # RKLLM's built-in wrapper so multi-turn prompts are not wrapped twice.
             self.model.set_chat_template("", "", "")
 
+        self.active_model_name = profile.model_name
+
+    def start(self) -> None:
+        if self._started:
+            return
+        self._load_profile_sync(self.model_profiles[self.active_model_name])
         self._started = True
 
     def stop(self) -> None:
         self._executor.shutdown(wait=True)
-        if self.model is not None and not self._external_model:
-            self.model.release()
-            self.model = None
+        self._unload_active_sync()
         self._started = False
+
+    async def _ensure_active_model_locked(self, model_name: str) -> None:
+        """Switch to `model_name` while the caller already holds `self._lock`."""
+        if model_name == self.active_model_name and self.model is not None:
+            return
+        if self._external_model:
+            raise RuntimeError(
+                "Model switching is unavailable when using an externally injected RKLLM handle."
+            )
+        target = self.model_profiles[model_name]
+        logger.info("Switching NPU model: %s -> %s", self.active_model_name, model_name)
+        self._switching_to = model_name
+        loop = asyncio.get_running_loop()
+
+        def _do_switch() -> None:
+            self._unload_active_sync()
+            self._load_profile_sync(target)
+
+        try:
+            await loop.run_in_executor(self._executor, _do_switch)
+            logger.info("Loaded NPU model: %s", model_name)
+        finally:
+            self._switching_to = None
+
+    async def switch_model(self, model_name: str) -> None:
+        if model_name not in self.model_profiles:
+            available = ", ".join(self.model_profiles.keys())
+            raise KeyError(
+                f"Model '{model_name}' not found. Available models: {available}"
+            )
+        if model_name == self.active_model_name and self.model is not None:
+            return
+        if self._external_model:
+            raise RuntimeError(
+                "Model switching is unavailable when using an externally injected RKLLM handle."
+            )
+        async with self.acquire_slot():
+            await self._ensure_active_model_locked(model_name)
+
+    def encode_raw_images(self, raw_images: list[bytes]) -> MultiModalImageBatch:
+        if self.vision_encoder is None:
+            raise VisionError(
+                "Vision encoder is not loaded on this server.", status_code=400
+            )
+        encoded_list = [
+            self.vision_encoder.encode_image_bytes(raw) for raw in raw_images
+        ]
+        first = encoded_list[0]
+        return MultiModalImageBatch(
+            embed_bytes=b"".join(e.embed_bytes for e in encoded_list),
+            n_image_tokens=first.n_image_tokens,
+            n_image=len(encoded_list),
+            image_start=self.image_start,
+            image_end=self.image_end,
+            image_content=self.image_content,
+            image_width=first.width,
+            image_height=first.height,
+        )
 
     @asynccontextmanager
     async def acquire_slot(self) -> AsyncIterator[None]:
@@ -352,6 +607,7 @@ class RKLLMServerEngine:
         sampling_params: RKLLMSamplingParam,
         system_prompt: str = "",
         runtime_tools_json: str | None = None,
+        raw_images: list[bytes] | None = None,
     ) -> tuple[asyncio.Queue[tuple[str, Any]], asyncio.Future[GenerationStats]]:
         assert self.model is not None
         model = self.model
@@ -428,6 +684,10 @@ class RKLLMServerEngine:
                     )
                     tools_configured = True
 
+                multimodal_image = (
+                    self.encode_raw_images(raw_images) if raw_images else None
+                )
+
                 model.run(
                     prompt_or_tokens,
                     role=role,
@@ -436,6 +696,7 @@ class RKLLMServerEngine:
                     max_new_tokens=max_new_tokens,
                     sampling_params=sampling_params,
                     checkpoint_params=checkpoint_params,
+                    multimodal_image=multimodal_image,
                     callback=on_result,
                 )
             except Exception as exc:
@@ -548,7 +809,7 @@ def create_app(
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
-        allow_credentials=True,
+        allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -564,8 +825,46 @@ def create_app(
         if not authorization or not authorization.startswith("Bearer "):
             raise HTTPException(status_code=401, detail="Missing Bearer API key")
         token = authorization[len("Bearer ") :].strip()
-        if token != expected:
+        if not hmac.compare_digest(token, expected):
             raise HTTPException(status_code=401, detail="Invalid API key")
+
+    def _normalize_netloc(netloc: str, scheme: str = "") -> str:
+        val = netloc.strip().lower()
+        if scheme == "http" and val.endswith(":80"):
+            return val[:-3]
+        if scheme == "https" and val.endswith(":443"):
+            return val[:-4]
+        return val
+
+    async def verify_same_origin(request: Request):
+        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch_site == "cross-site":
+            raise HTTPException(
+                status_code=403,
+                detail="Cross-site browser requests are not allowed for this endpoint.",
+            )
+        origin = (request.headers.get("origin") or "").strip()
+        if not origin:
+            return
+        if origin.lower() == "null":
+            raise HTTPException(
+                status_code=403,
+                detail="Null-origin requests are not allowed for this endpoint.",
+            )
+        parsed_origin = urlparse(origin)
+        origin_host = _normalize_netloc(parsed_origin.netloc, parsed_origin.scheme)
+        allowed_hosts: set[str] = set()
+        for hdr in ("host", "x-forwarded-host"):
+            raw = (request.headers.get(hdr) or "").strip()
+            if raw:
+                first = raw.split(",", 1)[0].strip()
+                allowed_hosts.add(_normalize_netloc(first, parsed_origin.scheme))
+                allowed_hosts.add(first.lower())
+        if not origin_host or origin_host not in allowed_hosts:
+            raise HTTPException(
+                status_code=403,
+                detail="Cross-origin browser requests are not allowed for this endpoint.",
+            )
 
     webui_root: Path | None = None
     if engine.config.webui_dir:
@@ -593,12 +892,17 @@ def create_app(
         and (webui_root / "vendor" / "quickjs" / "quickjs.js").is_file()
         and (webui_root / "vendor" / "quickjs" / "emscripten-module.wasm").is_file()
     )
+    docs_available = (
+        webui_root is not None
+        and (webui_root / "vendor" / "docs" / "docs-parser.js").is_file()
+    )
 
-    @app.get("/health")
-    async def health():
+    def _health_payload() -> dict[str, Any]:
         return {
             "status": "ok",
-            "model": engine.config.model_name,
+            "model": engine.active_model_name,
+            "models": list(engine.model_profiles.keys()),
+            "switching_to": engine.switching_to,
             "busy": engine.busy,
             "queued": engine.queued,
             "max_context_len": engine.config.max_context_len,
@@ -608,7 +912,13 @@ def create_app(
             "web_fetch": engine.config.enable_web_fetch,
             "quickjs": quickjs_available,
             "pyodide": resolved_pyodide_cache is not None,
+            "docs": docs_available,
+            "vision": engine.has_vision,
         }
+
+    @app.get("/health")
+    async def health():
+        return _health_payload()
 
     @app.get("/v1/models", dependencies=[Depends(verify_auth)])
     async def list_models():
@@ -616,23 +926,47 @@ def create_app(
             "object": "list",
             "data": [
                 {
-                    "id": engine.config.model_name,
+                    "id": mid,
                     "object": "model",
                     "created": engine.config.created,
                     "owned_by": "rkllm",
+                    "active": mid == engine.active_model_name,
+                    "vision": bool(prof.vision_model_path),
                 }
+                for mid, prof in engine.model_profiles.items()
             ],
         }
 
+    @app.post(
+        "/v1/models/select",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def select_model(req: SelectModelRequest):
+        target = req.model.strip()
+        if target not in engine.model_profiles:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Model '{target}' not found. Available: {', '.join(engine.model_profiles.keys())}",
+            )
+        try:
+            await engine.switch_model(target)
+        except Exception as exc:
+            logger.exception("Failed to switch to model '%s'", target)
+            return _openai_error(500, f"Failed to load model '{target}': {exc}")
+        return _health_payload()
+
     @app.get("/v1/models/{model_id:path}", dependencies=[Depends(verify_auth)])
     async def get_model(model_id: str):
-        if model_id != engine.config.model_name:
+        prof = engine.model_profiles.get(model_id)
+        if prof is None:
             raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found")
         return {
-            "id": engine.config.model_name,
+            "id": model_id,
             "object": "model",
             "created": engine.config.created,
             "owned_by": "rkllm",
+            "active": model_id == engine.active_model_name,
+            "vision": bool(prof.vision_model_path),
         }
 
     @app.post("/v1/kv_cache/clear", dependencies=[Depends(verify_auth)])
@@ -640,7 +974,10 @@ def create_app(
         await engine.clear_kv_cache(keep_system_prompt=keep_system_prompt)
         return {"status": "cleared", "keep_system_prompt": keep_system_prompt}
 
-    @app.post("/v1/tools/fetch", dependencies=[Depends(verify_auth)])
+    @app.post(
+        "/v1/tools/fetch",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
     async def tools_web_fetch(req: WebFetchRequest):
         if not engine.config.enable_web_fetch:
             return _openai_error(403, "web_fetch tool is disabled on this server.")
@@ -652,7 +989,11 @@ def create_app(
             return _openai_error(exc.status_code, exc.message)
         return result.to_dict()
 
-    @app.get("/vendor/pyodide/{filename}", include_in_schema=False)
+    @app.get(
+        "/vendor/pyodide/{filename}",
+        include_in_schema=False,
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
     async def vendor_pyodide_asset(filename: str):
         if resolved_pyodide_cache is None:
             raise HTTPException(
@@ -664,51 +1005,104 @@ def create_app(
             )
         except PyodideCacheError as exc:
             return _openai_error(exc.status_code, exc.message)
+        # Only versioned wheel filenames are safely immutable across Pyodide upgrades;
+        # unversioned core filenames (pyodide.mjs, pyodide-lock.json, etc.) use ETag revalidation.
+        cache_control = (
+            "public, max-age=31536000, immutable"
+            if filename.lower().endswith(".whl")
+            else "no-cache"
+        )
         return FileResponse(
             asset_path,
             media_type=media_type,
-            headers={"Cache-Control": "public, max-age=31536000, immutable"},
+            headers={"Cache-Control": cache_control},
         )
 
     @app.post("/v1/chat/completions", dependencies=[Depends(verify_auth)])
     async def chat_completions(req: ChatCompletionRequest, request: Request):
-        enable_thinking = _resolve_enable_thinking(req, engine.config.enable_thinking)
+        try:
+            target_model = engine.resolve_requested_model(req.model)
+        except KeyError as exc:
+            return _openai_error(404, str(exc.args[0]))
+
+        target_profile = engine.model_profiles[target_model]
         raw_messages = [m.model_dump(exclude_none=True) for m in req.messages]
-        prepared = prepare_chat_prompt(
-            raw_messages,
-            template=engine.chat_template,
-            model_name=engine._model_hint,
-            enable_thinking=enable_thinking,
-            tools=req.tools,
-            tool_choice=req.tool_choice,
-            response_format=req.response_format,
-            hf_tokenizer=engine.hf_tokenizer,
-        )
+        # Pre-validate images before acquiring the NPU lock or starting SSE stream
+        from rkllm.chat import extract_message_parts
+
+        req_images: list[str] = []
+        for m in raw_messages:
+            if m.get("role") == "user":
+                _, imgs = extract_message_parts(m.get("content"))
+                if imgs:
+                    req_images.extend(imgs)
+
+        raw_images: list[bytes] = []
+        if req_images:
+            target_has_vision = bool(target_profile.vision_model_path) or (
+                engine._external_vision and engine.vision_encoder is not None
+            )
+            if not target_has_vision:
+                return _openai_error(
+                    400,
+                    "Multimodal image input requires starting the server with --vision-model <path.rknn>.",
+                )
+            if len(req_images) > DEFAULT_MAX_IMAGES_PER_REQUEST:
+                return _openai_error(
+                    400,
+                    f"Too many images ({len(req_images)}); maximum is {DEFAULT_MAX_IMAGES_PER_REQUEST} per request.",
+                )
+            try:
+                raw_images = [decode_data_image_url(u) for u in req_images]
+            except VisionError as exc:
+                return _openai_error(exc.status_code, exc.message)
+
         max_new_tokens = (
             req.max_completion_tokens
             if req.max_completion_tokens is not None
             else (req.max_tokens if req.max_tokens is not None else 0)
         )
-        sampling_params = _build_sampling_params(
-            engine.config,
-            temperature=req.temperature,
-            top_p=req.top_p,
-            top_k=req.top_k,
-            repeat_penalty=req.repeat_penalty,
-            frequency_penalty=req.frequency_penalty,
-            presence_penalty=req.presence_penalty,
-        )
         stop_sequences = _normalize_stop(req.stop)
         parse_tools = bool(req.tools) and req.tool_choice != "none"
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
-        model_id = engine.config.model_name
+        model_id = target_model
         include_usage = bool(req.stream_options and req.stream_options.include_usage)
 
         if req.stream:
 
             async def event_stream() -> AsyncIterator[str]:
                 async with engine.acquire_slot():
+                    await engine._ensure_active_model_locked(target_model)
+                    enable_thinking = _resolve_enable_thinking(
+                        req, engine.config.enable_thinking
+                    )
+                    prepared = prepare_chat_prompt(
+                        raw_messages,
+                        template=engine.chat_template,
+                        model_name=engine._model_hint,
+                        enable_thinking=enable_thinking,
+                        tools=req.tools,
+                        tool_choice=req.tool_choice,
+                        response_format=req.response_format,
+                        hf_tokenizer=engine.hf_tokenizer,
+                    )
+                    if prepared.images and not isinstance(
+                        prepared.prompt_or_tokens, str
+                    ):
+                        raise HTTPException(
+                            status_code=400,
+                            detail="Multimodal image input requires a string chat template (chatml, gemma4, or runtime).",
+                        )
+                    sampling_params = _build_sampling_params(
+                        engine.config,
+                        temperature=req.temperature,
+                        top_p=req.top_p,
+                        top_k=req.top_k,
+                        repeat_penalty=req.repeat_penalty,
+                        frequency_penalty=req.frequency_penalty,
+                        presence_penalty=req.presence_penalty,
+                    )
                     parser = OutputStreamParser(
                         prefilled_thinking=prepared.prefilled_thinking,
                         parse_tools=parse_tools,
@@ -722,6 +1116,7 @@ def create_app(
                         sampling_params=sampling_params,
                         system_prompt=prepared.system_prompt,
                         runtime_tools_json=prepared.runtime_tools_json,
+                        raw_images=raw_images or None,
                     )
                     tool_index = 0
                     stats = GenerationStats()
@@ -856,6 +1251,40 @@ def create_app(
 
         # Non-streaming chat completion
         async with engine.acquire_slot():
+            try:
+                await engine._ensure_active_model_locked(target_model)
+            except Exception as exc:
+                logger.exception("Failed to switch to model '%s'", target_model)
+                return _openai_error(
+                    500, f"Failed to load model '{target_model}': {exc}"
+                )
+            enable_thinking = _resolve_enable_thinking(
+                req, engine.config.enable_thinking
+            )
+            prepared = prepare_chat_prompt(
+                raw_messages,
+                template=engine.chat_template,
+                model_name=engine._model_hint,
+                enable_thinking=enable_thinking,
+                tools=req.tools,
+                tool_choice=req.tool_choice,
+                response_format=req.response_format,
+                hf_tokenizer=engine.hf_tokenizer,
+            )
+            if prepared.images and not isinstance(prepared.prompt_or_tokens, str):
+                return _openai_error(
+                    400,
+                    "Multimodal image input requires a string chat template (chatml, gemma4, or runtime).",
+                )
+            sampling_params = _build_sampling_params(
+                engine.config,
+                temperature=req.temperature,
+                top_p=req.top_p,
+                top_k=req.top_k,
+                repeat_penalty=req.repeat_penalty,
+                frequency_penalty=req.frequency_penalty,
+                presence_penalty=req.presence_penalty,
+            )
             parser = OutputStreamParser(
                 prefilled_thinking=prepared.prefilled_thinking,
                 parse_tools=parse_tools,
@@ -869,6 +1298,7 @@ def create_app(
                 sampling_params=sampling_params,
                 system_prompt=prepared.system_prompt,
                 runtime_tools_json=prepared.runtime_tools_json,
+                raw_images=raw_images or None,
             )
             stats = GenerationStats()
             try:
@@ -945,29 +1375,35 @@ def create_app(
 
     @app.post("/v1/completions", dependencies=[Depends(verify_auth)])
     async def text_completions(req: CompletionRequest, request: Request):
+        try:
+            target_model = engine.resolve_requested_model(req.model)
+        except KeyError as exc:
+            return _openai_error(404, str(exc.args[0]))
+
         prompt_text = (
             req.prompt if isinstance(req.prompt, str) else "\n".join(req.prompt)
         )
         max_new_tokens = req.max_tokens if req.max_tokens is not None else 0
-        sampling_params = _build_sampling_params(
-            engine.config,
-            temperature=req.temperature,
-            top_p=req.top_p,
-            top_k=req.top_k,
-            repeat_penalty=req.repeat_penalty,
-            frequency_penalty=req.frequency_penalty,
-            presence_penalty=req.presence_penalty,
-        )
         stop_sequences = _normalize_stop(req.stop)
         completion_id = f"cmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
-        model_id = engine.config.model_name
+        model_id = target_model
         include_usage = bool(req.stream_options and req.stream_options.include_usage)
 
         if req.stream:
 
             async def event_stream() -> AsyncIterator[str]:
                 async with engine.acquire_slot():
+                    await engine._ensure_active_model_locked(target_model)
+                    sampling_params = _build_sampling_params(
+                        engine.config,
+                        temperature=req.temperature,
+                        top_p=req.top_p,
+                        top_k=req.top_k,
+                        repeat_penalty=req.repeat_penalty,
+                        frequency_penalty=req.frequency_penalty,
+                        presence_penalty=req.presence_penalty,
+                    )
                     parser = OutputStreamParser(
                         prefilled_thinking=False,
                         parse_tools=False,
@@ -1099,6 +1535,22 @@ def create_app(
             )
 
         async with engine.acquire_slot():
+            try:
+                await engine._ensure_active_model_locked(target_model)
+            except Exception as exc:
+                logger.exception("Failed to switch to model '%s'", target_model)
+                return _openai_error(
+                    500, f"Failed to load model '{target_model}': {exc}"
+                )
+            sampling_params = _build_sampling_params(
+                engine.config,
+                temperature=req.temperature,
+                top_p=req.top_p,
+                top_k=req.top_k,
+                repeat_penalty=req.repeat_penalty,
+                frequency_penalty=req.frequency_penalty,
+                presence_penalty=req.presence_penalty,
+            )
             parser = OutputStreamParser(
                 prefilled_thinking=False,
                 parse_tools=False,
@@ -1167,14 +1619,32 @@ def create_app(
             }
 
     if webui_root is not None:
+        _index_csp = (
+            "default-src 'self'; "
+            "script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; "
+            "connect-src 'self'; "
+            "frame-src 'self'; "
+            "object-src 'none'; "
+            "base-uri 'self'; "
+            "frame-ancestors 'self';"
+        )
         _sandbox_csp = (
             "default-src 'none'; "
             "script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; "
             "worker-src blob:; "
-            "connect-src 'none';"
+            "connect-src 'none'; "
+            "frame-ancestors 'self';"
         )
         _static_assets: dict[str, tuple[str, dict[str, str]]] = {
-            "index.html": ("text/html; charset=utf-8", {"Cache-Control": "no-cache"}),
+            "index.html": (
+                "text/html; charset=utf-8",
+                {
+                    "Cache-Control": "no-cache",
+                    "Content-Security-Policy": _index_csp,
+                },
+            ),
             "sandbox.html": (
                 "text/html; charset=utf-8",
                 {
@@ -1202,6 +1672,9 @@ def create_app(
         _quickjs_assets: dict[str, str] = {
             "quickjs.js": "application/javascript; charset=utf-8",
             "emscripten-module.wasm": "application/wasm",
+        }
+        _docs_assets: dict[str, str] = {
+            "docs-parser.js": "application/javascript; charset=utf-8",
         }
 
         def _serve_asset(filename: str) -> FileResponse:
@@ -1256,7 +1729,25 @@ def create_app(
             return FileResponse(
                 asset_path,
                 media_type=media_type,
-                headers={"Cache-Control": "public, max-age=31536000, immutable"},
+                headers={"Cache-Control": "no-cache"},
+            )
+
+        @app.get("/vendor/docs/{filename}", include_in_schema=False)
+        async def vendor_docs_asset(filename: str):
+            media_type = _docs_assets.get(filename)
+            if media_type is None:
+                raise HTTPException(
+                    status_code=404, detail=f"Docs asset '{filename}' not found"
+                )
+            asset_path = webui_root / "vendor" / "docs" / filename
+            if not asset_path.is_file():
+                raise HTTPException(
+                    status_code=404, detail=f"Docs asset '{filename}' not found"
+                )
+            return FileResponse(
+                asset_path,
+                media_type=media_type,
+                headers={"Cache-Control": "no-cache"},
             )
 
     return app

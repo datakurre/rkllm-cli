@@ -6,7 +6,6 @@ import re
 import threading
 import urllib.request
 
-
 PYODIDE_VERSION = "314.0.8"
 PYODIDE_UPSTREAM_BASE = f"https://cdn.jsdelivr.net/pyodide/v{PYODIDE_VERSION}/full/"
 
@@ -70,8 +69,18 @@ class PyodideAssetCache:
         self.max_cache_bytes = max_cache_bytes
         self.core_hashes = dict(core_hashes or PYODIDE_CORE_SHA256)
         self._fetcher = fetcher or self._default_fetch
-        self._lock = threading.Lock()
+        self._meta_lock = threading.Lock()
+        self._file_locks: dict[str, threading.Lock] = {}
+        self._verified_stat: dict[Path, tuple[int, int, str]] = {}
         self._wheel_hashes: dict[str, str] | None = None
+
+    def _lock_for(self, filename: str) -> threading.Lock:
+        with self._meta_lock:
+            lock = self._file_locks.get(filename)
+            if lock is None:
+                lock = threading.Lock()
+                self._file_locks[filename] = lock
+            return lock
 
     @staticmethod
     def _default_fetch(url: str, max_bytes: int) -> bytes:
@@ -101,17 +110,31 @@ class PyodideAssetCache:
             return b"".join(chunks)
 
     def _verify_file(self, path: Path, expected_sha256: str) -> bool:
+        expected_lower = expected_sha256.lower()
+        try:
+            st = path.stat()
+        except OSError:
+            return False
         if not path.is_file():
             return False
+        cached = self._verified_stat.get(path)
+        if cached == (st.st_size, st.st_mtime_ns, expected_lower):
+            return True
         h = hashlib.sha256()
         with path.open("rb") as f:
             for chunk in iter(lambda: f.read(65536), b""):
                 h.update(chunk)
-        return h.hexdigest().lower() == expected_sha256.lower()
+        ok = h.hexdigest().lower() == expected_lower
+        if ok:
+            self._verified_stat[path] = (st.st_size, st.st_mtime_ns, expected_lower)
+        else:
+            self._verified_stat.pop(path, None)
+        return ok
 
     def _load_wheel_hashes(self) -> dict[str, str]:
-        if self._wheel_hashes is not None:
-            return self._wheel_hashes
+        with self._meta_lock:
+            if self._wheel_hashes is not None:
+                return self._wheel_hashes
         lock_file = self._get_lockfile_path()
         try:
             data = json.loads(lock_file.read_text(encoding="utf-8"))
@@ -131,14 +154,16 @@ class PyodideAssetCache:
                 and _SAFE_FILENAME_RE.match(fname)
             ):
                 hashes[fname] = sha.lower()
-        self._wheel_hashes = hashes
-        return hashes
+        with self._meta_lock:
+            self._wheel_hashes = hashes
+            return hashes
 
     def _get_lockfile_path(self) -> Path:
         expected = self.core_hashes["pyodide-lock.json"]
         if self.lockfile_path and self._verify_file(self.lockfile_path, expected):
             return self.lockfile_path
-        return self._fetch_and_store("pyodide-lock.json", expected)
+        with self._lock_for("pyodide-lock.json"):
+            return self._fetch_and_store("pyodide-lock.json", expected)
 
     def expected_sha256(self, filename: str) -> str | None:
         if not _SAFE_FILENAME_RE.match(filename) or ".." in filename:
@@ -199,30 +224,40 @@ class PyodideAssetCache:
                 status_code=502,
             )
 
-        self._enforce_quota(len(data), keep_filename=filename)
-        tmp = self.cache_dir / f".{filename}.{os.getpid()}.tmp"
-        tmp.write_bytes(data)
-        os.replace(tmp, target)
+        with self._meta_lock:
+            self._enforce_quota(len(data), keep_filename=filename)
+            tmp = (
+                self.cache_dir
+                / f".{filename}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            try:
+                tmp.write_bytes(data)
+                os.replace(tmp, target)
+            except Exception:
+                tmp.unlink(missing_ok=True)
+                raise
+            st = target.stat()
+            self._verified_stat[target] = (st.st_size, st.st_mtime_ns, actual)
         return target
 
     def get_asset(self, filename: str) -> tuple[Path, str]:
         if not _SAFE_FILENAME_RE.match(filename) or ".." in filename:
             raise PyodideCacheError("Invalid Pyodide asset filename.", status_code=404)
 
-        with self._lock:
-            expected = self.expected_sha256(filename)
-            if expected is None:
-                raise PyodideCacheError(
-                    f"Pyodide asset '{filename}' is not in the pinned manifest.",
-                    status_code=404,
-                )
-            # Serve bundled Nix lockfile directly if present and verified
-            if (
-                filename == "pyodide-lock.json"
-                and self.lockfile_path
-                and self._verify_file(self.lockfile_path, expected)
-            ):
-                return self.lockfile_path, guess_pyodide_media_type(filename)
+        expected = self.expected_sha256(filename)
+        if expected is None:
+            raise PyodideCacheError(
+                f"Pyodide asset '{filename}' is not in the pinned manifest.",
+                status_code=404,
+            )
+        # Serve bundled Nix lockfile directly if present and verified
+        if (
+            filename == "pyodide-lock.json"
+            and self.lockfile_path
+            and self._verify_file(self.lockfile_path, expected)
+        ):
+            return self.lockfile_path, guess_pyodide_media_type(filename)
 
+        with self._lock_for(filename):
             path = self._fetch_and_store(filename, expected)
             return path, guess_pyodide_media_type(filename)

@@ -1,18 +1,26 @@
-const CACHE_NAME = "rkllm-pwa-v2";
-const STATIC_ASSETS = [
+const CACHE_NAME = "rkllm-pwa-v3";
+const CORE_STATIC_ASSETS = [
   "/",
   "/index.html",
   "/sandbox.html",
   "/elm.js",
   "/manifest.webmanifest",
-  "/icon.svg",
+  "/icon.svg"
+];
+const OPTIONAL_VENDOR_ASSETS = [
   "/vendor/quickjs/quickjs.js",
-  "/vendor/quickjs/emscripten-module.wasm"
+  "/vendor/quickjs/emscripten-module.wasm",
+  "/vendor/docs/docs-parser.js"
 ];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(STATIC_ASSETS)).then(() => self.skipWaiting())
+    caches.open(CACHE_NAME).then(async (cache) => {
+      await cache.addAll(CORE_STATIC_ASSETS);
+      await Promise.allSettled(
+        OPTIONAL_VENDOR_ASSETS.map((asset) => cache.add(asset))
+      );
+    }).then(() => self.skipWaiting())
   );
 });
 
@@ -26,17 +34,19 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
-  // Always bypass API and health endpoints so SSE streams are never buffered.
+  // Always bypass API, health, and authenticated requests so SSE streams and auth are never cached.
   if (
     event.request.method !== "GET" ||
     url.pathname.startsWith("/v1/") ||
-    url.pathname === "/health"
+    url.pathname === "/health" ||
+    event.request.headers.has("Authorization")
   ) {
     return;
   }
 
-  // Immutable vendor assets (QuickJS & Pyodide): cache-first for fast offline reuse.
-  if (url.pathname.startsWith("/vendor/")) {
+  // Only versioned Pyodide wheel filenames are cache-first immutable;
+  // unversioned core/QuickJS assets use network-first so upgrades never serve stale code.
+  if (url.pathname.startsWith("/vendor/pyodide/") && url.pathname.toLowerCase().endsWith(".whl")) {
     event.respondWith(
       caches.match(event.request).then((cached) => {
         if (cached) return cached;
