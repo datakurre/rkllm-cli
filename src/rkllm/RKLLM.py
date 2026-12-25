@@ -144,8 +144,6 @@ class RKLLM:
         embed_callback=None,
         rkllm_lib: ctypes.CDLL | None = None,
     ):
-        assert callback is not None
-
         self.lib = configure_rkllm_lib(rkllm_lib or get_rkllm_lib())
         self.n_batch = n_batch
 
@@ -201,10 +199,9 @@ class RKLLM:
         if enabled_cpus_mask is not None:
             rkllm_param.extend_param.enabled_cpus_mask = enabled_cpus_mask
 
-        self._result_callback = (
-            callback
-            if isinstance(callback, ctypes._CFuncPtr)
-            else (callback_type or LLMResultCallback)(callback)
+        self._active_result_callback = callback
+        self._result_callback = (callback_type or LLMResultCallback)(
+            self._dispatch_result
         )
         self._tokenizer_callback = (
             tokenizer_callback
@@ -244,6 +241,15 @@ class RKLLM:
         self.prompt_cache_path = None
         if prompt_cache_path:
             self.load_prompt_cache(prompt_cache_path)
+
+    def _dispatch_result(self, result, userdata, state) -> int:
+        cb = self._active_result_callback
+        if cb is None:
+            return 0
+        return int(cb(result, userdata, state) or 0)
+
+    def set_result_callback(self, callback) -> None:
+        self._active_result_callback = callback
 
     def __enter__(self):
         return self
@@ -354,6 +360,7 @@ class RKLLM:
         save_prompt_cache_path: str | None = None,
         position_ids: Sequence[int] | None = None,
         run_async: bool = False,
+        callback=None,
     ) -> None:
         rkllm_lora_params = None
         if self.lora_adapter_name:
@@ -419,12 +426,19 @@ class RKLLM:
             rkllm_input.n_position_ids = len(pos_list)
 
         runner = self.lib.rkllm_run_async if run_async else self.lib.rkllm_run
-        ret = runner(
-            self.handle,
-            ctypes.byref(rkllm_input),
-            ctypes.byref(rkllm_infer_params),
-            None,
-        )
+        previous_callback = self._active_result_callback
+        if callback is not None:
+            self._active_result_callback = callback
+        try:
+            ret = runner(
+                self.handle,
+                ctypes.byref(rkllm_input),
+                ctypes.byref(rkllm_infer_params),
+                None,
+            )
+        finally:
+            if callback is not None and not run_async:
+                self._active_result_callback = previous_callback
         if ret != 0:
             fn_name = "rkllm_run_async" if run_async else "rkllm_run"
             raise RuntimeError(f"{fn_name} failed with error code {ret}")

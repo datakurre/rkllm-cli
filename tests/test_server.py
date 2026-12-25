@@ -1,0 +1,891 @@
+from rkllm.chat import OutputStreamParser
+from rkllm.chat import prepare_chat_prompt
+from rkllm.chat import resolve_chat_template
+from rkllm.cli import cli
+from rkllm.server import create_app
+from rkllm.server import RKLLMServerEngine
+from rkllm.server import ServerConfig
+from rkllm.types import LLMCallState
+from rkllm.types import RKLLMInputType
+from rkllm.types import RKLLMParam
+from rkllm.types import RKLLMPerfStat
+from rkllm.types import RKLLMResult
+from typer.testing import CliRunner
+import asyncio
+import ctypes
+import json
+import pytest
+import threading
+import time
+
+
+class _FnStub:
+    def __init__(self, impl):
+        self._impl = impl
+        self.argtypes = None
+        self.restype = None
+
+    def __call__(self, *args):
+        return self._impl(*args)
+
+
+class MockStreamingRKLLMLib:
+    """Thread-safe fake librkllmrt.so v2.0.0 that emits scripted chunks & checks single-stream safety."""
+
+    def __init__(
+        self,
+        responses: list[list[bytes]] | None = None,
+        *,
+        chunk_delay: float = 0.0,
+        error_on_run: bool = False,
+    ):
+        self.responses = list(responses or [[b"Hello ", b"world!"]])
+        self.chunk_delay = chunk_delay
+        self.error_on_run = error_on_run
+
+        self.init_param = None
+        self.init_callback = None
+        self.runs: list[dict] = []
+        self.cleared_kv: list[int] = []
+        self.chat_templates: list[tuple[bytes, bytes, bytes]] = []
+        self.function_tools: list[tuple[bytes, bytes, bytes]] = []
+        self.loaded_caches: list[bytes] = []
+        self.aborted = 0
+        self.destroyed = 0
+
+        self._active = 0
+        self.max_concurrent_runs = 0
+        self._run_order: list[str] = []
+        self._abort_flag = threading.Event()
+        self._state_lock = threading.Lock()
+        self._call_index = 0
+
+        self.rkllm_createDefaultParam = _FnStub(self._create_default_param)
+        self.rkllm_init = _FnStub(self._init)
+        self.rkllm_load_lora = _FnStub(lambda h, p: 0)
+        self.rkllm_load_prompt_cache = _FnStub(self._load_prompt_cache)
+        self.rkllm_release_prompt_cache = _FnStub(lambda h: 0)
+        self.rkllm_destroy = _FnStub(self._destroy)
+        self.rkllm_run = _FnStub(self._run)
+        self.rkllm_run_async = _FnStub(self._run)
+        self.rkllm_abort = _FnStub(self._abort)
+        self.rkllm_is_running = _FnStub(lambda h: 1 if self._active > 0 else 0)
+        self.rkllm_clear_kv_cache = _FnStub(self._clear_kv_cache)
+        self.rkllm_get_kv_cache_size = _FnStub(self._get_kv_cache_size)
+        self.rkllm_set_chat_template = _FnStub(self._set_chat_template)
+        self.rkllm_set_function_tools = _FnStub(self._set_function_tools)
+        self.rkllm_set_cross_attn_params = _FnStub(lambda h, p: 0)
+
+    def _create_default_param(self):
+        p = RKLLMParam()
+        p.max_context_len = 4096
+        p.max_new_tokens = 1024
+        p.n_keep = -1
+        p.extend_param.n_batch = 1
+        return p
+
+    def _init(self, handle_ptr, param_ptr, cb_ptr):
+        handle_ptr._obj.value = 0x5678
+        self.init_param = param_ptr._obj
+        self.init_callback = cb_ptr._obj
+        return 0
+
+    def _load_prompt_cache(self, handle, path):
+        self.loaded_caches.append(path)
+        return 0
+
+    def _destroy(self, handle):
+        self.destroyed += 1
+        return 0
+
+    def _clear_kv_cache(self, handle, keep_system_prompt, start_pos, end_pos):
+        self.cleared_kv.append(keep_system_prompt)
+        return 0
+
+    def _get_kv_cache_size(self, handle, sizes_array):
+        sizes_array[0] = 25
+        return 0
+
+    def _set_chat_template(self, handle, sys_p, prefix, postfix):
+        self.chat_templates.append((sys_p, prefix, postfix))
+        return 0
+
+    def _set_function_tools(self, handle, sys_p, tools, resp):
+        self.function_tools.append((sys_p, tools, resp))
+        return 0
+
+    def _abort(self, handle):
+        self.aborted += 1
+        self._abort_flag.set()
+        return 0
+
+    def _run(self, handle, inp_ptr, infer_ptr, userdata):
+        self._abort_flag.clear()
+        with self._state_lock:
+            self._active += 1
+            self.max_concurrent_runs = max(self.max_concurrent_runs, self._active)
+            idx = self._call_index
+            self._call_index += 1
+            chunks = (
+                self.responses[idx] if idx < len(self.responses) else self.responses[-1]
+            )
+
+        inp = inp_ptr._obj
+        infer = infer_ptr._obj
+        record = {
+            "role": inp.role,
+            "enable_thinking": inp.enable_thinking,
+            "input_type": inp.input_type,
+            "keep_history": infer.keep_history,
+            "max_new_tokens": infer.max_new_tokens,
+            "has_checkpoint": bool(infer.save_checkpoint),
+            "top_k": (
+                infer.sampling_params.contents.top_k
+                if bool(infer.sampling_params)
+                else None
+            ),
+            "temperature": (
+                infer.sampling_params.contents.temperature
+                if bool(infer.sampling_params)
+                else None
+            ),
+        }
+        if inp.input_type == RKLLMInputType.RKLLM_INPUT_PROMPT:
+            record["prompt"] = inp.prompt_input.decode("utf-8")
+        elif inp.input_type == RKLLMInputType.RKLLM_INPUT_TOKEN:
+            n = inp.token_input.n_tokens
+            record["tokens"] = [inp.token_input.input_ids[i] for i in range(n)]
+        self.runs.append(record)
+        self._run_order.append(record.get("prompt", ""))
+
+        cb = self.init_callback.result_callback
+        try:
+            if self.error_on_run:
+                cb(ctypes.POINTER(RKLLMResult)(), None, LLMCallState.RKLLM_RUN_ERROR)
+                return -1
+
+            emitted = 0
+            for token_idx, raw_bytes in enumerate(chunks, start=1):
+                if self._abort_flag.is_set():
+                    break
+                if self.chunk_delay > 0:
+                    time.sleep(self.chunk_delay)
+                if self._abort_flag.is_set():
+                    break
+                res = RKLLMResult(text=raw_bytes, token_id=token_idx)
+                cb(ctypes.pointer(res), None, LLMCallState.RKLLM_RUN_NORMAL)
+                emitted += 1
+
+            if not self._abort_flag.is_set():
+                eos_res = RKLLMResult(text=b"", token_id=999)
+                cb(ctypes.pointer(eos_res), None, LLMCallState.RKLLM_RUN_NORMAL)
+
+            fin_res = RKLLMResult(
+                perf=RKLLMPerfStat(
+                    prefill_time_ms=100.0,
+                    prefill_tokens=20,
+                    generate_time_ms=200.0,
+                    generate_tokens=emitted,
+                    memory_usage_mb=4096.0,
+                )
+            )
+            cb(ctypes.pointer(fin_res), None, LLMCallState.RKLLM_RUN_FINISH)
+            return 0
+        finally:
+            with self._state_lock:
+                self._active -= 1
+
+
+async def asgi_request(
+    app,
+    method: str,
+    path: str,
+    *,
+    json_body: dict | None = None,
+    headers: dict[str, str] | None = None,
+    disconnect_after_chunks: int | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    raw_headers: list[tuple[bytes, bytes]] = []
+    body = b""
+    if json_body is not None:
+        body = json.dumps(json_body).encode("utf-8")
+        raw_headers.append((b"content-type", b"application/json"))
+    for k, v in (headers or {}).items():
+        raw_headers.append((k.lower().encode("latin-1"), v.encode("latin-1")))
+
+    path_only, _, query = path.partition("?")
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method.upper(),
+        "scheme": "http",
+        "path": path_only,
+        "raw_path": path_only.encode("ascii"),
+        "query_string": query.encode("ascii"),
+        "headers": raw_headers,
+        "client": ("127.0.0.1", 12345),
+        "server": ("127.0.0.1", 8080),
+    }
+
+    sent_body = False
+    disconnect_event = asyncio.Event()
+
+    async def receive():
+        nonlocal sent_body
+        if not sent_body:
+            sent_body = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await disconnect_event.wait()
+        return {"type": "http.disconnect"}
+
+    status_code = 0
+    resp_headers: dict[str, str] = {}
+    chunks: list[bytes] = []
+
+    async def send(message):
+        nonlocal status_code
+        if message["type"] == "http.response.start":
+            status_code = message["status"]
+            for k, v in message.get("headers", []):
+                resp_headers[k.decode("latin-1").lower()] = v.decode("latin-1")
+        elif message["type"] == "http.response.body":
+            chunk = message.get("body", b"")
+            if chunk:
+                chunks.append(chunk)
+                if (
+                    disconnect_after_chunks is not None
+                    and len(chunks) >= disconnect_after_chunks
+                ):
+                    disconnect_event.set()
+            if not message.get("more_body", False):
+                disconnect_event.set()
+
+    await app(scope, receive, send)
+    return status_code, resp_headers, b"".join(chunks)
+
+
+def run_with_engine(engine: RKLLMServerEngine, coro_fn):
+    app = create_app(engine)
+
+    async def runner():
+        engine.start()
+        try:
+            return await coro_fn(app)
+        finally:
+            engine.stop()
+
+    return asyncio.run(runner())
+
+
+# --- Chat template & parser unit tests ---
+
+
+def test_resolve_chat_template():
+    assert resolve_chat_template("auto", "Qwen/Qwen3.5-9B") == "chatml"
+    assert resolve_chat_template("auto", "google/gemma-4-12B-it") == "gemma4"
+    assert resolve_chat_template("auto", "custom-model", has_hf_tokenizer=True) == "hf"
+    assert resolve_chat_template("auto", "llama-3-8b") == "runtime"
+    assert resolve_chat_template("chatml", "llama-3-8b") == "chatml"
+    with pytest.raises(ValueError):
+        resolve_chat_template("unknown", "qwen")
+
+
+def test_prepare_chatml_qwen3_thinking_and_tools():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                },
+            },
+        }
+    ]
+    messages = [
+        {"role": "system", "content": "You are a coding assistant."},
+        {"role": "user", "content": [{"type": "text", "text": "Inspect main.py"}]},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "read_file",
+                        "arguments": '{"path":"main.py"}',
+                    },
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "print('hi')"},
+        {"role": "tool", "tool_call_id": "call_2", "content": "ok"},
+    ]
+
+    p_no_think = prepare_chat_prompt(
+        messages,
+        template="chatml",
+        model_name="Qwen/Qwen3.5-9B",
+        enable_thinking=False,
+        tools=tools,
+        tool_choice="required",
+    )
+    assert isinstance(p_no_think.prompt_or_tokens, str)
+    assert not p_no_think.prefilled_thinking
+    assert (
+        "<|im_start|>system\nYou are a coding assistant." in p_no_think.prompt_or_tokens
+    )
+    assert "<tools>" in p_no_think.prompt_or_tokens
+    assert "MUST invoke at least one" in p_no_think.prompt_or_tokens
+    assert p_no_think.prompt_or_tokens.count("<|im_start|>user\n<tool_response>") == 1
+    assert p_no_think.prompt_or_tokens.count("<tool_response>") == 2
+    assert p_no_think.prompt_or_tokens.endswith(
+        "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    )
+
+    p_think = prepare_chat_prompt(
+        messages,
+        template="chatml",
+        model_name="Qwen/Qwen3.5-9B",
+        enable_thinking=True,
+        tools=tools,
+        tool_choice="none",
+    )
+    assert p_think.prefilled_thinking
+    assert "<tools>" not in p_think.prompt_or_tokens
+    assert p_think.prompt_or_tokens.endswith("<|im_start|>assistant\n<think>\n")
+
+
+def test_prepare_gemma4_and_hf_templates():
+    messages = [
+        {"role": "system", "content": "Be concise."},
+        {"role": "user", "content": "Hi"},
+    ]
+    gemma = prepare_chat_prompt(
+        messages,
+        template="gemma4",
+        model_name="google/gemma-4-12B-it",
+        enable_thinking=True,
+    )
+    assert "<|turn>system\n<|think|>\nBe concise.<turn|>\n" in gemma.prompt_or_tokens
+    assert gemma.prompt_or_tokens.endswith("<|turn>user\nHi<turn|>\n<|turn>model\n")
+
+    class FakeTokenizer:
+        def apply_chat_template(
+            self,
+            msgs,
+            tokenize=True,
+            add_generation_prompt=True,
+            enable_thinking=False,
+            **kw,
+        ):
+            return [10, 20, 30 if enable_thinking else 40]
+
+    hf_res = prepare_chat_prompt(
+        messages,
+        template="hf",
+        model_name="Qwen/Qwen3.5-9B",
+        enable_thinking=True,
+        hf_tokenizer=FakeTokenizer(),
+    )
+    assert hf_res.prompt_or_tokens == [10, 20, 30]
+
+
+def test_stream_parser_chunked_thinking_tools_and_stop():
+    raw = (
+        "Let me check.</think>\n"
+        "Sure!\n"
+        '<tool_call>\n{"name": "bash", "arguments": {"cmd": "ls -la"}}\n</tool_call>\n'
+        "<tool_call><function=read><parameter=path>a.py</parameter></function></tool_call>"
+    )
+    parser = OutputStreamParser(prefilled_thinking=True, parse_tools=True)
+    reasoning_parts: list[str] = []
+    content_parts: list[str] = []
+    streamed_tools = []
+    for i in range(0, len(raw), 2):
+        d = parser.feed(raw[i : i + 2])
+        if d.reasoning_content:
+            reasoning_parts.append(d.reasoning_content)
+        if d.content:
+            content_parts.append(d.content)
+        streamed_tools.extend(d.tool_calls)
+    tail = parser.finish()
+    if tail.reasoning_content:
+        reasoning_parts.append(tail.reasoning_content)
+    if tail.content:
+        content_parts.append(tail.content)
+    streamed_tools.extend(tail.tool_calls)
+
+    assert "".join(reasoning_parts) == "Let me check."
+    assert "".join(content_parts).strip() == "Sure!"
+    assert "<tool_call>" not in "".join(content_parts)
+    assert len(streamed_tools) == 2
+    assert streamed_tools[0].name == "bash"
+    assert json.loads(streamed_tools[0].arguments) == {"cmd": "ls -la"}
+    assert streamed_tools[1].name == "read"
+    assert json.loads(streamed_tools[1].arguments) == {"path": "a.py"}
+
+    stop_parser = OutputStreamParser(parse_tools=False, stop_sequences=["STOP_HERE"])
+    out = ""
+    stopped = False
+    for ch in ["Hello ", "wor", "ld ST", "OP_HE", "RE ignored"]:
+        d = stop_parser.feed(ch)
+        out += d.content
+        if d.stopped:
+            stopped = True
+    out += stop_parser.finish().content
+    assert stopped
+    assert out == "Hello world "
+
+
+# --- FastAPI OpenAI server integration tests ---
+
+
+def test_models_health_and_auth():
+    fake = MockStreamingRKLLMLib()
+    cfg = ServerConfig(
+        model_path="/models/Qwen3.5-9B-w4a8.rkllm",
+        model_name="Qwen/Qwen3.5-9B",
+        max_context_len=16384,
+        api_key="secret-token",
+    )
+    engine = RKLLMServerEngine(cfg, rkllm_lib=fake)
+
+    async def scenario(app):
+        assert fake.chat_templates == [(b"", b"", b"")]
+
+        status, _, body = await asgi_request(app, "GET", "/health")
+        assert status == 200
+        h = json.loads(body)
+        assert h["status"] == "ok"
+        assert h["model"] == "Qwen/Qwen3.5-9B"
+        assert h["chat_template"] == "chatml"
+        assert h["max_context_len"] == 16384
+
+        s1, _, _ = await asgi_request(app, "GET", "/v1/models")
+        assert s1 == 401
+        s2, _, _ = await asgi_request(
+            app, "GET", "/v1/models", headers={"Authorization": "Bearer wrong"}
+        )
+        assert s2 == 401
+
+        headers = {"Authorization": "Bearer secret-token"}
+        s3, _, b3 = await asgi_request(app, "GET", "/v1/models", headers=headers)
+        assert s3 == 200
+        assert json.loads(b3)["data"][0]["id"] == "Qwen/Qwen3.5-9B"
+
+        s4, _, b4 = await asgi_request(
+            app, "GET", "/v1/models/Qwen/Qwen3.5-9B", headers=headers
+        )
+        assert s4 == 200
+        assert json.loads(b4)["id"] == "Qwen/Qwen3.5-9B"
+
+        s5, _, _ = await asgi_request(app, "GET", "/v1/models/other", headers=headers)
+        assert s5 == 404
+
+    run_with_engine(engine, scenario)
+    assert fake.destroyed == 1
+
+
+def test_chat_completions_non_streaming_thinking_and_parallel_tool_limit():
+    fake = MockStreamingRKLLMLib(
+        responses=[
+            [
+                b"Need to read file.</think>\n",
+                b'<tool_call>\n{"name": "read", "arguments": {"path": "x.py"}}\n</tool_call>',
+                b'<tool_call>\n{"name": "read", "arguments": {"path": "y.py"}}\n</tool_call>',
+            ]
+        ]
+    )
+    cfg = ServerConfig(
+        model_path="/models/Qwen3.5-9B-w4a8.rkllm",
+        model_name="Qwen/Qwen3.5-9B",
+        checkpoint=False,
+    )
+    engine = RKLLMServerEngine(cfg, rkllm_lib=fake)
+
+    async def scenario(app):
+        status, _, body = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-9B",
+                "messages": [{"role": "user", "content": "Read x.py"}],
+                "temperature": 0.0,
+                "parallel_tool_calls": False,
+                "chat_template_kwargs": {"enable_thinking": True},
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "read",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"path": {"type": "string"}},
+                            },
+                        },
+                    }
+                ],
+            },
+        )
+        assert status == 200
+        data = json.loads(body)
+        choice = data["choices"][0]
+        assert choice["finish_reason"] == "tool_calls"
+        assert choice["message"]["content"] is None
+        assert choice["message"]["reasoning_content"] == "Need to read file."
+        # parallel_tool_calls=False retains only the first tool call
+        assert len(choice["message"]["tool_calls"]) == 1
+        assert choice["message"]["tool_calls"][0]["function"]["name"] == "read"
+        assert json.loads(
+            choice["message"]["tool_calls"][0]["function"]["arguments"]
+        ) == {"path": "x.py"}
+        assert data["usage"]["prompt_tokens"] >= 20
+        assert data["usage"]["completion_tokens"] >= 3
+
+        assert fake.cleared_kv == [0]
+        assert fake.runs[0]["top_k"] == 1
+        assert fake.runs[0]["keep_history"] == 0
+        assert fake.runs[0]["has_checkpoint"] is False
+
+        # Pi default reasoning_effort toggle also controls enable_thinking
+        s2, _, _ = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-9B",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "reasoning_effort": "medium",
+            },
+        )
+        assert s2 == 200
+        assert fake.runs[1]["enable_thinking"] is True
+
+        s3, _, _ = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-9B",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "reasoning_effort": "none",
+            },
+        )
+        assert s3 == 200
+        assert fake.runs[2]["enable_thinking"] is False
+
+    run_with_engine(engine, scenario)
+
+
+def test_chat_completions_streaming_sse_utf8_and_tool_calls():
+    fake = MockStreamingRKLLMLib(
+        responses=[
+            [
+                b"Price is ",
+                b"\xe2\x82",
+                b"\xac5",
+            ],
+            [
+                b"Thinking...</think>\n",
+                b'<tool_call>{"name": "bash", "arguments": {"cmd": "pwd"}}</tool_call>',
+            ],
+        ]
+    )
+    cfg = ServerConfig(
+        model_path="/models/Qwen3.5-4B-w8a8.rkllm",
+        model_name="Qwen/Qwen3.5-4B",
+        checkpoint=True,
+        checkpoint_interval=256,
+        checkpoint_max_count=3,
+    )
+    engine = RKLLMServerEngine(cfg, rkllm_lib=fake)
+
+    async def scenario(app):
+        status, headers, body = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-4B",
+                "messages": [{"role": "user", "content": "Cost?"}],
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            },
+        )
+        assert status == 200
+        assert "text/event-stream" in headers["content-type"]
+        lines = [
+            line
+            for line in body.decode("utf-8").splitlines()
+            if line.startswith("data: ")
+        ]
+        assert lines[-1] == "data: [DONE]"
+        events = [json.loads(line[len("data: ") :]) for line in lines[:-1]]
+        assert events[0]["choices"][0]["delta"]["role"] == "assistant"
+        content = "".join(
+            ev["choices"][0]["delta"].get("content", "")
+            for ev in events
+            if ev["choices"]
+        )
+        assert content == "Price is €5"
+        assert events[-2]["choices"][0]["finish_reason"] == "stop"
+        assert events[-1]["choices"] == []
+        assert events[-1]["usage"]["total_tokens"] > 0
+
+        # Second streaming request: reasoning + tool_call delta
+        s2, _, b2 = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-4B",
+                "messages": [{"role": "user", "content": "Where am I?"}],
+                "stream": True,
+                "enable_thinking": True,
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {"name": "bash", "parameters": {"type": "object"}},
+                    }
+                ],
+            },
+        )
+        assert s2 == 200
+        l2 = [
+            line
+            for line in b2.decode("utf-8").splitlines()
+            if line.startswith("data: ")
+        ]
+        ev2 = [json.loads(line[len("data: ") :]) for line in l2[:-1]]
+        reasoning = "".join(
+            ev["choices"][0]["delta"].get("reasoning_content", "")
+            for ev in ev2
+            if ev["choices"]
+        )
+        tool_deltas = [
+            tc
+            for ev in ev2
+            if ev["choices"]
+            for tc in ev["choices"][0]["delta"].get("tool_calls", [])
+        ]
+        assert reasoning == "Thinking..."
+        assert len(tool_deltas) == 1
+        assert tool_deltas[0]["index"] == 0
+        assert tool_deltas[0]["function"]["name"] == "bash"
+        assert ev2[-1]["choices"][0]["finish_reason"] == "tool_calls"
+
+        # Checkpoint mode preserves KV cache across turns
+        assert fake.cleared_kv == []
+        assert fake.runs[0]["has_checkpoint"] is True
+        assert fake.runs[1]["has_checkpoint"] is True
+
+        s3, _, _ = await asgi_request(app, "POST", "/v1/kv_cache/clear")
+        assert s3 == 200
+        assert fake.cleared_kv == [0]
+
+    run_with_engine(engine, scenario)
+
+
+def test_runtime_template_tools_prompt_cache_and_error():
+    fake = MockStreamingRKLLMLib(responses=[[b"ok"]])
+    cfg = ServerConfig(
+        model_path="/models/custom.rkllm",
+        model_name="custom",
+        chat_template="runtime",
+        prompt_cache_path="/tmp/prefix.cache",
+    )
+    engine = RKLLMServerEngine(cfg, rkllm_lib=fake)
+
+    async def scenario(app):
+        status, _, _ = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "custom",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {"name": "ping", "parameters": {"type": "object"}},
+                    }
+                ],
+            },
+        )
+        assert status == 200
+        # Prompt cache loaded at init + re-armed before request
+        assert len(fake.loaded_caches) == 2
+        # Runtime function tools set and then reset to []
+        assert len(fake.function_tools) == 2
+        assert b"ping" in fake.function_tools[0][1]
+        assert fake.function_tools[1][1] == b"[]"
+
+    run_with_engine(engine, scenario)
+
+    # Error propagation -> OpenAI 500 JSON error
+    err_fake = MockStreamingRKLLMLib(error_on_run=True)
+    err_engine = RKLLMServerEngine(
+        ServerConfig(
+            model_path="/models/Qwen3.5-4B.rkllm", model_name="Qwen/Qwen3.5-4B"
+        ),
+        rkllm_lib=err_fake,
+    )
+
+    async def err_scenario(app):
+        status, _, body = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-4B",
+                "messages": [{"role": "user", "content": "Boom"}],
+            },
+        )
+        assert status == 500
+        err_json = json.loads(body)
+        assert err_json["error"]["type"] == "server_error"
+        assert err_json["error"]["code"] == 500
+
+    run_with_engine(err_engine, err_scenario)
+
+
+def test_completions_endpoint_and_stop_sequence():
+    fake = MockStreamingRKLLMLib(
+        responses=[[b"def add(a, b):\n    return a + b\nEND", b"\nmore stuff"]]
+    )
+    cfg = ServerConfig(
+        model_path="/models/Qwen3.5-4B.rkllm",
+        model_name="Qwen/Qwen3.5-4B",
+    )
+    engine = RKLLMServerEngine(cfg, rkllm_lib=fake)
+
+    async def scenario(app):
+        status, _, body = await asgi_request(
+            app,
+            "POST",
+            "/v1/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-4B",
+                "prompt": "Write add:",
+                "stop": ["\nEND"],
+            },
+        )
+        assert status == 200
+        data = json.loads(body)
+        assert data["object"] == "text_completion"
+        assert data["choices"][0]["text"] == "def add(a, b):\n    return a + b"
+        assert data["choices"][0]["finish_reason"] == "stop"
+        assert fake.aborted >= 1
+
+    run_with_engine(engine, scenario)
+
+
+def test_fifo_queuing_serializes_concurrent_requests():
+    fake = MockStreamingRKLLMLib(
+        responses=[[b"resp-1"], [b"resp-2"], [b"resp-3"]],
+        chunk_delay=0.05,
+    )
+    cfg = ServerConfig(
+        model_path="/models/Qwen3.5-9B.rkllm",
+        model_name="Qwen/Qwen3.5-9B",
+    )
+    engine = RKLLMServerEngine(cfg, rkllm_lib=fake)
+
+    async def scenario(app):
+        async def call(label: str, stream: bool):
+            status, _, body = await asgi_request(
+                app,
+                "POST",
+                "/v1/chat/completions",
+                json_body={
+                    "model": "Qwen/Qwen3.5-9B",
+                    "messages": [{"role": "user", "content": label}],
+                    "stream": stream,
+                },
+            )
+            assert status == 200
+            if stream:
+                return body.decode("utf-8")
+            return json.loads(body)["choices"][0]["message"]["content"]
+
+        t1 = asyncio.create_task(call("REQ-1", False))
+        await asyncio.sleep(0.01)
+        t2 = asyncio.create_task(call("REQ-2", True))
+        await asyncio.sleep(0.01)
+        t3 = asyncio.create_task(call("REQ-3", False))
+        return await asyncio.gather(t1, t2, t3)
+
+    r1, r2, r3 = run_with_engine(engine, scenario)
+    assert r1 == "resp-1"
+    assert "resp-2" in r2
+    assert r3 == "resp-3"
+    assert fake.max_concurrent_runs == 1
+    assert "REQ-1" in fake._run_order[0]
+    assert "REQ-2" in fake._run_order[1]
+    assert "REQ-3" in fake._run_order[2]
+
+
+def test_stream_cancellation_aborts_npu_before_releasing_lock():
+    fake = MockStreamingRKLLMLib(
+        responses=[[b"a", b"b", b"c", b"d", b"e", b"f"], [b"after-cancel"]],
+        chunk_delay=0.04,
+    )
+    cfg = ServerConfig(
+        model_path="/models/Qwen3.5-9B.rkllm",
+        model_name="Qwen/Qwen3.5-9B",
+    )
+    engine = RKLLMServerEngine(cfg, rkllm_lib=fake)
+
+    async def scenario(app):
+        t1 = asyncio.create_task(
+            asgi_request(
+                app,
+                "POST",
+                "/v1/chat/completions",
+                json_body={
+                    "model": "Qwen/Qwen3.5-9B",
+                    "messages": [{"role": "user", "content": "slow stream"}],
+                    "stream": True,
+                },
+            )
+        )
+        await asyncio.sleep(0.05)
+        t1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t1
+
+        # Next request must run cleanly without colliding on the NPU
+        status, _, body = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-9B",
+                "messages": [{"role": "user", "content": "next"}],
+            },
+        )
+        assert status == 200
+        assert json.loads(body)["choices"][0]["message"]["content"] == "after-cancel"
+
+    run_with_engine(engine, scenario)
+    assert fake.aborted >= 1
+    assert fake.max_concurrent_runs == 1
+
+
+def test_serve_cli_help_does_not_require_librkllmrt():
+    runner = CliRunner()
+    res = runner.invoke(cli, ["serve", "--help"])
+    assert res.exit_code == 0
+    assert "--host" in res.output
+    assert "--port" in res.output
+    assert "--chat-template" in res.output
+    assert "--checkpoint" in res.output
+    assert "--max-context-len" in res.output
+    assert "--api-key" in res.output

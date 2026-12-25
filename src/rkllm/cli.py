@@ -312,5 +312,179 @@ def repl(
     print("Done.")
 
 
+def derive_model_name(model: str, model_path: str, is_local: bool) -> str:
+    if not is_local:
+        return model
+    return Path(model_path).stem
+
+
+@cli.command(name="serve", no_args_is_help=True)
+def serve(
+    model: Annotated[
+        str,
+        typer.Argument(
+            help="Local path to a .rkllm file or a Hugging Face repository ID."
+        ),
+    ],
+    model_file: Annotated[
+        str | None,
+        typer.Option(
+            help="Specific .rkllm filename when loading from a Hugging Face repo."
+        ),
+    ] = None,
+    model_name: Annotated[
+        str | None,
+        typer.Option(
+            help="Model ID advertised by /v1/models (defaults to repo ID or filename stem)."
+        ),
+    ] = None,
+    host: Annotated[
+        str,
+        typer.Option(
+            help="Interface to bind (use 127.0.0.1 with Tailscale Serve or 0.0.0.0 for direct LAN/Tailnet access)."
+        ),
+    ] = "127.0.0.1",
+    port: Annotated[
+        int,
+        typer.Option(help="TCP port to listen on."),
+    ] = 8080,
+    chat_template: Annotated[
+        str,
+        typer.Option(help="Prompt template: auto, chatml, gemma4, hf, or runtime."),
+    ] = "auto",
+    tokenizer: Annotated[
+        str | None,
+        typer.Option(
+            help="Optional Hugging Face repo ID or local directory for AutoTokenizer.apply_chat_template."
+        ),
+    ] = None,
+    max_context_len: Annotated[
+        int,
+        typer.Option(
+            help="Runtime KV context length limit (RKLLM v2.0.0 dynamic setting)."
+        ),
+    ] = 8192,
+    max_new_tokens: Annotated[
+        int,
+        typer.Option(help="Default max new tokens (-1 uses up to max_context_len)."),
+    ] = -1,
+    top_k: Annotated[int, typer.Option(help="Default Top-K sampling parameter.")] = 1,
+    top_p: Annotated[
+        float, typer.Option(help="Default Top-P nucleus sampling parameter.")
+    ] = 0.9,
+    temperature: Annotated[
+        float, typer.Option(help="Default sampling temperature.")
+    ] = 0.8,
+    repeat_penalty: Annotated[
+        float, typer.Option(help="Default repetition penalty.")
+    ] = 1.1,
+    cpu_order: Annotated[
+        str | None,
+        typer.Option(
+            help="Comma-separated logical CPU IDs in worker order (e.g. '4,5,6,7' on RK3588)."
+        ),
+    ] = None,
+    embed_flash: Annotated[
+        bool,
+        typer.Option(
+            "--embed-flash/--no-embed-flash",
+            help="Query word embedding vectors from flash storage instead of RAM.",
+        ),
+    ] = True,
+    thinking: Annotated[
+        bool,
+        typer.Option(
+            "--thinking/--no-thinking",
+            help="Default thinking mode for models that support it (can be overridden per request).",
+        ),
+    ] = False,
+    checkpoint: Annotated[
+        bool,
+        typer.Option(
+            "--checkpoint/--no-checkpoint",
+            help="Enable v2.0.0 in-memory prefix checkpointing (recommended for Qwen3.5 / linear-attention models).",
+        ),
+    ] = False,
+    checkpoint_interval: Annotated[
+        int,
+        typer.Option(help="Token interval for prefix checkpoints (multiple of 128)."),
+    ] = 128,
+    checkpoint_max_count: Annotated[
+        int,
+        typer.Option(help="Maximum number of in-memory prefix checkpoints to keep."),
+    ] = 2,
+    lora_model_path: Annotated[
+        str | None,
+        typer.Option(help="Optional path to a LoRA adapter file."),
+    ] = None,
+    prompt_cache_path: Annotated[
+        str | None,
+        typer.Option(help="Optional path to a saved prompt cache file to reuse."),
+    ] = None,
+    api_key: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_API_KEY",
+            help="Optional Bearer API key required on /v1/* endpoints.",
+        ),
+    ] = None,
+    perf: Annotated[
+        bool,
+        typer.Option(
+            "--perf/--no-perf",
+            help="Log prefill/generation speed and memory stats to stderr after each request.",
+        ),
+    ] = False,
+    log_level: Annotated[
+        str,
+        typer.Option(help="Uvicorn log level (critical, error, warning, info, debug)."),
+    ] = "info",
+):
+    from rkllm.chat import resolve_chat_template
+    from rkllm.server import create_app
+    from rkllm.server import RKLLMServerEngine
+    from rkllm.server import ServerConfig
+    import uvicorn
+
+    enabled_cpus_order = parse_cpu_order(cpu_order)
+    model_path, is_local = resolve_model_path(model, model_file=model_file)
+    advertised_name = model_name or derive_model_name(model, model_path, is_local)
+
+    try:
+        resolve_chat_template(
+            chat_template,
+            advertised_name,
+            has_hf_tokenizer=(tokenizer is not None),
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+    config = ServerConfig(
+        model_path=model_path,
+        model_name=advertised_name,
+        chat_template=chat_template,
+        tokenizer=tokenizer,
+        max_context_len=max_context_len,
+        max_new_tokens=max_new_tokens,
+        top_k=top_k,
+        top_p=top_p,
+        temperature=temperature,
+        repeat_penalty=repeat_penalty,
+        embed_flash=1 if embed_flash else 0,
+        enabled_cpus_order=enabled_cpus_order,
+        enable_thinking=thinking,
+        checkpoint=checkpoint,
+        checkpoint_interval=checkpoint_interval,
+        checkpoint_max_count=checkpoint_max_count,
+        lora_model_path=lora_model_path,
+        prompt_cache_path=prompt_cache_path,
+        api_key=api_key,
+        show_perf=perf,
+    )
+    engine = RKLLMServerEngine(config)
+    app = create_app(engine)
+    uvicorn.run(app, host=host, port=port, log_level=log_level)
+
+
 def main():
     cli()

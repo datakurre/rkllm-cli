@@ -1,0 +1,694 @@
+from dataclasses import dataclass
+from dataclasses import field
+from typing import Any
+import json
+import re
+import uuid
+
+SUPPORTED_CHAT_TEMPLATES = ("auto", "chatml", "gemma4", "hf", "runtime")
+
+_THINK_OPEN_TAGS = (
+    "<think>",
+    "<|thought|>",
+    "<|channel>thought\n",
+    "<|channel>thought",
+)
+_THINK_CLOSE_TAGS = ("</think>", "</|thought|>", "<channel|>")
+_TOOL_OPEN_TAG = "<tool_call>"
+_TOOL_CLOSE_TAGS = ("</tool_call>", "</tool>")
+
+_XML_FUNC_RE = re.compile(r"<function(?:=|\s+name=[\"'])([^>\"']+)[\"']?\s*>")
+_XML_PARAM_RE = re.compile(r"<parameter=([^>]+)>([\s\S]*?)</parameter>")
+
+
+def is_gemma4_model(name: str) -> bool:
+    lower = name.lower()
+    return "gemma-4" in lower or "gemma4" in lower or "gemma_4" in lower
+
+
+def is_qwen3_model(name: str) -> bool:
+    lower = name.lower()
+    return "qwen3" in lower or "qwen-3" in lower or "qwen_3" in lower
+
+
+def is_qwen3_asr_model(name: str) -> bool:
+    lower = name.lower()
+    return "qwen3-asr" in lower or "qwen3_asr" in lower or "qwen3asr" in lower
+
+
+def resolve_chat_template(
+    requested: str,
+    model_name: str,
+    *,
+    has_hf_tokenizer: bool = False,
+) -> str:
+    req = (requested or "auto").strip().lower()
+    if req not in SUPPORTED_CHAT_TEMPLATES:
+        raise ValueError(
+            f"Unsupported chat template '{requested}'. "
+            f"Expected one of: {', '.join(SUPPORTED_CHAT_TEMPLATES)}."
+        )
+    if req != "auto":
+        return req
+    if has_hf_tokenizer:
+        return "hf"
+    if is_gemma4_model(model_name):
+        return "gemma4"
+    if "qwen" in model_name.lower() and not is_qwen3_asr_model(model_name):
+        return "chatml"
+    return "runtime"
+
+
+def extract_message_text(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                if part:
+                    parts.append(part)
+            elif isinstance(part, dict):
+                part_type = part.get("type", "")
+                if part_type in ("text", "input_text", "output_text"):
+                    text = part.get("text")
+                    if isinstance(text, str) and text:
+                        parts.append(text)
+        return "\n".join(parts)
+    return str(content)
+
+
+def format_assistant_tool_calls(tool_calls: list[dict[str, Any]] | None) -> str:
+    if not tool_calls:
+        return ""
+    blocks: list[str] = []
+    for call in tool_calls:
+        fn = call.get("function") if isinstance(call, dict) else None
+        if not isinstance(fn, dict):
+            continue
+        name = fn.get("name", "")
+        raw_args = fn.get("arguments", {})
+        if isinstance(raw_args, str):
+            try:
+                parsed_args = json.loads(raw_args) if raw_args.strip() else {}
+            except json.JSONDecodeError:
+                parsed_args = raw_args
+        else:
+            parsed_args = raw_args if raw_args is not None else {}
+        payload = json.dumps(
+            {"name": name, "arguments": parsed_args}, ensure_ascii=False
+        )
+        blocks.append(f"<tool_call>\n{payload}\n</tool_call>")
+    return "\n".join(blocks)
+
+
+def build_tools_system_instructions(
+    tools: list[dict[str, Any]],
+    tool_choice: Any = None,
+) -> str:
+    if not tools:
+        return ""
+    lines = [
+        "# Tools",
+        "",
+        "You may call one or more functions to assist with the user query.",
+        "",
+        "You are provided with function signatures within <tools></tools> XML tags:",
+        "<tools>",
+    ]
+    for tool in tools:
+        fn = tool.get("function") if isinstance(tool, dict) else None
+        if isinstance(fn, dict):
+            lines.append(json.dumps(fn, ensure_ascii=False))
+        else:
+            lines.append(json.dumps(tool, ensure_ascii=False))
+    lines.extend(
+        [
+            "</tools>",
+            "",
+            "For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:",
+            "<tool_call>",
+            '{"name": <function-name>, "arguments": <args-json-object>}',
+            "</tool_call>",
+            "Do not wrap tool calls in Markdown code fences.",
+        ]
+    )
+    if tool_choice == "required":
+        lines.append(
+            "You MUST invoke at least one of the provided tools in your response."
+        )
+    elif isinstance(tool_choice, dict):
+        fn = tool_choice.get("function")
+        if isinstance(fn, dict) and fn.get("name"):
+            lines.append(f"You MUST invoke the tool '{fn['name']}' in your response.")
+    return "\n".join(lines)
+
+
+def build_response_format_instructions(response_format: dict[str, Any] | None) -> str:
+    if not isinstance(response_format, dict):
+        return ""
+    rf_type = response_format.get("type", "text")
+    if rf_type == "json_object":
+        return (
+            "Return a single valid JSON object and nothing else. "
+            "Do not use Markdown fences or extra commentary."
+        )
+    if rf_type == "json_schema":
+        schema_obj = response_format.get("json_schema") or {}
+        schema = schema_obj.get("schema", schema_obj)
+        return (
+            "Return exactly one JSON value and nothing else. "
+            "Do not use Markdown fences or commentary. "
+            "The JSON value must conform to this JSON Schema:\n"
+            f"{json.dumps(schema, indent=2, ensure_ascii=False)}"
+        )
+    return ""
+
+
+def effective_tools_for_choice(
+    tools: list[dict[str, Any]] | None,
+    tool_choice: Any,
+) -> list[dict[str, Any]]:
+    if not tools or tool_choice == "none":
+        return []
+    if isinstance(tool_choice, dict) and tool_choice.get("type") == "function":
+        fn = tool_choice.get("function") or {}
+        target = fn.get("name")
+        if target:
+            filtered = [
+                t
+                for t in tools
+                if isinstance(t, dict)
+                and isinstance(t.get("function"), dict)
+                and t["function"].get("name") == target
+            ]
+            if filtered:
+                return filtered
+    return list(tools)
+
+
+@dataclass
+class PreparedPrompt:
+    prompt_or_tokens: str | list[int]
+    role: str = "user"
+    system_prompt: str = ""
+    runtime_tools_json: str | None = None
+    prefilled_thinking: bool = False
+
+
+def _combine_system_sections(*sections: str) -> str:
+    return "\n\n".join(s.strip() for s in sections if s and s.strip())
+
+
+def prepare_chat_prompt(
+    messages: list[dict[str, Any]],
+    *,
+    template: str,
+    model_name: str,
+    enable_thinking: bool = False,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: Any = None,
+    response_format: dict[str, Any] | None = None,
+    hf_tokenizer: Any = None,
+) -> PreparedPrompt:
+    active_tools = effective_tools_for_choice(tools, tool_choice)
+    tools_instructions = build_tools_system_instructions(active_tools, tool_choice)
+    format_instructions = build_response_format_instructions(response_format)
+
+    if template == "hf":
+        if hf_tokenizer is None:
+            raise ValueError(
+                "Chat template 'hf' requires a loaded Hugging Face tokenizer."
+            )
+        hf_messages = _normalize_messages_for_hf(
+            messages, format_instructions=format_instructions
+        )
+        kwargs: dict[str, Any] = {
+            "tokenize": True,
+            "add_generation_prompt": True,
+        }
+        if active_tools:
+            kwargs["tools"] = active_tools
+        try:
+            tokens = hf_tokenizer.apply_chat_template(
+                hf_messages, enable_thinking=enable_thinking, **kwargs
+            )
+        except TypeError:
+            kwargs.pop("tools", None)
+            if active_tools:
+                hf_messages = _prepend_system_instructions(
+                    hf_messages, tools_instructions
+                )
+            tokens = hf_tokenizer.apply_chat_template(hf_messages, **kwargs)
+        if not isinstance(tokens, list):
+            tokens = list(tokens)
+        return PreparedPrompt(prompt_or_tokens=tokens, role="user")
+
+    system_parts: list[str] = []
+    dialogue: list[dict[str, Any]] = []
+    for msg in messages:
+        role = msg.get("role", "user")
+        if role in ("system", "developer"):
+            text = extract_message_text(msg.get("content"))
+            if text:
+                system_parts.append(text)
+        else:
+            dialogue.append(msg)
+
+    system_prompt = _combine_system_sections(
+        "\n\n".join(system_parts),
+        tools_instructions if template != "runtime" else "",
+        format_instructions,
+    )
+
+    if template == "chatml":
+        out: list[str] = []
+        if system_prompt:
+            out.append(f"<|im_start|>system\n{system_prompt}<|im_end|>\n")
+        i = 0
+        while i < len(dialogue):
+            msg = dialogue[i]
+            role = msg.get("role", "user")
+            if role == "tool":
+                tool_chunks: list[str] = []
+                while i < len(dialogue) and dialogue[i].get("role") == "tool":
+                    t_content = extract_message_text(dialogue[i].get("content"))
+                    tool_chunks.append(
+                        f"<tool_response>\n{t_content}\n</tool_response>"
+                    )
+                    i += 1
+                joined_tools = "\n".join(tool_chunks)
+                out.append(f"<|im_start|>user\n{joined_tools}<|im_end|>\n")
+                continue
+            content = extract_message_text(msg.get("content"))
+            if role == "assistant":
+                tc_text = format_assistant_tool_calls(msg.get("tool_calls"))
+                if content and tc_text:
+                    content = f"{content}\n{tc_text}"
+                elif tc_text:
+                    content = tc_text
+            if content:
+                out.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+            i += 1
+        out.append("<|im_start|>assistant\n")
+        prefilled_thinking = False
+        if is_qwen3_model(model_name):
+            if enable_thinking:
+                out.append("<think>\n")
+                prefilled_thinking = True
+            else:
+                out.append("<think>\n\n</think>\n\n")
+        return PreparedPrompt(
+            prompt_or_tokens="".join(out),
+            role="user",
+            system_prompt=system_prompt,
+            prefilled_thinking=prefilled_thinking,
+        )
+
+    if template == "gemma4":
+        out = []
+        if enable_thinking or system_prompt:
+            think_marker = "<|think|>\n" if enable_thinking else ""
+            out.append(f"<|turn>system\n{think_marker}{system_prompt}<turn|>\n")
+        for msg in dialogue:
+            role = msg.get("role", "user")
+            content = extract_message_text(msg.get("content"))
+            if role == "assistant":
+                tc_text = format_assistant_tool_calls(msg.get("tool_calls"))
+                if content and tc_text:
+                    content = f"{content}\n{tc_text}"
+                elif tc_text:
+                    content = tc_text
+                gemma_role = "model"
+            elif role == "tool":
+                content = f"<tool_response>\n{content}\n</tool_response>"
+                gemma_role = "user"
+            else:
+                gemma_role = "user"
+            if content:
+                out.append(f"<|turn>{gemma_role}\n{content}<turn|>\n")
+        out.append("<|turn>model\n")
+        return PreparedPrompt(
+            prompt_or_tokens="".join(out),
+            role="user",
+            system_prompt=system_prompt,
+        )
+
+    # Fallback: "runtime" template (uses RKLLM built-in chat template & set_function_tools)
+    runtime_tools_json = (
+        json.dumps(active_tools, ensure_ascii=False) if active_tools else None
+    )
+    if len(dialogue) == 1 and dialogue[0].get("role") in ("user", "tool"):
+        prompt_text = extract_message_text(dialogue[0].get("content"))
+        input_role = dialogue[0].get("role", "user")
+    else:
+        lines: list[str] = []
+        for msg in dialogue:
+            role = msg.get("role", "user")
+            label = role.capitalize()
+            content = extract_message_text(msg.get("content"))
+            if role == "assistant":
+                tc_text = format_assistant_tool_calls(msg.get("tool_calls"))
+                if tc_text:
+                    content = f"{content}\n{tc_text}".strip()
+            if content:
+                lines.append(f"{label}: {content}")
+        prompt_text = "\n".join(lines)
+        input_role = (
+            "tool" if dialogue and dialogue[-1].get("role") == "tool" else "user"
+        )
+    if system_prompt and not runtime_tools_json:
+        prompt_text = f"System: {system_prompt}\n\n{prompt_text}"
+    return PreparedPrompt(
+        prompt_or_tokens=prompt_text,
+        role=input_role,
+        system_prompt=system_prompt,
+        runtime_tools_json=runtime_tools_json,
+    )
+
+
+def _normalize_messages_for_hf(
+    messages: list[dict[str, Any]],
+    *,
+    format_instructions: str = "",
+) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    for msg in messages:
+        role = msg.get("role", "user")
+        if role == "developer":
+            role = "system"
+        entry: dict[str, Any] = {
+            "role": role,
+            "content": extract_message_text(msg.get("content")),
+        }
+        if msg.get("tool_calls"):
+            entry["tool_calls"] = msg["tool_calls"]
+        if msg.get("tool_call_id"):
+            entry["tool_call_id"] = msg["tool_call_id"]
+        if msg.get("name"):
+            entry["name"] = msg["name"]
+        normalized.append(entry)
+    if format_instructions:
+        normalized = _prepend_system_instructions(normalized, format_instructions)
+    return normalized
+
+
+def _prepend_system_instructions(
+    messages: list[dict[str, Any]],
+    instructions: str,
+) -> list[dict[str, Any]]:
+    if not instructions:
+        return messages
+    updated = [dict(m) for m in messages]
+    if updated and updated[0].get("role") == "system":
+        existing = updated[0].get("content", "")
+        updated[0]["content"] = _combine_system_sections(existing, instructions)
+    else:
+        updated.insert(0, {"role": "system", "content": instructions})
+    return updated
+
+
+@dataclass
+class ParsedToolCall:
+    id: str
+    name: str
+    arguments: str
+
+    def to_openai_dict(self, index: int | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "id": self.id,
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "arguments": self.arguments,
+            },
+        }
+        if index is not None:
+            payload["index"] = index
+        return payload
+
+
+def _make_tool_call_id() -> str:
+    return f"call_{uuid.uuid4().hex[:24]}"
+
+
+def parse_single_tool_call(body: str) -> ParsedToolCall | None:
+    text = body.strip()
+    if not text:
+        return None
+    # Strip optional markdown code fences inside <tool_call>
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 2 and lines[-1].strip().startswith("```"):
+            text = "\n".join(lines[1:-1]).strip()
+
+    # 1. JSON tool call: {"name": "...", "arguments": {...}} or {"function": {...}}
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError:
+        obj = None
+    if isinstance(obj, dict):
+        fn = obj.get("function") if isinstance(obj.get("function"), dict) else obj
+        name = fn.get("name")
+        if isinstance(name, str) and name:
+            raw_args = fn.get("arguments", {})
+            if isinstance(raw_args, str):
+                stripped = raw_args.strip()
+                if not stripped:
+                    args_str = "{}"
+                else:
+                    try:
+                        args_str = json.dumps(json.loads(stripped), ensure_ascii=False)
+                    except json.JSONDecodeError:
+                        args_str = stripped
+            else:
+                args_str = json.dumps(
+                    raw_args if raw_args is not None else {}, ensure_ascii=False
+                )
+            return ParsedToolCall(
+                id=_make_tool_call_id(), name=name, arguments=args_str
+            )
+
+    # 2. XML tool call: <function=name><parameter=k>v</parameter></function>
+    fn_match = _XML_FUNC_RE.search(text)
+    if fn_match:
+        name = fn_match.group(1).strip()
+        args: dict[str, Any] = {}
+        for param_match in _XML_PARAM_RE.finditer(text):
+            key = param_match.group(1).strip()
+            raw_val = param_match.group(2).strip()
+            try:
+                args[key] = json.loads(raw_val)
+            except json.JSONDecodeError:
+                args[key] = raw_val
+        return ParsedToolCall(
+            id=_make_tool_call_id(),
+            name=name,
+            arguments=json.dumps(args, ensure_ascii=False),
+        )
+    return None
+
+
+@dataclass
+class StreamDelta:
+    content: str = ""
+    reasoning_content: str = ""
+    tool_calls: list[ParsedToolCall] = field(default_factory=list)
+    stopped: bool = False
+
+
+def _longest_prefix_suffix_len(text: str, candidates: tuple[str, ...]) -> int:
+    """Return length of longest suffix of `text` that is a strict prefix of any candidate."""
+    best = 0
+    for cand in candidates:
+        max_k = min(len(text), len(cand) - 1)
+        for k in range(max_k, best, -1):
+            if text.endswith(cand[:k]):
+                best = k
+                break
+    return best
+
+
+class OutputStreamParser:
+    """Incrementally separates reasoning blocks, tool calls, content, and stop sequences."""
+
+    def __init__(
+        self,
+        *,
+        prefilled_thinking: bool = False,
+        parse_tools: bool = True,
+        stop_sequences: list[str] | None = None,
+    ):
+        self.in_thinking = prefilled_thinking
+        self.in_tool_call = False
+        self.parse_tools = parse_tools
+        self.stop_sequences = [s for s in (stop_sequences or []) if s]
+        self._buf = ""
+        self._tool_buf = ""
+        self._stopped = False
+
+        self.full_content: list[str] = []
+        self.full_reasoning: list[str] = []
+        self.tool_calls: list[ParsedToolCall] = []
+
+    def feed(self, chunk: str) -> StreamDelta:
+        if self._stopped or not chunk:
+            return StreamDelta(stopped=self._stopped)
+        self._buf += chunk
+        return self._drain(final=False)
+
+    def finish(self) -> StreamDelta:
+        return self._drain(final=True)
+
+    def _drain(self, *, final: bool) -> StreamDelta:
+        delta = StreamDelta()
+        while self._buf:
+            # 1. Check stop sequences first (outside tool call buffering or anywhere)
+            if self.stop_sequences and not self._stopped:
+                stop_idx = None
+                for seq in self.stop_sequences:
+                    pos = self._buf.find(seq)
+                    if pos != -1 and (stop_idx is None or pos < stop_idx):
+                        stop_idx = pos
+                if stop_idx is not None:
+                    self._buf = self._buf[:stop_idx]
+                    self._stopped = True
+                    delta.stopped = True
+                    final = True
+                    if not self._buf:
+                        break
+
+            if self.in_tool_call:
+                close_pos, close_tag = self._find_first(self._buf, _TOOL_CLOSE_TAGS)
+                if close_pos is not None:
+                    self._tool_buf += self._buf[:close_pos]
+                    self._buf = self._buf[close_pos + len(close_tag) :]
+                    self.in_tool_call = False
+                    parsed = parse_single_tool_call(self._tool_buf)
+                    if parsed is not None:
+                        self.tool_calls.append(parsed)
+                        delta.tool_calls.append(parsed)
+                    else:
+                        # Unparseable block: fall back to emitting raw content
+                        raw = f"{_TOOL_OPEN_TAG}{self._tool_buf}{close_tag}"
+                        self.full_content.append(raw)
+                        delta.content += raw
+                    self._tool_buf = ""
+                    continue
+                if final:
+                    # Unterminated tool call at end of stream: try parsing or emit raw
+                    self._tool_buf += self._buf
+                    self._buf = ""
+                    self.in_tool_call = False
+                    parsed = parse_single_tool_call(self._tool_buf)
+                    if parsed is not None:
+                        self.tool_calls.append(parsed)
+                        delta.tool_calls.append(parsed)
+                    else:
+                        raw = f"{_TOOL_OPEN_TAG}{self._tool_buf}"
+                        self.full_content.append(raw)
+                        delta.content += raw
+                    self._tool_buf = ""
+                    break
+                hold = _longest_prefix_suffix_len(self._buf, _TOOL_CLOSE_TAGS)
+                emit_len = len(self._buf) - hold
+                if emit_len > 0:
+                    self._tool_buf += self._buf[:emit_len]
+                    self._buf = self._buf[emit_len:]
+                break
+
+            if self.in_thinking:
+                close_pos, close_tag = self._find_first(self._buf, _THINK_CLOSE_TAGS)
+                if close_pos is not None:
+                    part = self._buf[:close_pos]
+                    if part:
+                        self.full_reasoning.append(part)
+                        delta.reasoning_content += part
+                    self._buf = self._buf[close_pos + len(close_tag) :]
+                    # Strip leading newlines right after </think>
+                    self._buf = self._buf.lstrip("\r\n")
+                    self.in_thinking = False
+                    continue
+                if final:
+                    part = self._buf
+                    self._buf = ""
+                    if part:
+                        self.full_reasoning.append(part)
+                        delta.reasoning_content += part
+                    break
+                candidates = _THINK_CLOSE_TAGS + tuple(self.stop_sequences)
+                hold = _longest_prefix_suffix_len(self._buf, candidates)
+                emit_len = len(self._buf) - hold
+                if emit_len > 0:
+                    part = self._buf[:emit_len]
+                    self.full_reasoning.append(part)
+                    delta.reasoning_content += part
+                    self._buf = self._buf[emit_len:]
+                break
+
+            # Normal content mode: watch for <think> or <tool_call>
+            watch_tags = _THINK_OPEN_TAGS + (
+                (_TOOL_OPEN_TAG,) if self.parse_tools else ()
+            )
+            tag_pos, matched_tag = self._find_first(self._buf, watch_tags)
+            if tag_pos is not None:
+                before = self._buf[:tag_pos]
+                if before:
+                    self.full_content.append(before)
+                    delta.content += before
+                self._buf = self._buf[tag_pos + len(matched_tag) :]
+                if matched_tag == _TOOL_OPEN_TAG:
+                    self.in_tool_call = True
+                    self._tool_buf = ""
+                else:
+                    self.in_thinking = True
+                continue
+
+            if final:
+                part = self._buf
+                self._buf = ""
+                if part:
+                    self.full_content.append(part)
+                    delta.content += part
+                break
+
+            candidates = watch_tags + tuple(self.stop_sequences)
+            hold = _longest_prefix_suffix_len(self._buf, candidates)
+            emit_len = len(self._buf) - hold
+            if emit_len > 0:
+                part = self._buf[:emit_len]
+                self.full_content.append(part)
+                delta.content += part
+                self._buf = self._buf[emit_len:]
+            break
+
+        return delta
+
+    @staticmethod
+    def _find_first(text: str, tags: tuple[str, ...]) -> tuple[int | None, str]:
+        best_pos: int | None = None
+        best_tag = ""
+        for tag in tags:
+            pos = text.find(tag)
+            if pos != -1 and (
+                best_pos is None
+                or pos < best_pos
+                or (pos == best_pos and len(tag) > len(best_tag))
+            ):
+                best_pos = pos
+                best_tag = tag
+        return best_pos, best_tag
+
+    @property
+    def content_text(self) -> str:
+        return (
+            "".join(self.full_content).strip()
+            if self.tool_calls
+            else "".join(self.full_content)
+        )
+
+    @property
+    def reasoning_text(self) -> str:
+        return "".join(self.full_reasoning).strip()

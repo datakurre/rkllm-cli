@@ -1,0 +1,257 @@
+# rkllm-cli
+
+CLI and OpenAI-compatible HTTP server for Rockchip RKLLM Runtime v2.0.0 (`aarch64-linux`, e.g. RK3588 / Jolla Mind2).
+
+## Commands
+
+### Interactive REPL
+
+```bash
+rkllm repl ./Qwen3.5-9B-w4a8.rkllm \
+  --max-context-len 8192 \
+  --cpu-order 4,5,6,7 \
+  --perf
+```
+
+Or directly via Nix on `aarch64-linux`:
+
+```bash
+nix run github:datakurre/rkllm-cli -- repl ./Qwen3.5-9B-w4a8.rkllm --max-context-len 8192
+```
+
+### OpenAI-Compatible Server (`rkllm serve`)
+
+Serves `/v1/models`, `/v1/chat/completions` (streaming SSE, reasoning, tool calling), `/v1/completions`, `/v1/kv_cache/clear`, and `/health` behind a strict single-worker FIFO queue so concurrent client requests never collide on the RK3588 NPU.
+
+```bash
+rkllm serve ./Qwen3.5-9B-w4a8.rkllm \
+  --model-name Qwen/Qwen3.5-9B \
+  --host 127.0.0.1 \
+  --port 8080 \
+  --max-context-len 16384 \
+  --cpu-order 4,5,6,7 \
+  --checkpoint \
+  --perf
+```
+
+Key options:
+- `--chat-template auto|chatml|gemma4|hf|runtime` — auto-detects ChatML (Qwen2.5/3/3.5), Gemma 4, Hugging Face (`--tokenizer`), or RKLLM runtime default.
+- `--checkpoint / --no-checkpoint` — enables RKLLM v2.0.0 in-memory prefix checkpointing (recommended for Qwen3.5 / linear-attention models). When disabled, the KV cache is cleared between independent requests.
+- `--thinking / --no-thinking` — default thinking mode (can be overridden per request via `enable_thinking` or `chat_template_kwargs.enable_thinking`).
+- `--api-key` (or `RKLLM_API_KEY`) — optional Bearer token required on `/v1/*`.
+
+---
+
+## Running on Tailscale (e.g. Jolla Mind2)
+
+The recommended setup keeps `rkllm serve` bound to loopback (`127.0.0.1`) and uses **Tailscale Serve** for automatic HTTPS and MagicDNS access restricted strictly to your tailnet.
+
+### 1. Start `rkllm serve` on the RK3588 host
+
+On your Mind2 / RK3588 device:
+
+```bash
+rkllm serve ./Qwen3.5-9B-w4a8.rkllm \
+  --model-name Qwen/Qwen3.5-9B \
+  --host 127.0.0.1 \
+  --port 8080 \
+  --max-context-len 16384 \
+  --cpu-order 4,5,6,7 \
+  --checkpoint \
+  --perf
+```
+
+Verify locally:
+
+```bash
+curl http://127.0.0.1:8080/health
+curl http://127.0.0.1:8080/v1/models
+```
+
+### 2. Expose with Tailscale Serve (HTTPS, recommended)
+
+Enable HTTPS certificates for your tailnet in the Tailscale admin console if not already enabled, then run on the RK3588 host:
+
+```bash
+tailscale serve --bg 8080
+tailscale serve status
+```
+
+`tailscale serve status` prints your tailnet HTTPS URL (for example `https://mind2.<your-tailnet>.ts.net`).
+
+Verify from another machine on the same tailnet:
+
+```bash
+curl https://mind2.<your-tailnet>.ts.net/health
+curl https://mind2.<your-tailnet>.ts.net/v1/models
+```
+
+To test a chat completion over the tailnet:
+
+```bash
+curl https://mind2.<your-tailnet>.ts.net/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Qwen/Qwen3.5-9B",
+    "messages": [{"role": "user", "content": "Hello from tailnet!"}]
+  }'
+```
+
+To stop publishing via Tailscale Serve later:
+
+```bash
+tailscale serve --https=443 off
+```
+
+#### Plain HTTP alternative (without Tailscale Serve)
+
+If you prefer binding directly to the Tailscale interface without HTTPS certificates:
+
+```bash
+rkllm serve ./Qwen3.5-9B-w4a8.rkllm \
+  --model-name Qwen/Qwen3.5-9B \
+  --host "$(tailscale ip -4)" \
+  --port 8080 \
+  --max-context-len 16384 \
+  --cpu-order 4,5,6,7 \
+  --checkpoint
+```
+
+Clients then connect to `http://<MIND2_TAILSCALE_IP>:8080/v1`.
+
+### 3. Optional: Run as a systemd service
+
+To keep `rkllm serve` running in the background across reboots (adjust paths and `User` as needed):
+
+```ini
+# /etc/systemd/system/rkllm-serve.service
+[Unit]
+Description=RKLLM OpenAI-Compatible Server
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=defaultuser
+WorkingDirectory=/home/defaultuser/models
+Environment=RKLLM_LOG_LEVEL=1
+# Optional: require Bearer authentication on /v1/*
+# Environment=RKLLM_API_KEY=your-secret-token
+ExecStart=/usr/local/bin/rkllm serve /home/defaultuser/models/Qwen3.5-9B-w4a8.rkllm \
+  --model-name Qwen/Qwen3.5-9B \
+  --host 127.0.0.1 \
+  --port 8080 \
+  --max-context-len 16384 \
+  --cpu-order 4,5,6,7 \
+  --checkpoint \
+  --perf
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Enable and start it:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now rkllm-serve
+sudo journalctl -u rkllm-serve -f
+```
+
+### 4. Connecting Clients over Tailscale
+
+If you did not pass `--api-key` / `RKLLM_API_KEY`, use a placeholder API key such as `-` in clients that require a non-empty key field.
+
+#### Pi Coding Agent (`~/.pi/agent/models.json`)
+
+Register your Mind2 / RK3588 server as a custom `openai-completions` provider in `~/.pi/agent/models.json`:
+
+```json
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "mind2": {
+      "baseUrl": "https://mind2.<your-tailnet>.ts.net/v1",
+      "api": "openai-completions",
+      "apiKey": "-",
+      "compat": {
+        "supportsStore": false,
+        "supportsDeveloperRole": false,
+        "supportsUsageInStreaming": true,
+        "maxTokensField": "max_tokens",
+        "thinkingFormat": "qwen-chat-template"
+      },
+      "models": [
+        {
+          "id": "Qwen/Qwen3.5-9B",
+          "name": "Qwen3.5 9B (Mind2 NPU)",
+          "reasoning": true,
+          "input": ["text"],
+          "contextWindow": 16384,
+          "maxTokens": 4096
+        }
+      ]
+    }
+  }
+}
+```
+
+Notes for Pi:
+- **`apiKey`**: Use `"-"` when `rkllm serve` is running without `--api-key`, or `"$RKLLM_API_KEY"` (env var reference) if you enabled `--api-key` / `RKLLM_API_KEY`.
+- **`thinkingFormat: "qwen-chat-template"`**: Lets Pi's thinking-level toggle (`Shift+Tab` / `--thinking`) dynamically switch `chat_template_kwargs.enable_thinking` per request without restarting `rkllm serve`. (If you omit `thinkingFormat`, `rkllm serve` also maps OpenAI `reasoning_effort`.)
+- **`contextWindow`**: Match `--max-context-len` passed to `rkllm serve` so Pi triggers auto-compaction before hitting the NPU runtime context limit.
+
+Launch Pi with the Mind2 model:
+
+```bash
+pi --provider mind2 --model Qwen/Qwen3.5-9B
+```
+
+Or switch interactively inside a running Pi session with `/model`, or set it as your default in `~/.pi/agent/settings.json`:
+
+```json
+{
+  "$schema": "https://pi.dev/schemas/settings.schema.json",
+  "defaultProvider": "mind2",
+  "defaultModel": "Qwen/Qwen3.5-9B",
+  "defaultThinkingLevel": "off"
+}
+```
+
+#### OpenCode (`~/.config/opencode/opencode.json`)
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "mind2": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Jolla Mind2 (RKLLM)",
+      "options": {
+        "baseURL": "https://mind2.<your-tailnet>.ts.net/v1",
+        "apiKey": "-"
+      },
+      "models": {
+        "Qwen/Qwen3.5-9B": {
+          "name": "Qwen3.5 9B (RK3588 NPU)",
+          "limit": {
+            "context": 16384,
+            "output": 4096
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+#### Mobile & Web Clients (Maid, ChatterUI, Chatbox, Open WebUI)
+
+1. Connect your phone/device to the same Tailscale tailnet.
+2. Add a custom **OpenAI-Compatible** provider:
+   - **Base URL:** `https://mind2.<your-tailnet>.ts.net/v1` (omit `/v1` if the client appends it automatically)
+   - **API Key:** `-` (or your `RKLLM_API_KEY`)
+   - **Model ID:** `Qwen/Qwen3.5-9B` (must match `/v1/models`)
+3. Because RK3588 prompt prefill on long contexts can take several seconds and concurrent requests are queued FIFO on the NPU, configure a generous HTTP timeout (180–300s) if your client exposes one.
