@@ -341,6 +341,12 @@ def test_prepare_chatml_qwen3_thinking_and_tools():
         "<|im_start|>system\nYou are a coding assistant." in p_no_think.prompt_or_tokens
     )
     assert "<tools>" in p_no_think.prompt_or_tokens
+    # Qwen3.5 uses its native XML-parameter tool format
+    assert "<function=example_function_name>" in p_no_think.prompt_or_tokens
+    assert (
+        "<function=read_file>\n<parameter=path>\nmain.py\n</parameter>"
+        in p_no_think.prompt_or_tokens
+    )
     assert "MUST invoke at least one" in p_no_think.prompt_or_tokens
     assert p_no_think.prompt_or_tokens.count("<|im_start|>user\n<tool_response>") == 1
     assert p_no_think.prompt_or_tokens.count("<tool_response>") == 2
@@ -441,6 +447,48 @@ def test_stream_parser_chunked_thinking_tools_and_stop():
     out += stop_parser.finish().content
     assert stopped
     assert out == "Hello world "
+
+
+def test_tool_call_parser_repairs_missing_brace_and_preserves_xml_indentation():
+    # Exact truncated-brace JSON emitted by Qwen3.5-9B W4A8
+    missing_brace = (
+        "Let me explore:\n"
+        "<tool_call>\n"
+        '{"name":  "bash",  "arguments":  {"command":  "find /workspace/ -type f -o -name \\"*.json\\" | head -20"}\n'
+        "</tool_call>"
+    )
+    parser = OutputStreamParser(parse_tools=True)
+    parser.feed(missing_brace)
+    parser.finish()
+    assert len(parser.tool_calls) == 1
+    assert parser.tool_calls[0].name == "bash"
+    assert json.loads(parser.tool_calls[0].arguments) == {
+        "command": 'find /workspace/ -type f -o -name "*.json" | head -20'
+    }
+
+    # Native Qwen3.5 XML format preserves leading indentation for write/edit tools
+    xml_code = (
+        "<tool_call>\n"
+        "<function=write>\n"
+        "<parameter=path>\n"
+        "app.py\n"
+        "</parameter>\n"
+        "<parameter=content>\n"
+        "    def indented():\n"
+        "        return True\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>"
+    )
+    xml_parser = OutputStreamParser(parse_tools=True)
+    xml_parser.feed(xml_code)
+    xml_parser.finish()
+    assert len(xml_parser.tool_calls) == 1
+    assert xml_parser.tool_calls[0].name == "write"
+    assert json.loads(xml_parser.tool_calls[0].arguments) == {
+        "path": "app.py",
+        "content": "    def indented():\n        return True",
+    }
 
 
 # --- FastAPI OpenAI server integration tests ---

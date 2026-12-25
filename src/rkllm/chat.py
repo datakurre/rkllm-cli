@@ -31,6 +31,11 @@ def is_qwen3_model(name: str) -> bool:
     return "qwen3" in lower or "qwen-3" in lower or "qwen_3" in lower
 
 
+def is_qwen3_5_model(name: str) -> bool:
+    lower = name.lower()
+    return "qwen3.5" in lower or "qwen3_5" in lower or "qwen3-5" in lower
+
+
 def is_qwen3_asr_model(name: str) -> bool:
     lower = name.lower()
     return "qwen3-asr" in lower or "qwen3_asr" in lower or "qwen3asr" in lower
@@ -80,7 +85,11 @@ def extract_message_text(content: Any) -> str:
     return str(content)
 
 
-def format_assistant_tool_calls(tool_calls: list[dict[str, Any]] | None) -> str:
+def format_assistant_tool_calls(
+    tool_calls: list[dict[str, Any]] | None,
+    *,
+    xml_format: bool = False,
+) -> str:
     if not tool_calls:
         return ""
     blocks: list[str] = []
@@ -97,44 +106,83 @@ def format_assistant_tool_calls(tool_calls: list[dict[str, Any]] | None) -> str:
                 parsed_args = raw_args
         else:
             parsed_args = raw_args if raw_args is not None else {}
-        payload = json.dumps(
-            {"name": name, "arguments": parsed_args}, ensure_ascii=False
-        )
-        blocks.append(f"<tool_call>\n{payload}\n</tool_call>")
+        if xml_format and isinstance(parsed_args, dict):
+            lines = ["<tool_call>", f"<function={name}>"]
+            for key, val in parsed_args.items():
+                val_str = (
+                    val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
+                )
+                lines.append(f"<parameter={key}>\n{val_str}\n</parameter>")
+            lines.extend(["</function>", "</tool_call>"])
+            blocks.append("\n".join(lines))
+        else:
+            payload = json.dumps(
+                {"name": name, "arguments": parsed_args}, ensure_ascii=False
+            )
+            blocks.append(f"<tool_call>\n{payload}\n</tool_call>")
     return "\n".join(blocks)
 
 
 def build_tools_system_instructions(
     tools: list[dict[str, Any]],
     tool_choice: Any = None,
+    *,
+    xml_format: bool = False,
 ) -> str:
     if not tools:
         return ""
-    lines = [
-        "# Tools",
-        "",
-        "You may call one or more functions to assist with the user query.",
-        "",
-        "You are provided with function signatures within <tools></tools> XML tags:",
-        "<tools>",
-    ]
+    if xml_format:
+        lines = [
+            "# Tools",
+            "",
+            "You have access to the following functions:",
+            "",
+            "<tools>",
+        ]
+    else:
+        lines = [
+            "# Tools",
+            "",
+            "You may call one or more functions to assist with the user query.",
+            "",
+            "You are provided with function signatures within <tools></tools> XML tags:",
+            "<tools>",
+        ]
     for tool in tools:
         fn = tool.get("function") if isinstance(tool, dict) else None
         if isinstance(fn, dict):
             lines.append(json.dumps(fn, ensure_ascii=False))
         else:
             lines.append(json.dumps(tool, ensure_ascii=False))
-    lines.extend(
-        [
-            "</tools>",
-            "",
-            "For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:",
-            "<tool_call>",
-            '{"name": <function-name>, "arguments": <args-json-object>}',
-            "</tool_call>",
-            "Do not wrap tool calls in Markdown code fences.",
-        ]
-    )
+    if xml_format:
+        lines.extend(
+            [
+                "</tools>",
+                "",
+                "If you choose to call a function ONLY reply in the following format with NO suffix:",
+                "",
+                "<tool_call>",
+                "<function=example_function_name>",
+                "<parameter=example_parameter_1>",
+                "value_1",
+                "</parameter>",
+                "</function>",
+                "</tool_call>",
+                "Do not wrap tool calls in Markdown code fences.",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "</tools>",
+                "",
+                "For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:",
+                "<tool_call>",
+                '{"name": <function-name>, "arguments": <args-json-object>}',
+                "</tool_call>",
+                "Do not wrap tool calls in Markdown code fences.",
+            ]
+        )
     if tool_choice == "required":
         lines.append(
             "You MUST invoke at least one of the provided tools in your response."
@@ -214,7 +262,10 @@ def prepare_chat_prompt(
     hf_tokenizer: Any = None,
 ) -> PreparedPrompt:
     active_tools = effective_tools_for_choice(tools, tool_choice)
-    tools_instructions = build_tools_system_instructions(active_tools, tool_choice)
+    use_xml_tools = template == "chatml" and is_qwen3_5_model(model_name)
+    tools_instructions = build_tools_system_instructions(
+        active_tools, tool_choice, xml_format=use_xml_tools
+    )
     format_instructions = build_response_format_instructions(response_format)
 
     if template == "hf":
@@ -284,7 +335,9 @@ def prepare_chat_prompt(
                 continue
             content = extract_message_text(msg.get("content"))
             if role == "assistant":
-                tc_text = format_assistant_tool_calls(msg.get("tool_calls"))
+                tc_text = format_assistant_tool_calls(
+                    msg.get("tool_calls"), xml_format=use_xml_tools
+                )
                 if content and tc_text:
                     content = f"{content}\n{tc_text}"
                 elif tc_text:
@@ -316,7 +369,9 @@ def prepare_chat_prompt(
             role = msg.get("role", "user")
             content = extract_message_text(msg.get("content"))
             if role == "assistant":
-                tc_text = format_assistant_tool_calls(msg.get("tool_calls"))
+                tc_text = format_assistant_tool_calls(
+                    msg.get("tool_calls"), xml_format=use_xml_tools
+                )
                 if content and tc_text:
                     content = f"{content}\n{tc_text}"
                 elif tc_text:
@@ -434,6 +489,88 @@ def _make_tool_call_id() -> str:
     return f"call_{uuid.uuid4().hex[:24]}"
 
 
+def _repair_json_brackets(text: str) -> str:
+    """Repair common quantized-model JSON glitches (trailing commas, missing/extra closing braces)."""
+    cleaned = re.sub(r",\s*([}\]])", r"\1", text.strip())
+    stack: list[str] = []
+    out: list[str] = []
+    in_string = False
+    escaped = False
+    for ch in cleaned:
+        if in_string:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+        elif ch == "{":
+            stack.append("}")
+            out.append(ch)
+        elif ch == "[":
+            stack.append("]")
+            out.append(ch)
+        elif ch in ("}", "]"):
+            if stack and stack[-1] == ch:
+                stack.pop()
+                out.append(ch)
+            # Drop stray unmatched closing brackets
+        else:
+            out.append(ch)
+    if in_string:
+        out.append('"')
+    while stack:
+        out.append(stack.pop())
+    return "".join(out)
+
+
+def _load_json_object_lenient(text: str) -> dict[str, Any] | None:
+    for candidate in (text, _repair_json_brackets(text)):
+        try:
+            obj = json.loads(candidate, strict=False)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+def _strip_single_boundary_newline(value: str) -> str:
+    if value.startswith("\r\n"):
+        value = value[2:]
+    elif value.startswith("\n"):
+        value = value[1:]
+    if value.endswith("\r\n"):
+        value = value[:-2]
+    elif value.endswith("\n"):
+        value = value[:-1]
+    return value
+
+
+def _parse_xml_param_value(raw_val: str) -> Any:
+    value = _strip_single_boundary_newline(raw_val)
+    stripped = value.strip()
+    if stripped in ("true", "false", "null"):
+        return json.loads(stripped)
+    if stripped and (
+        stripped[0] in ("{", "[")
+        or (
+            stripped[0] in "-0123456789"
+            and re.fullmatch(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?", stripped)
+        )
+    ):
+        try:
+            return json.loads(stripped)
+        except json.JSONDecodeError:
+            return value
+    return value
+
+
 def parse_single_tool_call(body: str) -> ParsedToolCall | None:
     text = body.strip()
     if not text:
@@ -445,10 +582,7 @@ def parse_single_tool_call(body: str) -> ParsedToolCall | None:
             text = "\n".join(lines[1:-1]).strip()
 
     # 1. JSON tool call: {"name": "...", "arguments": {...}} or {"function": {...}}
-    try:
-        obj = json.loads(text)
-    except json.JSONDecodeError:
-        obj = None
+    obj = _load_json_object_lenient(text)
     if isinstance(obj, dict):
         fn = obj.get("function") if isinstance(obj.get("function"), dict) else obj
         name = fn.get("name")
@@ -459,10 +593,12 @@ def parse_single_tool_call(body: str) -> ParsedToolCall | None:
                 if not stripped:
                     args_str = "{}"
                 else:
-                    try:
-                        args_str = json.dumps(json.loads(stripped), ensure_ascii=False)
-                    except json.JSONDecodeError:
-                        args_str = stripped
+                    repaired = _load_json_object_lenient(stripped)
+                    args_str = (
+                        json.dumps(repaired, ensure_ascii=False)
+                        if repaired is not None
+                        else stripped
+                    )
             else:
                 args_str = json.dumps(
                     raw_args if raw_args is not None else {}, ensure_ascii=False
@@ -478,11 +614,7 @@ def parse_single_tool_call(body: str) -> ParsedToolCall | None:
         args: dict[str, Any] = {}
         for param_match in _XML_PARAM_RE.finditer(text):
             key = param_match.group(1).strip()
-            raw_val = param_match.group(2).strip()
-            try:
-                args[key] = json.loads(raw_val)
-            except json.JSONDecodeError:
-                args[key] = raw_val
+            args[key] = _parse_xml_param_value(param_match.group(2))
         return ParsedToolCall(
             id=_make_tool_call_id(),
             name=name,
