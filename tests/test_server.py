@@ -312,6 +312,7 @@ def test_prepare_chatml_qwen3_thinking_and_tools():
         {
             "role": "assistant",
             "content": None,
+            "reasoning_content": "Let me inspect main.py first.",
             "tool_calls": [
                 {
                     "id": "call_1",
@@ -337,11 +338,16 @@ def test_prepare_chatml_qwen3_thinking_and_tools():
     )
     assert isinstance(p_no_think.prompt_or_tokens, str)
     assert not p_no_think.prefilled_thinking
-    assert (
-        "<|im_start|>system\nYou are a coding assistant." in p_no_think.prompt_or_tokens
-    )
+    # Qwen3.5 official template places # Tools + <IMPORTANT> before the system prompt
+    assert p_no_think.prompt_or_tokens.startswith("<|im_start|>system\n# Tools\n")
+    assert "You are a coding assistant." in p_no_think.prompt_or_tokens
     assert "<tools>" in p_no_think.prompt_or_tokens
-    # Qwen3.5 uses its native XML-parameter tool format
+    assert "<IMPORTANT>" in p_no_think.prompt_or_tokens
+    assert '"type": "function"' in p_no_think.prompt_or_tokens
+    assert (
+        "<think>\nLet me inspect main.py first.\n</think>"
+        in p_no_think.prompt_or_tokens
+    )
     assert "<function=example_function_name>" in p_no_think.prompt_or_tokens
     assert (
         "<function=read_file>\n<parameter=path>\nmain.py\n</parameter>"

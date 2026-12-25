@@ -139,22 +139,8 @@ def build_tools_system_instructions(
             "",
             "<tools>",
         ]
-    else:
-        lines = [
-            "# Tools",
-            "",
-            "You may call one or more functions to assist with the user query.",
-            "",
-            "You are provided with function signatures within <tools></tools> XML tags:",
-            "<tools>",
-        ]
-    for tool in tools:
-        fn = tool.get("function") if isinstance(tool, dict) else None
-        if isinstance(fn, dict):
-            lines.append(json.dumps(fn, ensure_ascii=False))
-        else:
+        for tool in tools:
             lines.append(json.dumps(tool, ensure_ascii=False))
-    if xml_format:
         lines.extend(
             [
                 "</tools>",
@@ -166,12 +152,38 @@ def build_tools_system_instructions(
                 "<parameter=example_parameter_1>",
                 "value_1",
                 "</parameter>",
+                "<parameter=example_parameter_2>",
+                "This is the value for the second parameter",
+                "that can span",
+                "multiple lines",
+                "</parameter>",
                 "</function>",
                 "</tool_call>",
-                "Do not wrap tool calls in Markdown code fences.",
+                "",
+                "<IMPORTANT>",
+                "Reminder:",
+                "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags",
+                "- Required parameters MUST be specified",
+                "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after",
+                "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls",
+                "</IMPORTANT>",
             ]
         )
     else:
+        lines = [
+            "# Tools",
+            "",
+            "You may call one or more functions to assist with the user query.",
+            "",
+            "You are provided with function signatures within <tools></tools> XML tags:",
+            "<tools>",
+        ]
+        for tool in tools:
+            fn = tool.get("function") if isinstance(tool, dict) else None
+            if isinstance(fn, dict):
+                lines.append(json.dumps(fn, ensure_ascii=False))
+            else:
+                lines.append(json.dumps(tool, ensure_ascii=False))
         lines.extend(
             [
                 "</tools>",
@@ -308,16 +320,30 @@ def prepare_chat_prompt(
         else:
             dialogue.append(msg)
 
-    system_prompt = _combine_system_sections(
-        "\n\n".join(system_parts),
-        tools_instructions if template != "runtime" else "",
-        format_instructions,
-    )
+    if use_xml_tools and template != "runtime":
+        # Qwen3.5's official chat_template.jinja places # Tools + <IMPORTANT>
+        # BEFORE the user system prompt so large agent prompts do not bury it.
+        system_prompt = _combine_system_sections(
+            tools_instructions,
+            "\n\n".join(system_parts),
+            format_instructions,
+        )
+    else:
+        system_prompt = _combine_system_sections(
+            "\n\n".join(system_parts),
+            tools_instructions if template != "runtime" else "",
+            format_instructions,
+        )
 
     if template == "chatml":
         out: list[str] = []
         if system_prompt:
             out.append(f"<|im_start|>system\n{system_prompt}<|im_end|>\n")
+        last_user_idx = -1
+        for idx in range(len(dialogue) - 1, -1, -1):
+            if dialogue[idx].get("role") == "user":
+                last_user_idx = idx
+                break
         i = 0
         while i < len(dialogue):
             msg = dialogue[i]
@@ -338,10 +364,29 @@ def prepare_chat_prompt(
                 tc_text = format_assistant_tool_calls(
                     msg.get("tool_calls"), xml_format=use_xml_tools
                 )
+                reasoning = msg.get("reasoning_content")
+                if (
+                    use_xml_tools
+                    and i > last_user_idx
+                    and isinstance(reasoning, str)
+                    and reasoning.strip()
+                ):
+                    prefix = f"<think>\n{reasoning.strip()}\n</think>\n\n"
+                else:
+                    prefix = ""
+                sep = "\n\n" if use_xml_tools else "\n"
                 if content and tc_text:
-                    content = f"{content}\n{tc_text}"
+                    body = f"{prefix}{content}{sep}{tc_text}"
                 elif tc_text:
-                    content = tc_text
+                    body = f"{prefix}{tc_text}"
+                elif content:
+                    body = f"{prefix}{content}"
+                else:
+                    body = prefix.strip()
+                if body:
+                    out.append(f"<|im_start|>assistant\n{body}<|im_end|>\n")
+                i += 1
+                continue
             if content:
                 out.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
             i += 1
