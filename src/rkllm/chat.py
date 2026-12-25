@@ -5,6 +5,7 @@ import json
 import re
 import uuid
 
+
 SUPPORTED_CHAT_TEMPLATES = ("auto", "chatml", "gemma4", "hf", "runtime")
 
 _THINK_OPEN_TAGS = (
@@ -42,14 +43,28 @@ def is_gemma4_model(name: str) -> bool:
     return "gemma-4" in lower or "gemma4" in lower or "gemma_4" in lower
 
 
+def is_ornith_model(name: str) -> bool:
+    return "ornith" in name.lower()
+
+
 def is_qwen3_model(name: str) -> bool:
     lower = name.lower()
-    return "qwen3" in lower or "qwen-3" in lower or "qwen_3" in lower
+    return (
+        "qwen3" in lower
+        or "qwen-3" in lower
+        or "qwen_3" in lower
+        or is_ornith_model(name)
+    )
 
 
 def is_qwen3_5_model(name: str) -> bool:
     lower = name.lower()
-    return "qwen3.5" in lower or "qwen3_5" in lower or "qwen3-5" in lower
+    return (
+        "qwen3.5" in lower
+        or "qwen3_5" in lower
+        or "qwen3-5" in lower
+        or is_ornith_model(name)
+    )
 
 
 def is_qwen3_asr_model(name: str) -> bool:
@@ -75,7 +90,9 @@ def resolve_chat_template(
         return "hf"
     if is_gemma4_model(model_name):
         return "gemma4"
-    if "qwen" in model_name.lower() and not is_qwen3_asr_model(model_name):
+    if (
+        "qwen" in model_name.lower() and not is_qwen3_asr_model(model_name)
+    ) or is_ornith_model(model_name):
         return "chatml"
     return "runtime"
 

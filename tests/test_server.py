@@ -333,6 +333,7 @@ def run_with_engine(engine: RKLLMServerEngine, coro_fn):
 
 def test_resolve_chat_template():
     assert resolve_chat_template("auto", "Qwen/Qwen3.5-9B") == "chatml"
+    assert resolve_chat_template("auto", "ornith-ai/Ornith-1.5-9B") == "chatml"
     assert resolve_chat_template("auto", "google/gemma-4-12B-it") == "gemma4"
     assert resolve_chat_template("auto", "custom-model", has_hf_tokenizer=True) == "hf"
     assert resolve_chat_template("auto", "llama-3-8b") == "runtime"
@@ -448,6 +449,33 @@ def test_prepare_chatml_qwen3_thinking_and_tools():
     )
     assert "<think>\nChecking file.\n</think>\n\n<tool_call>" in p_ws.prompt_or_tokens
     assert "</think>\n\n\n" not in p_ws.prompt_or_tokens
+
+    # Ornith-1.5-9B (Qwen3.5-derived) uses ChatML, XML tool calls before system prompt,
+    # <think> prefill/suppression, and preserves multi-turn reasoning_content
+    p_ornith = prepare_chat_prompt(
+        ws_messages,
+        template="chatml",
+        model_name="ornith-ai/Ornith-1.5-9B",
+        enable_thinking=True,
+        tools=tools,
+    )
+    assert p_ornith.prefilled_thinking is True
+    assert "<function=read_file>" in p_ornith.prompt_or_tokens
+    assert (
+        "<think>\nChecking file.\n</think>\n\n<tool_call>" in p_ornith.prompt_or_tokens
+    )
+    assert p_ornith.prompt_or_tokens.endswith("<|im_start|>assistant\n<think>\n")
+
+    p_ornith_nothink = prepare_chat_prompt(
+        [{"role": "user", "content": "ping"}],
+        template="chatml",
+        model_name="ornith-ai/Ornith-1.5-9B",
+        enable_thinking=False,
+    )
+    assert p_ornith_nothink.prefilled_thinking is False
+    assert p_ornith_nothink.prompt_or_tokens.endswith(
+        "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    )
 
 
 def test_prepare_gemma4_and_hf_templates():

@@ -16,7 +16,7 @@ The following RK3588 LLM (`.rkllm`) and matching vision encoder (`.rknn`) files 
 | `Qwen/Qwen3.5-9B` | `Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm` | `Qwen3.5-9B-vision-rk3588.rknn` |
 | `Qwen/Qwen3.5-4B` | `Qwen3.5-4B-rk3588-w8a8-opt-1-hybrid-ratio-0.0.rkllm` | `Qwen3.5-4B-vision-rk3588.rknn` |
 
-Start the OpenAI-compatible server with a single model (LLM + vision). All three models use the ChatML template and hybrid linear attention, so `--chat-template chatml` and `--checkpoint` prefix reuse are recommended (`--chat-template chatml` is required for `ornith-ai/Ornith-1.5-9B`; omit `--vision-model` for text-only serving, or pass `--no-vision-keep-loaded` to load the `.rknn` encoder on demand and save RAM):
+Start the OpenAI-compatible server with a single model (LLM + vision). All three models use the ChatML template, Qwen3.5 XML tool calling, and hybrid linear attention, so `--chat-template chatml` (auto-detected) and `--checkpoint` prefix reuse are recommended (omit `--vision-model` for text-only serving, or pass `--no-vision-keep-loaded` to load the `.rknn` encoder on demand and save RAM):
 
 ```bash
 # Ornith-1.5-9B (default)
@@ -140,6 +140,7 @@ max_context_len = 16384
 cpu_order = "4,5,6,7"
 chat_template = "chatml"
 checkpoint = true
+presence_penalty = 1.5     # recommended for Ornith-1.5 / Qwen3.5 to prevent thinking & repetition loops
 vision_core_num = 3
 vision_keep_loaded = true  # set to false to load .rknn on demand and save RAM
 
@@ -431,6 +432,7 @@ Add your Mind2 / RK3588 server as a custom OpenAI-compatible provider in `~/.con
           "capabilities": {
             "tools": true,
             "temperature": true,
+            "reasoning": true,
             "input": ["text", "image"],
             "output": ["text"]
           },
@@ -444,6 +446,7 @@ Add your Mind2 / RK3588 server as a custom OpenAI-compatible provider in `~/.con
           "capabilities": {
             "tools": true,
             "temperature": true,
+            "reasoning": true,
             "input": ["text", "image"],
             "output": ["text"]
           },
@@ -457,6 +460,7 @@ Add your Mind2 / RK3588 server as a custom OpenAI-compatible provider in `~/.con
           "capabilities": {
             "tools": true,
             "temperature": true,
+            "reasoning": true,
             "input": ["text", "image"],
             "output": ["text"]
           },
