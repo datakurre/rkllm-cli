@@ -12,9 +12,9 @@ The following RK3588 LLM (`.rkllm`) and matching vision encoder (`.rknn`) files 
 
 | Server model ID | LLM model file (`.rkllm`) | Vision encoder file (`.rknn`) |
 | --- | --- | --- |
-| `ornith-ai/Ornith-1.5-9B` *(default)* | `Ornith-1.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm` | `Ornith-1.5-9B_vision_rk3588.rknn` |
-| `Qwen/Qwen3.5-9B` | `Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm` | `Qwen3.5-9B_vision_rk3588.rknn` |
-| `Qwen/Qwen3.5-4B` | `Qwen3.5-4B-rk3588-w8a8-opt-1-hybrid-ratio-0.0.rkllm` | `Qwen3.5-4B_vision_rk3588.rknn` |
+| `ornith-ai/Ornith-1.5-9B` *(default)* | `Ornith-1.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm` | `Ornith-1.5-9B-vision-rk3588.rknn` |
+| `Qwen/Qwen3.5-9B` | `Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm` | `Qwen3.5-9B-vision-rk3588.rknn` |
+| `Qwen/Qwen3.5-4B` | `Qwen3.5-4B-rk3588-w8a8-opt-1-hybrid-ratio-0.0.rkllm` | `Qwen3.5-4B-vision-rk3588.rknn` |
 
 Start the OpenAI-compatible server with a single model (LLM + vision). All three models use the ChatML template and hybrid linear attention, so `--chat-template chatml` and `--checkpoint` prefix reuse are recommended (`--chat-template chatml` is required for `ornith-ai/Ornith-1.5-9B`; omit `--vision-model` for text-only serving, or pass `--no-vision-keep-loaded` to load the `.rknn` encoder on demand and save RAM):
 
@@ -22,7 +22,7 @@ Start the OpenAI-compatible server with a single model (LLM + vision). All three
 # Ornith-1.5-9B (default)
 rkllm serve ./Ornith-1.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
   --model-name ornith-ai/Ornith-1.5-9B \
-  --vision-model ./Ornith-1.5-9B_vision_rk3588.rknn \
+  --vision-model ./Ornith-1.5-9B-vision-rk3588.rknn \
   --host 0.0.0.0 \
   --port 8080 \
   --max-context-len 16384 \
@@ -34,7 +34,7 @@ rkllm serve ./Ornith-1.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
 # Qwen3.5-9B
 rkllm serve ./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
   --model-name Qwen/Qwen3.5-9B \
-  --vision-model ./Qwen3.5-9B_vision_rk3588.rknn \
+  --vision-model ./Qwen3.5-9B-vision-rk3588.rknn \
   --host 0.0.0.0 \
   --port 8080 \
   --max-context-len 16384 \
@@ -46,7 +46,7 @@ rkllm serve ./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
 # Qwen3.5-4B
 rkllm serve ./Qwen3.5-4B-rk3588-w8a8-opt-1-hybrid-ratio-0.0.rkllm \
   --model-name Qwen/Qwen3.5-4B \
-  --vision-model ./Qwen3.5-4B_vision_rk3588.rknn \
+  --vision-model ./Qwen3.5-4B-vision-rk3588.rknn \
   --host 0.0.0.0 \
   --port 8080 \
   --max-context-len 16384 \
@@ -88,7 +88,7 @@ Serves `/v1/models`, `/v1/chat/completions` (streaming SSE, reasoning, tool call
 ```bash
 rkllm serve ./Ornith-1.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
   --model-name ornith-ai/Ornith-1.5-9B \
-  --vision-model ./Ornith-1.5-9B_vision_rk3588.rknn \
+  --vision-model ./Ornith-1.5-9B-vision-rk3588.rknn \
   --host 127.0.0.1 \
   --port 8080 \
   --max-context-len 16384 \
@@ -103,7 +103,7 @@ Or via Nix on `aarch64-linux`:
 ```bash
 nix run github:datakurre/rkllm-cli -- serve ./Ornith-1.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
   --model-name ornith-ai/Ornith-1.5-9B \
-  --vision-model ./Ornith-1.5-9B_vision_rk3588.rknn \
+  --vision-model ./Ornith-1.5-9B-vision-rk3588.rknn \
   --max-context-len 16384 \
   --cpu-order 4,5,6,7 \
   --chat-template chatml \
@@ -145,15 +145,15 @@ vision_keep_loaded = true  # set to false to load .rknn on demand and save RAM
 
 [models."ornith-ai/Ornith-1.5-9B"]
 model = "./Ornith-1.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm"
-vision_model = "./Ornith-1.5-9B_vision_rk3588.rknn"
+vision_model = "./Ornith-1.5-9B-vision-rk3588.rknn"
 
 [models."Qwen/Qwen3.5-9B"]
 model = "./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm"
-vision_model = "./Qwen3.5-9B_vision_rk3588.rknn"
+vision_model = "./Qwen3.5-9B-vision-rk3588.rknn"
 
 [models."Qwen/Qwen3.5-4B"]
 model = "./Qwen3.5-4B-rk3588-w8a8-opt-1-hybrid-ratio-0.0.rkllm"
-vision_model = "./Qwen3.5-4B_vision_rk3588.rknn"
+vision_model = "./Qwen3.5-4B-vision-rk3588.rknn"
 EOF
 ```
 
@@ -214,7 +214,7 @@ Or run a single model directly without a config file:
 ```bash
 rkllm serve ./Ornith-1.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
   --model-name ornith-ai/Ornith-1.5-9B \
-  --vision-model ./Ornith-1.5-9B_vision_rk3588.rknn \
+  --vision-model ./Ornith-1.5-9B-vision-rk3588.rknn \
   --host 127.0.0.1 \
   --port 8080 \
   --max-context-len 16384 \
