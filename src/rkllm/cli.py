@@ -501,5 +501,39 @@ def serve(
     uvicorn.run(app, host=host, port=port, log_level=log_level)
 
 
+@cli.command(name="top")
+def top(
+    interval: Annotated[
+        float,
+        typer.Option(
+            "-n",
+            "--interval",
+            help="Refresh interval in seconds.",
+        ),
+    ] = 1.0,
+    url: Annotated[
+        str | None,
+        typer.Option(
+            help="RKLLM server /health URL to poll (pass empty string to disable).",
+        ),
+    ] = "http://127.0.0.1:8080/health",
+    once: Annotated[
+        bool,
+        typer.Option(
+            "--once",
+            help="Print a single snapshot and exit.",
+        ),
+    ] = False,
+):
+    """Live auto-refreshing dashboard for Mind2 / RK3588 RAM, NPU, thermals, and RKLLM status."""
+    from rkllm.monitor import run_monitor
+
+    run_monitor(
+        interval=interval,
+        health_url=url if (url and url.strip()) else None,
+        once=once,
+    )
+
+
 def main():
     cli()

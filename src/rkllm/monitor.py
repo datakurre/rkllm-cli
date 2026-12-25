@@ -1,0 +1,504 @@
+from dataclasses import dataclass
+from dataclasses import field
+from pathlib import Path
+from typing import Any
+import json
+import os
+import socket
+import sys
+import time
+import urllib.request
+
+
+@dataclass
+class MemoryInfo:
+    total_kb: int = 0
+    available_kb: int = 0
+    swap_total_kb: int = 0
+    swap_free_kb: int = 0
+
+    @property
+    def used_kb(self) -> int:
+        return max(0, self.total_kb - self.available_kb)
+
+    @property
+    def swap_used_kb(self) -> int:
+        return max(0, self.swap_total_kb - self.swap_free_kb)
+
+
+@dataclass
+class NpuInfo:
+    version: str | None = None
+    core_loads: list[tuple[str, int]] = field(default_factory=list)
+    load_permission_denied: bool = False
+    cur_freq_hz: int | None = None
+    max_freq_hz: int | None = None
+    governor: str | None = None
+
+
+@dataclass
+class ProcessInfo:
+    pid: int
+    cmdline: str
+    rss_kb: int = 0
+    hwm_kb: int = 0
+    swap_kb: int = 0
+    threads: int = 0
+
+
+@dataclass
+class Snapshot:
+    hostname: str
+    timestamp: str
+    uptime_s: float
+    load_avg: tuple[float, float, float]
+    memory: MemoryInfo
+    cpu_percent: float | None
+    npu: NpuInfo
+    thermals: list[tuple[str, float]]
+    processes: list[ProcessInfo]
+    server_health: dict[str, Any] | None
+
+
+def _read_text(path: Path) -> tuple[str | None, bool]:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip(), False
+    except PermissionError:
+        return None, True
+    except OSError:
+        return None, False
+
+
+def parse_meminfo(text: str) -> MemoryInfo:
+    vals: dict[str, int] = {}
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        key, rest = line.split(":", 1)
+        parts = rest.strip().split()
+        if parts and parts[0].isdigit():
+            vals[key.strip()] = int(parts[0])
+    total = vals.get("MemTotal", 0)
+    available = vals.get(
+        "MemAvailable",
+        vals.get("MemFree", 0) + vals.get("Buffers", 0) + vals.get("Cached", 0),
+    )
+    return MemoryInfo(
+        total_kb=total,
+        available_kb=available,
+        swap_total_kb=vals.get("SwapTotal", 0),
+        swap_free_kb=vals.get("SwapFree", 0),
+    )
+
+
+def parse_npu_load(text: str) -> list[tuple[str, int]]:
+    # Format: "NPU load:  Core0:  85%, Core1:  84%, Core2:  86%,"
+    # or single-core: "NPU load:  12%"
+    cleaned = text.strip()
+    if ":" in cleaned and cleaned.lower().startswith("npu load"):
+        cleaned = cleaned.split(":", 1)[1].strip()
+    cores: list[tuple[str, int]] = []
+    for part in cleaned.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        if ":" in item:
+            name, pct_str = item.split(":", 1)
+            digits = pct_str.strip().rstrip("%").strip()
+            if digits.isdigit():
+                cores.append((name.strip(), int(digits)))
+        else:
+            digits = item.rstrip("%").strip()
+            if digits.isdigit():
+                cores.append(("NPU", int(digits)))
+    return cores
+
+
+def parse_proc_status(text: str) -> tuple[int, int, int, int]:
+    rss = hwm = swap = threads = 0
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        key, rest = line.split(":", 1)
+        parts = rest.strip().split()
+        if not parts or not parts[0].isdigit():
+            continue
+        val = int(parts[0])
+        if key == "VmRSS":
+            rss = val
+        elif key == "VmHWM":
+            hwm = val
+        elif key == "VmSwap":
+            swap = val
+        elif key == "Threads":
+            threads = val
+    return rss, hwm, swap, threads
+
+
+def read_cpu_totals(proc_root: Path = Path("/proc")) -> tuple[int, int] | None:
+    text, _ = _read_text(proc_root / "stat")
+    if not text:
+        return None
+    for line in text.splitlines():
+        if line.startswith("cpu "):
+            fields = [int(x) for x in line.split()[1:] if x.isdigit()]
+            if len(fields) >= 4:
+                idle = fields[3] + (fields[4] if len(fields) > 4 else 0)
+                total = sum(fields)
+                return total, idle
+    return None
+
+
+def read_npu_info(sys_root: Path = Path("/sys")) -> NpuInfo:
+    info = NpuInfo()
+    debug_npu = sys_root / "kernel" / "debug" / "rknpu"
+
+    ver_text, _ = _read_text(debug_npu / "version")
+    if ver_text:
+        info.version = ver_text
+
+    load_text, denied = _read_text(debug_npu / "load")
+    if denied:
+        info.load_permission_denied = True
+    elif load_text:
+        info.core_loads = parse_npu_load(load_text)
+
+    devfreq_dir = sys_root / "class" / "devfreq"
+    npu_devfreq: Path | None = None
+    if devfreq_dir.is_dir():
+        for entry in sorted(devfreq_dir.iterdir()):
+            if "npu" in entry.name.lower():
+                npu_devfreq = entry
+                break
+    if npu_devfreq is not None:
+        cur, _ = _read_text(npu_devfreq / "cur_freq")
+        if cur and cur.isdigit():
+            info.cur_freq_hz = int(cur)
+        mx, _ = _read_text(npu_devfreq / "max_freq")
+        if mx and mx.isdigit():
+            info.max_freq_hz = int(mx)
+        gov, _ = _read_text(npu_devfreq / "governor")
+        if gov:
+            info.governor = gov
+    return info
+
+
+def read_thermals(sys_root: Path = Path("/sys")) -> list[tuple[str, float]]:
+    thermal_dir = sys_root / "class" / "thermal"
+    if not thermal_dir.is_dir():
+        return []
+    zones: list[tuple[str, float]] = []
+    for entry in sorted(thermal_dir.glob("thermal_zone*")):
+        ztype, _ = _read_text(entry / "type")
+        ztemp, _ = _read_text(entry / "temp")
+        if ztype and ztemp:
+            try:
+                zones.append((ztype, int(ztemp) / 1000.0))
+            except ValueError:
+                pass
+    return zones
+
+
+def read_rkllm_processes(
+    proc_root: Path = Path("/proc"),
+    *,
+    exclude_pid: int | None = None,
+) -> list[ProcessInfo]:
+    if exclude_pid is None:
+        exclude_pid = os.getpid()
+    found: list[ProcessInfo] = []
+    if not proc_root.is_dir():
+        return found
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == exclude_pid:
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        argv = [
+            part.decode("utf-8", errors="replace")
+            for part in raw.split(b"\x00")
+            if part
+        ]
+        if not argv:
+            continue
+        exe = Path(argv[0]).name.lower()
+        if exe in ("sh", "bash", "zsh", "fish", "dash", "watch"):
+            continue
+        joined = " ".join(argv)
+        lower = joined.lower()
+        if "rkllm" not in lower:
+            continue
+        # Skip other rkllm top/monitor dashboards
+        if any(tok == "top" for tok in argv[1:4]):
+            continue
+        status_text, _ = _read_text(entry / "status")
+        rss, hwm, swap, threads = (
+            parse_proc_status(status_text) if status_text else (0, 0, 0, 0)
+        )
+        found.append(
+            ProcessInfo(
+                pid=pid,
+                cmdline=joined,
+                rss_kb=rss,
+                hwm_kb=hwm,
+                swap_kb=swap,
+                threads=threads,
+            )
+        )
+    found.sort(key=lambda p: p.rss_kb, reverse=True)
+    return found
+
+
+def fetch_server_health(
+    url: str | None, timeout: float = 0.35
+) -> dict[str, Any] | None:
+    if not url:
+        return None
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            if resp.status == 200:
+                return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+    return None
+
+
+def collect_snapshot(
+    *,
+    prev_cpu: tuple[int, int] | None = None,
+    health_url: str | None = "http://127.0.0.1:8080/health",
+    proc_root: Path = Path("/proc"),
+    sys_root: Path = Path("/sys"),
+) -> tuple[Snapshot, tuple[int, int] | None]:
+    mem_text, _ = _read_text(proc_root / "meminfo")
+    memory = parse_meminfo(mem_text) if mem_text else MemoryInfo()
+
+    uptime_text, _ = _read_text(proc_root / "uptime")
+    uptime_s = 0.0
+    if uptime_text:
+        try:
+            uptime_s = float(uptime_text.split()[0])
+        except ValueError:
+            uptime_s = 0.0
+
+    load_avg = (0.0, 0.0, 0.0)
+    load_text, _ = _read_text(proc_root / "loadavg")
+    if load_text:
+        parts = load_text.split()
+        if len(parts) >= 3:
+            try:
+                load_avg = (float(parts[0]), float(parts[1]), float(parts[2]))
+            except ValueError:
+                pass
+
+    cur_cpu = read_cpu_totals(proc_root)
+    cpu_pct: float | None = None
+    if prev_cpu is not None and cur_cpu is not None:
+        dt = cur_cpu[0] - prev_cpu[0]
+        di = cur_cpu[1] - prev_cpu[1]
+        if dt > 0:
+            cpu_pct = max(0.0, min(100.0, 100.0 * (dt - di) / dt))
+
+    snap = Snapshot(
+        hostname=socket.gethostname(),
+        timestamp=time.strftime("%H:%M:%S"),
+        uptime_s=uptime_s,
+        load_avg=load_avg,
+        memory=memory,
+        cpu_percent=cpu_pct,
+        npu=read_npu_info(sys_root),
+        thermals=read_thermals(sys_root),
+        processes=read_rkllm_processes(proc_root),
+        server_health=fetch_server_health(health_url),
+    )
+    return snap, cur_cpu
+
+
+def _bar(pct: float, width: int = 24, *, color: bool = True) -> str:
+    clamped = max(0.0, min(100.0, pct))
+    filled = int(round(clamped / 100.0 * width))
+    bar = "█" * filled + "░" * (width - filled)
+    if not color:
+        return f"[{bar}]"
+    if clamped >= 85.0:
+        code = "\033[31m"  # red
+    elif clamped >= 65.0:
+        code = "\033[33m"  # yellow
+    else:
+        code = "\033[32m"  # green
+    return f"{code}[{bar}]\033[0m"
+
+
+def _fmt_gb(kb: int) -> str:
+    return f"{kb / (1024 * 1024):.2f} GiB"
+
+
+def _fmt_uptime(seconds: float) -> str:
+    total = int(seconds)
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, _ = divmod(rem, 60)
+    if days > 0:
+        return f"{days}d {hours}h {mins}m"
+    if hours > 0:
+        return f"{hours}h {mins}m"
+    return f"{mins}m"
+
+
+def render_dashboard(
+    snap: Snapshot,
+    *,
+    interval: float = 1.0,
+    color: bool = True,
+) -> str:
+    bold = "\033[1m" if color else ""
+    dim = "\033[2m" if color else ""
+    cyan = "\033[36m" if color else ""
+    yellow = "\033[33m" if color else ""
+    reset = "\033[0m" if color else ""
+
+    lines: list[str] = []
+    lines.append(
+        f"{bold}{cyan}RKLLM Monitor{reset}  "
+        f"{snap.hostname}  |  {snap.timestamp}  |  "
+        f"up {_fmt_uptime(snap.uptime_s)}  |  "
+        f"load {snap.load_avg[0]:.2f} {snap.load_avg[1]:.2f} {snap.load_avg[2]:.2f}"
+    )
+    lines.append(f"{dim}{'─' * 72}{reset}")
+
+    # Memory & Swap
+    mem = snap.memory
+    mem_pct = (100.0 * mem.used_kb / mem.total_kb) if mem.total_kb > 0 else 0.0
+    lines.append(f"{bold}Memory{reset}")
+    lines.append(
+        f"  RAM   {_bar(mem_pct, color=color)} {mem_pct:5.1f}%  "
+        f"{_fmt_gb(mem.used_kb)} / {_fmt_gb(mem.total_kb)}  "
+        f"(avail {_fmt_gb(mem.available_kb)})"
+    )
+    if mem.swap_total_kb > 0:
+        swap_pct = 100.0 * mem.swap_used_kb / mem.swap_total_kb
+        warn = f"  {yellow}SWAPPING{reset}" if mem.swap_used_kb > 0 else ""
+        lines.append(
+            f"  Swap  {_bar(swap_pct, color=color)} {swap_pct:5.1f}%  "
+            f"{_fmt_gb(mem.swap_used_kb)} / {_fmt_gb(mem.swap_total_kb)}{warn}"
+        )
+
+    # CPU
+    if snap.cpu_percent is not None:
+        lines.append(
+            f"  CPU   {_bar(snap.cpu_percent, color=color)} {snap.cpu_percent:5.1f}%"
+        )
+
+    # NPU
+    lines.append("")
+    npu_meta: list[str] = []
+    if snap.npu.cur_freq_hz is not None:
+        cur_mhz = snap.npu.cur_freq_hz / 1_000_000.0
+        if snap.npu.max_freq_hz:
+            max_mhz = snap.npu.max_freq_hz / 1_000_000.0
+            npu_meta.append(f"{cur_mhz:.0f}/{max_mhz:.0f} MHz")
+        else:
+            npu_meta.append(f"{cur_mhz:.0f} MHz")
+    if snap.npu.governor:
+        npu_meta.append(f"gov={snap.npu.governor}")
+    if snap.npu.version:
+        npu_meta.append(snap.npu.version)
+    meta_str = f"  {dim}({', '.join(npu_meta)}){reset}" if npu_meta else ""
+    lines.append(f"{bold}RK3588 NPU{reset}{meta_str}")
+
+    if snap.npu.core_loads:
+        for name, pct in snap.npu.core_loads:
+            lines.append(f"  {name:<5} {_bar(float(pct), color=color)} {pct:5.1f}%")
+    elif snap.npu.load_permission_denied:
+        lines.append(
+            f"  {yellow}Permission denied reading /sys/kernel/debug/rknpu/load "
+            f"(run with devel-su or sudo){reset}"
+        )
+    else:
+        lines.append(f"  {dim}rknpu debugfs unavailable on this host{reset}")
+
+    # Thermals
+    if snap.thermals:
+        # Prioritize NPU/CPU/SoC zones, cap at 6 concise entries
+        preferred = [
+            z
+            for z in snap.thermals
+            if any(
+                k in z[0].lower()
+                for k in ("npu", "bigcore", "littlecore", "soc", "gpu", "center")
+            )
+        ]
+        shown = (preferred or snap.thermals)[:6]
+        t_str = "  ".join(f"{name}: {temp:.1f}°C" for name, temp in shown)
+        lines.append(f"  Temps {dim}{t_str}{reset}")
+
+    # Server /health
+    lines.append("")
+    lines.append(f"{bold}RKLLM Server & Processes{reset}")
+    if snap.server_health:
+        h = snap.server_health
+        state = "BUSY" if h.get("busy") else "IDLE"
+        lines.append(
+            f"  Server  {h.get('model', '?')}  [{state}, queued={h.get('queued', 0)}]  "
+            f"ctx={h.get('max_context_len', '?')}  tpl={h.get('chat_template', '?')}  "
+            f"ckpt={'on' if h.get('checkpoint') else 'off'}  "
+            f"webui={'on' if h.get('webui') else 'off'}"
+        )
+    else:
+        lines.append(f"  Server  {dim}not reachable{reset}")
+
+    if snap.processes:
+        for proc in snap.processes[:5]:
+            cmd = proc.cmdline if len(proc.cmdline) <= 52 else proc.cmdline[:49] + "..."
+            lines.append(
+                f"  PID {proc.pid:<6} RSS {_fmt_gb(proc.rss_kb):>9}  "
+                f"Peak {_fmt_gb(proc.hwm_kb):>9}  "
+                f"Swap {_fmt_gb(proc.swap_kb):>9}  {dim}{cmd}{reset}"
+            )
+    else:
+        lines.append(f"  {dim}No active rkllm process detected{reset}")
+
+    lines.append(f"{dim}{'─' * 72}{reset}")
+    lines.append(f"{dim}Refreshing every {interval:.1f}s · Ctrl+C to exit{reset}")
+    return "\n".join(lines)
+
+
+def run_monitor(
+    *,
+    interval: float = 1.0,
+    health_url: str | None = "http://127.0.0.1:8080/health",
+    once: bool = False,
+) -> None:
+    is_tty = sys.stdout.isatty()
+    prev_cpu = read_cpu_totals()
+    if once:
+        if prev_cpu is not None:
+            time.sleep(0.1)
+        snap, _ = collect_snapshot(prev_cpu=prev_cpu, health_url=health_url)
+        print(render_dashboard(snap, interval=interval, color=is_tty))
+        return
+
+    try:
+        if is_tty:
+            sys.stdout.write("\033[?25l")  # hide cursor
+        while True:
+            snap, prev_cpu = collect_snapshot(prev_cpu=prev_cpu, health_url=health_url)
+            frame = render_dashboard(snap, interval=interval, color=is_tty)
+            if is_tty:
+                sys.stdout.write("\033[H\033[2J")
+            sys.stdout.write(frame + "\n")
+            sys.stdout.flush()
+            time.sleep(max(0.2, interval))
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if is_tty:
+            sys.stdout.write("\033[?25h")  # restore cursor
+            sys.stdout.flush()

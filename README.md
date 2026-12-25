@@ -89,6 +89,18 @@ nixfmt elm-srcs.nix
 elm2nix snapshot
 ```
 
+### Live Monitor Dashboard (`rkllm top`)
+
+Auto-refreshing terminal dashboard for RK3588 / Mind2 RAM, Swap, CPU, 3-core NPU load, NPU clock/governor, SoC/NPU thermals, active `rkllm` process RSS/peak/swap, and live `rkllm serve` `/health` status:
+
+```bash
+# Run with root/devel-su so /sys/kernel/debug/rknpu/load is readable
+sudo rkllm top
+# Custom interval or single snapshot:
+rkllm top -n 0.5
+rkllm top --once
+```
+
 ---
 
 ## Running on Tailscale (e.g. Jolla Mind2)
