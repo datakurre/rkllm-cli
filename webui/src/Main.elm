@@ -1,10 +1,11 @@
 port module Main exposing (main)
 
 import Browser
-import Html exposing (Html, aside, button, code, details, div, footer, h1, h2, header, img, input, label, li, main_, option, p, pre, select, span, strong, summary, text, textarea, ul)
+import Html exposing (Html, aside, button, code, details, div, footer, h1, header, img, input, label, li, main_, option, p, pre, select, span, strong, summary, text, textarea, ul)
 import Html.Attributes as Attr
 import Html.Events as Events
 import Http
+import Icons
 import Json.Decode as Decode exposing (Decoder)
 import Json.Encode as Encode
 
@@ -203,6 +204,11 @@ type alias PendingApproval =
     }
 
 
+type DrawerTab
+    = ChatsTab
+    | SettingsTab
+
+
 type alias Model =
     { conversations : List Conversation
     , activeId : String
@@ -223,7 +229,7 @@ type alias Model =
     , errorBanner : Maybe String
     , statusNotice : Maybe String
     , sidebarOpen : Bool
-    , settingsOpen : Bool
+    , drawerTab : DrawerTab
     , copiedBlockId : Maybe String
     }
 
@@ -315,7 +321,7 @@ init rawFlags =
             , errorBanner = Nothing
             , statusNotice = Nothing
             , sidebarOpen = False
-            , settingsOpen = False
+            , drawerTab = ChatsTab
             , copiedBlockId = Nothing
             }
     in
@@ -351,7 +357,7 @@ type Msg
     | DeleteChat String
     | ToggleSidebar
     | CloseSidebar
-    | ToggleSettings
+    | SelectDrawerTab DrawerTab
     | ToggleThinking
     | ToggleWebFetch
     | ToggleJsSandbox
@@ -366,6 +372,7 @@ type Msg
     | CopyCode String String
     | DownloadTranscript String
     | DismissError
+    | DismissNotice
     | NoOp
 
 
@@ -835,8 +842,8 @@ update msg model =
         CloseSidebar ->
             ( { model | sidebarOpen = False }, Cmd.none )
 
-        ToggleSettings ->
-            ( { model | settingsOpen = not model.settingsOpen, statusNotice = Nothing }, Cmd.none )
+        SelectDrawerTab tab ->
+            ( { model | drawerTab = tab }, Cmd.none )
 
         ToggleThinking ->
             updateSettings (\s -> { s | enableThinking = not s.enableThinking }) model
@@ -890,6 +897,9 @@ update msg model =
 
         DismissError ->
             ( { model | errorBanner = Nothing }, Cmd.none )
+
+        DismissNotice ->
+            ( { model | statusNotice = Nothing }, Cmd.none )
 
         NoOp ->
             ( model, Cmd.none )
@@ -1648,56 +1658,316 @@ view model =
             , viewMessages model conv
             , viewComposer model
             ]
-        , if model.settingsOpen then
-            viewSettingsModal model
-
-          else
-            text ""
         ]
+
+
+type alias ServerCaps =
+    { webFetch : Bool
+    , quickjs : Bool
+    , pyodide : Bool
+    , docs : Bool
+    , vision : Bool
+    }
+
+
+serverCaps : Model -> ServerCaps
+serverCaps model =
+    case model.health of
+        HealthOk h ->
+            { webFetch = h.webFetch
+            , quickjs = h.quickjs
+            , pyodide = h.pyodide
+            , docs = h.docs
+            , vision = h.vision
+            }
+
+        _ ->
+            { webFetch = True
+            , quickjs = True
+            , pyodide = True
+            , docs = False
+            , vision = False
+            }
+
+
+hasActiveCapabilities : Model -> Bool
+hasActiveCapabilities model =
+    let
+        caps =
+            serverCaps model
+    in
+    model.settings.enableThinking
+        || (model.settings.enableWebFetch && caps.webFetch)
+        || (model.settings.enableJsSandbox && caps.quickjs)
+        || (model.settings.enablePySandbox && caps.pyodide)
 
 
 viewSidebar : Model -> Html Msg
 viewSidebar model =
+    let
+        caps =
+            serverCaps model
+
+        hasMessages =
+            not (List.isEmpty (activeConversation model).messages)
+    in
     aside
-        [ Attr.classList [ ( "sidebar", True ), ( "open", model.sidebarOpen ) ] ]
+        [ Attr.classList [ ( "sidebar", True ), ( "open", model.sidebarOpen ) ]
+        , Attr.attribute "aria-label" "Menu and settings"
+        ]
         [ div [ Attr.class "sidebar-header" ]
             [ div [ Attr.class "brand" ]
                 [ img [ Attr.src "/icon.svg", Attr.alt "RKLLM" ] []
-                , span [] [ text "RKLLM Chat" ]
+                , span [] [ text "RKLLM" ]
+                ]
+            , div [ Attr.class "sidebar-header-actions" ]
+                [ button
+                    [ Attr.class "btn-icon"
+                    , Attr.title "New chat"
+                    , Attr.attribute "aria-label" "New chat"
+                    , Attr.disabled (isBusy model)
+                    , Events.onClick NewChat
+                    ]
+                    [ Icons.squarePen 17 ]
+                , button
+                    [ Attr.class "btn-icon"
+                    , Attr.title "Close menu"
+                    , Attr.attribute "aria-label" "Close menu"
+                    , Events.onClick CloseSidebar
+                    ]
+                    [ Icons.close 18 ]
+                ]
+            ]
+        , div [ Attr.class "drawer-toggles" ]
+            [ viewToggleChip
+                { label = "Thinking"
+                , title = "Enable model reasoning / thinking mode"
+                , active = model.settings.enableThinking
+                , icon = Icons.sparkles 14
+                , msg = ToggleThinking
+                }
+            , if caps.webFetch then
+                viewToggleChip
+                    { label = "Web"
+                    , title = "Enable SSRF-safe web_fetch tool"
+                    , active = model.settings.enableWebFetch
+                    , icon = Icons.globe 14
+                    , msg = ToggleWebFetch
+                    }
+
+              else
+                text ""
+            , if caps.quickjs then
+                viewToggleChip
+                    { label = "JS"
+                    , title = "Enable isolated QuickJS WASM sandbox"
+                    , active = model.settings.enableJsSandbox
+                    , icon = Icons.code 14
+                    , msg = ToggleJsSandbox
+                    }
+
+              else
+                text ""
+            , if caps.pyodide then
+                viewToggleChip
+                    { label = "Python"
+                    , title = "Enable isolated Pyodide WASM sandbox"
+                    , active = model.settings.enablePySandbox
+                    , icon = Icons.terminal 14
+                    , msg = TogglePySandbox
+                    }
+
+              else
+                text ""
+            ]
+        , div [ Attr.class "drawer-tabs", Attr.attribute "role" "tablist" ]
+            [ button
+                [ Attr.classList [ ( "drawer-tab", True ), ( "active", model.drawerTab == ChatsTab ) ]
+                , Attr.attribute "role" "tab"
+                , Attr.attribute "aria-selected"
+                    (if model.drawerTab == ChatsTab then
+                        "true"
+
+                     else
+                        "false"
+                    )
+                , Events.onClick (SelectDrawerTab ChatsTab)
+                ]
+                [ Icons.messageSquare 14
+                , span [] [ text "Chats" ]
                 ]
             , button
-                [ Attr.class "btn btn-primary"
-                , Attr.disabled (isBusy model)
-                , Events.onClick NewChat
+                [ Attr.classList [ ( "drawer-tab", True ), ( "active", model.drawerTab == SettingsTab ) ]
+                , Attr.attribute "role" "tab"
+                , Attr.attribute "aria-selected"
+                    (if model.drawerTab == SettingsTab then
+                        "true"
+
+                     else
+                        "false"
+                    )
+                , Events.onClick (SelectDrawerTab SettingsTab)
                 ]
-                [ text "+ New" ]
+                [ Icons.sliders 14
+                , span [] [ text "Settings" ]
+                ]
             ]
-        , div [ Attr.class "chat-list" ]
-            (List.map (viewChatItem model) model.conversations)
+        , case model.drawerTab of
+            ChatsTab ->
+                div [ Attr.class "chat-list" ]
+                    (List.map (viewChatItem model) model.conversations)
+
+            SettingsTab ->
+                viewDrawerSettings model caps
         , div [ Attr.class "sidebar-footer" ]
-            [ span [] [ text "Local-first PWA · WASM sandbox in browser" ]
-            , case model.health of
-                HealthOk h ->
-                    span []
-                        [ text
-                            ("Ctx "
-                                ++ String.fromInt h.maxContextLen
-                                ++ " · "
-                                ++ h.chatTemplate
-                                ++ (if h.checkpoint then
-                                        " · checkpoint"
+            [ div [ Attr.class "drawer-actions" ]
+                [ button
+                    [ Attr.class "btn btn-sm drawer-action-btn"
+                    , Attr.title "Export transcript as Markdown"
+                    , Attr.attribute "aria-label" "Export Markdown"
+                    , Attr.disabled (not hasMessages)
+                    , Events.onClick (DownloadTranscript "md")
+                    ]
+                    [ Icons.download 14
+                    , span [] [ text "MD" ]
+                    ]
+                , button
+                    [ Attr.class "btn btn-sm drawer-action-btn"
+                    , Attr.title "Export transcript + logs as JSON (API key redacted)"
+                    , Attr.attribute "aria-label" "Export JSON"
+                    , Attr.disabled (not hasMessages)
+                    , Events.onClick (DownloadTranscript "json")
+                    ]
+                    [ Icons.braces 14
+                    , span [] [ text "JSON" ]
+                    ]
+                , button
+                    [ Attr.class "btn btn-sm drawer-action-btn"
+                    , Attr.title "Clear NPU KV cache"
+                    , Attr.attribute "aria-label" "Clear NPU KV cache"
+                    , Attr.disabled (isBusy model)
+                    , Events.onClick ClearKvCache
+                    ]
+                    [ Icons.rotateCcw 14
+                    , span [] [ text "KV" ]
+                    ]
+                , button
+                    [ Attr.class "btn-icon btn-icon-sm"
+                    , Attr.title "Refresh server status"
+                    , Attr.attribute "aria-label" "Refresh server status"
+                    , Events.onClick RefreshHealth
+                    ]
+                    [ Icons.refresh 14 ]
+                ]
+            , div [ Attr.class "drawer-status" ]
+                [ case model.health of
+                    HealthOk h ->
+                        span []
+                            [ text
+                                ("Ctx "
+                                    ++ String.fromInt h.maxContextLen
+                                    ++ " · "
+                                    ++ h.chatTemplate
+                                    ++ (if h.checkpoint then
+                                            " · ckpt"
 
-                                    else
-                                        ""
-                                   )
-                            )
+                                        else
+                                            ""
+                                       )
+                                )
+                            ]
+
+                    HealthLoading ->
+                        span [] [ text "Connecting to RKLLM…" ]
+
+                    HealthError err ->
+                        span [] [ text err ]
+                ]
+            ]
+        ]
+
+
+viewToggleChip : { label : String, title : String, active : Bool, icon : Html Msg, msg : Msg } -> Html Msg
+viewToggleChip cfg =
+    button
+        [ Attr.type_ "button"
+        , Attr.classList [ ( "toggle-chip", True ), ( "active", cfg.active ) ]
+        , Attr.title cfg.title
+        , Attr.attribute "aria-pressed"
+            (if cfg.active then
+                "true"
+
+             else
+                "false"
+            )
+        , Events.onClick cfg.msg
+        ]
+        [ cfg.icon
+        , span [] [ text cfg.label ]
+        ]
+
+
+viewDrawerSettings : Model -> ServerCaps -> Html Msg
+viewDrawerSettings model caps =
+    div [ Attr.class "drawer-settings" ]
+        [ if caps.webFetch then
+            div [ Attr.class "field" ]
+                [ label [ Attr.class "toggle-pill" ]
+                    [ input
+                        [ Attr.type_ "checkbox"
+                        , Attr.checked model.settings.confirmWebFetch
+                        , Events.onClick ToggleConfirmWebFetch
                         ]
+                        []
+                    , span [] [ text "Confirm web_fetch URLs" ]
+                    ]
+                ]
 
-                HealthLoading ->
-                    span [] [ text "Connecting to RKLLM..." ]
-
-                HealthError err ->
-                    span [] [ text err ]
+          else
+            text ""
+        , div [ Attr.class "field" ]
+            [ label [] [ text "System Prompt" ]
+            , textarea
+                [ Attr.rows 3
+                , Attr.value model.settings.systemPrompt
+                , Events.onInput UpdateSystemPrompt
+                ]
+                []
+            ]
+        , div [ Attr.class "field-row" ]
+            [ div [ Attr.class "field" ]
+                [ label [] [ text "Temperature" ]
+                , input
+                    [ Attr.type_ "number"
+                    , Attr.step "0.1"
+                    , Attr.min "0"
+                    , Attr.max "2"
+                    , Attr.value model.settings.temperature
+                    , Events.onInput UpdateTemperature
+                    ]
+                    []
+                ]
+            , div [ Attr.class "field" ]
+                [ label [] [ text "Max Tokens" ]
+                , input
+                    [ Attr.type_ "number"
+                    , Attr.min "1"
+                    , Attr.placeholder "Auto"
+                    , Attr.value model.settings.maxTokens
+                    , Events.onInput UpdateMaxTokens
+                    ]
+                    []
+                ]
+            ]
+        , div [ Attr.class "field" ]
+            [ label [] [ text "API Key" ]
+            , input
+                [ Attr.type_ "password"
+                , Attr.placeholder "Optional bearer token"
+                , Attr.value model.settings.apiKey
+                , Events.onInput UpdateApiKey
+                ]
+                []
             ]
         ]
 
@@ -1712,24 +1982,20 @@ viewChatItem model conv =
         ]
         [ button
             [ Attr.class "chat-item-title"
-            , Attr.style "background" "transparent"
-            , Attr.style "border" "none"
-            , Attr.style "color" "inherit"
-            , Attr.style "text-align" "left"
-            , Attr.style "padding" "0"
-            , Attr.style "cursor" "pointer"
-            , Attr.style "font" "inherit"
             , Attr.disabled (isBusy model)
             , Events.onClick (SelectChat conv.id)
             ]
-            [ text conv.title ]
+            [ Icons.messageSquare 14
+            , span [ Attr.class "chat-item-text" ] [ text conv.title ]
+            ]
         , button
             [ Attr.class "chat-item-del"
             , Attr.title "Delete chat"
+            , Attr.attribute "aria-label" "Delete chat"
             , Attr.disabled (isBusy model)
             , Events.onClick (DeleteChat conv.id)
             ]
-            [ text "×" ]
+            [ Icons.trash 14 ]
         ]
 
 
@@ -1740,12 +2006,19 @@ viewTopbar model =
             case model.health of
                 HealthLoading ->
                     ( "status-dot"
-                    , [ span [ Attr.class "model-pill-name" ] [ text "Connecting..." ] ]
+                    , [ span [ Attr.class "model-pill-name" ] [ text "Connecting…" ] ]
                     )
 
                 HealthError _ ->
                     ( "status-dot err"
-                    , [ span [ Attr.class "model-pill-name" ] [ text "Server offline" ] ]
+                    , [ span
+                            [ Attr.class "model-pill-name"
+                            , Events.onClick RefreshHealth
+                            , Attr.style "cursor" "pointer"
+                            , Attr.title "Retry connection"
+                            ]
+                            [ text "Offline" ]
+                      ]
                     )
 
                 HealthOk h ->
@@ -1808,10 +2081,7 @@ viewTopbar model =
                         let
                             busySuffix =
                                 if h.queued > 0 then
-                                    " (" ++ String.fromInt h.queued ++ " queued)"
-
-                                else if h.busy || isBusy model then
-                                    " · busy"
+                                    " (" ++ String.fromInt h.queued ++ ")"
 
                                 else
                                     ""
@@ -1830,11 +2100,25 @@ viewTopbar model =
     header [ Attr.class "topbar" ]
         [ div [ Attr.class "topbar-left" ]
             [ button
-                [ Attr.class "btn menu-btn"
-                , Attr.attribute "aria-label" "Open chats"
+                [ Attr.class "btn-icon menu-btn"
+                , Attr.title "Chats, tools & settings"
+                , Attr.attribute "aria-label" "Open menu and settings"
+                , Attr.attribute "aria-expanded"
+                    (if model.sidebarOpen then
+                        "true"
+
+                     else
+                        "false"
+                    )
                 , Events.onClick ToggleSidebar
                 ]
-                [ text "☰" ]
+                [ Icons.menu 19
+                , if hasActiveCapabilities model then
+                    span [ Attr.class "menu-active-dot" ] []
+
+                  else
+                    text ""
+                ]
             , div [ Attr.class "model-pill" ]
                 (span
                     [ Attr.class dotClass
@@ -1848,23 +2132,13 @@ viewTopbar model =
             ]
         , div [ Attr.class "topbar-right" ]
             [ button
-                [ Attr.class "btn"
-                , Attr.title "Download full transcript as Markdown (includes reasoning, tool calls, stats, settings & client logs)"
-                , Attr.disabled (List.isEmpty (activeConversation model).messages)
-                , Events.onClick (DownloadTranscript "md")
-                ]
-                [ text "Export" ]
-            , button
-                [ Attr.class "btn"
+                [ Attr.class "btn-icon"
+                , Attr.title "New chat"
+                , Attr.attribute "aria-label" "New chat"
                 , Attr.disabled (isBusy model)
                 , Events.onClick NewChat
                 ]
-                [ text "New" ]
-            , button
-                [ Attr.class "btn"
-                , Events.onClick ToggleSettings
-                ]
-                [ text "Settings" ]
+                [ Icons.squarePen 18 ]
             ]
         ]
 
@@ -1875,13 +2149,15 @@ viewMessages model conv =
         [ case model.errorBanner of
             Just err ->
                 div [ Attr.class "error-banner" ]
-                    [ text ("Error: " ++ err ++ " ")
+                    [ Icons.alertCircle 15
+                    , span [ Attr.class "banner-text" ] [ text err ]
                     , button
-                        [ Attr.class "code-copy"
-                        , Attr.style "margin-left" "8px"
+                        [ Attr.class "btn-icon btn-icon-xs"
+                        , Attr.title "Dismiss"
+                        , Attr.attribute "aria-label" "Dismiss error"
                         , Events.onClick DismissError
                         ]
-                        [ text "Dismiss" ]
+                        [ Icons.close 14 ]
                     ]
 
             Nothing ->
@@ -1926,7 +2202,9 @@ viewApprovalCard pending =
     in
     div [ Attr.class "approval-card" ]
         [ div [ Attr.class "approval-title" ]
-            [ text "Approve web_fetch request?" ]
+            [ Icons.shieldAlert 15
+            , span [] [ text "Approve web_fetch?" ]
+            ]
         , div [ Attr.class "approval-url" ]
             [ span [] [ text baseUrl ]
             , if String.isEmpty queryPart then
@@ -1940,12 +2218,16 @@ viewApprovalCard pending =
                 [ Attr.class "btn btn-sm btn-danger"
                 , Events.onClick DenyPendingTool
                 ]
-                [ text "Deny" ]
+                [ Icons.close 13
+                , span [] [ text "Deny" ]
+                ]
             , button
                 [ Attr.class "btn btn-sm btn-primary"
                 , Events.onClick ApprovePendingTool
                 ]
-                [ text "Allow Fetch" ]
+                [ Icons.check 13
+                , span [] [ text "Allow" ]
+                ]
             ]
         ]
 
@@ -1959,38 +2241,34 @@ viewEmptyState model =
                     h.model
 
                 _ ->
-                    "RKLLM Runtime v2.0.0"
+                    "RKLLM"
 
         chips =
             case model.health of
                 HealthOk h ->
-                    [ span [ Attr.class "chip" ] [ text ("Context: " ++ String.fromInt h.maxContextLen) ]
-                    , span [ Attr.class "chip" ] [ text ("Template: " ++ h.chatTemplate) ]
-                    , span [ Attr.class "chip" ]
-                        [ text
-                            (if h.webFetch then
-                                "web_fetch: SSRF-safe"
+                    [ span [ Attr.class "chip" ] [ text (String.fromInt h.maxContextLen ++ " ctx") ]
+                    , if h.webFetch then
+                        span [ Attr.class "chip" ] [ Icons.globe 12, text "Web" ]
 
-                             else
-                                "web_fetch: off"
-                            )
-                        ]
-                    , span [ Attr.class "chip" ]
-                        [ text
-                            (if h.quickjs then
-                                "JS WASM: ready"
+                      else
+                        text ""
+                    , if h.quickjs then
+                        span [ Attr.class "chip" ] [ Icons.code 12, text "JS" ]
 
-                             else
-                                "JS WASM: unavailable"
-                            )
-                        ]
+                      else
+                        text ""
+                    , if h.pyodide then
+                        span [ Attr.class "chip" ] [ Icons.terminal 12, text "Python" ]
+
+                      else
+                        text ""
                     , if h.docs then
-                        span [ Attr.class "chip" ] [ text "Docs & PDF: ready" ]
+                        span [ Attr.class "chip" ] [ Icons.fileText 12, text "Docs" ]
 
                       else
                         text ""
                     , if h.vision then
-                        span [ Attr.class "chip" ] [ text "Vision: ready" ]
+                        span [ Attr.class "chip" ] [ Icons.camera 12, text "Vision" ]
 
                       else
                         text ""
@@ -2000,9 +2278,9 @@ viewEmptyState model =
                     []
     in
     div [ Attr.class "empty-state" ]
-        [ img [ Attr.src "/icon.svg", Attr.alt "RKLLM", Attr.style "width" "56px", Attr.style "height" "56px" ] []
+        [ img [ Attr.src "/icon.svg", Attr.alt "RKLLM", Attr.class "empty-logo" ] []
         , h1 [] [ text modelTitle ]
-        , p [] [ text "Private on-device chat over your tailnet. Enable Web Fetch or browser WASM sandboxes below to fetch pages and analyze data safely." ]
+        , p [] [ text "On-device chat · open menu for tools & settings" ]
         , div [ Attr.class "meta-chips" ] chips
         , div [ Attr.class "starters" ]
             [ starterButton "Explain how RK3588 unified RAM works with the NPU."
@@ -2030,8 +2308,7 @@ viewMessage copiedBlockId isActiveStream message =
                     List.filter isSafeDataImageUrl message.images
             in
             div [ Attr.class "msg user" ]
-                [ span [ Attr.class "msg-role" ] [ text "You" ]
-                , div [ Attr.class "bubble" ]
+                [ div [ Attr.class "bubble" ]
                     [ if List.isEmpty safePhotos then
                         text ""
 
@@ -2065,11 +2342,13 @@ viewMessage copiedBlockId isActiveStream message =
                         "error"
             in
             div [ Attr.class "msg assistant" ]
-                [ span [ Attr.class "msg-role" ] [ text ("Tool · " ++ tName) ]
-                , div [ Attr.class "bubble" ]
+                [ div [ Attr.class "bubble bubble-tool" ]
                     [ details [ Attr.class "tool-card" ]
                         [ summary []
-                            [ span [] [ text ("Result from " ++ tName) ]
+                            [ span [ Attr.class "summary-label" ]
+                                [ Icons.wrench 13
+                                , text tName
+                                ]
                             , span [ Attr.class badgeClass ] [ text badgeText ]
                             ]
                         , div [ Attr.class "tool-body" ] [ text message.content ]
@@ -2092,8 +2371,7 @@ viewMessage copiedBlockId isActiveStream message =
 
         AssistantRole ->
             div [ Attr.class "msg assistant" ]
-                [ span [ Attr.class "msg-role" ] [ text "Assistant" ]
-                , div [ Attr.class "bubble" ]
+                [ div [ Attr.class "bubble" ]
                     [ if not (String.isEmpty message.reasoning) then
                         let
                             thinkingOpen =
@@ -2108,13 +2386,16 @@ viewMessage copiedBlockId isActiveStream message =
                         in
                         details detailsAttrs
                             [ summary []
-                                [ text
-                                    (if thinkingOpen then
-                                        "Thinking…"
+                                [ span [ Attr.class "summary-label" ]
+                                    [ Icons.sparkles 13
+                                    , text
+                                        (if thinkingOpen then
+                                            "Thinking…"
 
-                                     else
-                                        "Reasoning"
-                                    )
+                                         else
+                                            "Reasoning"
+                                        )
+                                    ]
                                 ]
                             , div [ Attr.class "thinking-content" ] [ text message.reasoning ]
                             ]
@@ -2153,8 +2434,11 @@ viewToolCallCard : ToolCall -> Html Msg
 viewToolCallCard tc =
     details [ Attr.class "tool-card" ]
         [ summary []
-            [ span [] [ text ("Called " ++ tc.name) ]
-            , span [ Attr.class "tool-badge" ] [ text tc.name ]
+            [ span [ Attr.class "summary-label" ]
+                [ Icons.wrench 13
+                , text tc.name
+                ]
+            , span [ Attr.class "tool-badge" ] [ text "call" ]
             ]
         , div [ Attr.class "tool-body" ] [ text tc.arguments ]
         ]
@@ -2176,9 +2460,9 @@ viewStats st =
         toksText =
             if st.promptTokens > 0 || st.completionTokens > 0 then
                 String.fromInt st.promptTokens
-                    ++ " prompt · "
+                    ++ "→"
                     ++ String.fromInt st.completionTokens
-                    ++ " gen"
+                    ++ " tok"
                     ++ tpsText
 
             else
@@ -2207,38 +2491,33 @@ viewComposer : Model -> Html Msg
 viewComposer model =
     let
         caps =
-            case model.health of
-                HealthOk h ->
-                    { webFetch = h.webFetch
-                    , quickjs = h.quickjs
-                    , pyodide = h.pyodide
-                    , vision = h.vision
-                    }
-
-                _ ->
-                    { webFetch = True
-                    , quickjs = True
-                    , pyodide = True
-                    , vision = False
-                    }
-
-        srvFetch =
-            caps.webFetch
-
-        srvQjs =
-            caps.quickjs
-
-        srvPy =
-            caps.pyodide
-
-        srvVision =
-            caps.vision
+            serverCaps model
 
         hasAttachments =
             not (List.isEmpty model.attachedFiles) || not (List.isEmpty model.pendingPhotos)
     in
     footer [ Attr.class "composer-wrap" ]
-        [ if not hasAttachments then
+        [ case model.statusNotice of
+            Just note ->
+                div [ Attr.class "status-notice" ]
+                    [ Icons.info 13
+                    , span [ Attr.class "status-notice-text" ] [ text note ]
+                    , if not (isBusy model) then
+                        button
+                            [ Attr.class "btn-icon btn-icon-xs"
+                            , Attr.title "Dismiss"
+                            , Attr.attribute "aria-label" "Dismiss notice"
+                            , Events.onClick DismissNotice
+                            ]
+                            [ Icons.close 12 ]
+
+                      else
+                        text ""
+                    ]
+
+            Nothing ->
+                text ""
+        , if not hasAttachments then
             text ""
 
           else
@@ -2254,12 +2533,14 @@ viewComposer model =
                                     " (" ++ String.fromInt (max 1 (f.size // 1024)) ++ " KB)"
                         in
                         span [ Attr.class "file-chip", Attr.title (f.name ++ meta) ]
-                            [ text (f.name ++ meta)
+                            [ Icons.fileText 13
+                            , span [ Attr.class "file-chip-name" ] [ text f.name ]
                             , button
                                 [ Attr.title "Remove file"
+                                , Attr.attribute "aria-label" ("Remove " ++ f.name)
                                 , Events.onClick (RemoveAttachedFile f.name)
                                 ]
-                                [ text "×" ]
+                                [ Icons.close 12 ]
                             ]
                     )
                     model.attachedFiles
@@ -2267,37 +2548,40 @@ viewComposer model =
                         (\idx photo ->
                             span [ Attr.class "photo-chip", Attr.title photo.name ]
                                 [ img [ Attr.src photo.dataUrl, Attr.alt photo.name ] []
-                                , span [] [ text photo.name ]
                                 , button
                                     [ Attr.title "Remove photo"
+                                    , Attr.attribute "aria-label" ("Remove " ++ photo.name)
                                     , Events.onClick (RemovePendingPhoto idx)
                                     ]
-                                    [ text "×" ]
+                                    [ Icons.close 12 ]
                                 ]
                         )
                         model.pendingPhotos
                 )
         , div [ Attr.class "composer" ]
             [ button
-                [ Attr.class "btn btn-sm"
-                , Attr.title "Attach PDF, Office (DOCX/PPTX/XLSX/ODT/ODS/ODP), CSV/JSON/text files in browser (parsed in null-origin sandbox)"
+                [ Attr.class "btn-icon composer-icon-btn"
+                , Attr.title "Attach PDF, Office (DOCX/PPTX/XLSX/ODT/ODS/ODP), CSV/JSON/text file"
+                , Attr.attribute "aria-label" "Attach file"
                 , Attr.disabled (isBusy model)
                 , Events.onClick PickFiles
                 ]
-                [ text "+ File" ]
-            , if srvVision then
+                [ Icons.paperclip 18 ]
+            , if caps.vision then
                 button
-                    [ Attr.class "btn btn-sm"
-                    , Attr.title "Take a photo or choose an image for multimodal vision"
+                    [ Attr.class "btn-icon composer-icon-btn"
+                    , Attr.title "Take a photo or choose an image"
+                    , Attr.attribute "aria-label" "Attach photo"
                     , Attr.disabled (isBusy model)
                     , Events.onClick PickPhotos
                     ]
-                    [ text "+ Photo" ]
+                    [ Icons.camera 18 ]
 
               else
                 text ""
             , textarea
-                [ Attr.placeholder "Message RKLLM… (Enter to send, Shift+Enter for newline)"
+                [ Attr.id "composer-input"
+                , Attr.placeholder "Message…"
                 , Attr.rows 1
                 , Attr.value model.draft
                 , Attr.disabled (isBusy model)
@@ -2307,84 +2591,22 @@ viewComposer model =
                 []
             , if isBusy model then
                 button
-                    [ Attr.class "btn btn-danger"
+                    [ Attr.class "btn-icon btn-danger composer-send-btn"
+                    , Attr.title "Stop"
+                    , Attr.attribute "aria-label" "Stop generation"
                     , Events.onClick AbortGeneration
                     ]
-                    [ text "Stop" ]
+                    [ Icons.stopSquare 15 ]
 
               else
                 button
-                    [ Attr.class "btn btn-primary"
+                    [ Attr.class "btn-icon btn-primary composer-send-btn"
+                    , Attr.title "Send"
+                    , Attr.attribute "aria-label" "Send message"
                     , Attr.disabled (String.isEmpty (String.trim model.draft) && List.isEmpty model.pendingPhotos)
                     , Events.onClick SendPrompt
                     ]
-                    [ text "Send" ]
-            ]
-        , div [ Attr.class "composer-meta" ]
-            [ div [ Attr.class "toggle-group" ]
-                [ label [ Attr.class "toggle-pill" ]
-                    [ input
-                        [ Attr.type_ "checkbox"
-                        , Attr.checked model.settings.enableThinking
-                        , Events.onClick ToggleThinking
-                        ]
-                        []
-                    , span [] [ text "Thinking" ]
-                    ]
-                , if srvFetch then
-                    label [ Attr.class "toggle-pill" ]
-                        [ input
-                            [ Attr.type_ "checkbox"
-                            , Attr.checked model.settings.enableWebFetch
-                            , Events.onClick ToggleWebFetch
-                            ]
-                            []
-                        , span [] [ text "Web Fetch" ]
-                        ]
-
-                  else
-                    text ""
-                , if srvQjs then
-                    label [ Attr.class "toggle-pill" ]
-                        [ input
-                            [ Attr.type_ "checkbox"
-                            , Attr.checked model.settings.enableJsSandbox
-                            , Events.onClick ToggleJsSandbox
-                            ]
-                            []
-                        , span [] [ text "JS WASM" ]
-                        ]
-
-                  else
-                    text ""
-                , if srvPy then
-                    label [ Attr.class "toggle-pill" ]
-                        [ input
-                            [ Attr.type_ "checkbox"
-                            , Attr.checked model.settings.enablePySandbox
-                            , Events.onClick TogglePySandbox
-                            ]
-                            []
-                        , span [] [ text "Python WASM" ]
-                        ]
-
-                  else
-                    text ""
-                ]
-            , span []
-                [ text
-                    (case model.statusNotice of
-                        Just note ->
-                            note
-
-                        Nothing ->
-                            if model.streaming then
-                                "Streaming from NPU…"
-
-                            else
-                                "Single-worker FIFO NPU queue"
-                    )
-                ]
+                    [ Icons.arrowUp 18 ]
             ]
         ]
 
@@ -2403,101 +2625,6 @@ onEnterSend msg =
             (Decode.field "key" Decode.string)
             (Decode.field "shiftKey" Decode.bool)
         )
-
-
-viewSettingsModal : Model -> Html Msg
-viewSettingsModal model =
-    div
-        [ Attr.class "modal-overlay"
-        , Events.onClick ToggleSettings
-        ]
-        [ div
-            [ Attr.class "modal"
-            , Events.stopPropagationOn "click" (Decode.succeed ( NoOp, True ))
-            ]
-            [ div [ Attr.class "modal-header" ]
-                [ h2 [] [ text "Settings" ]
-                , button [ Attr.class "btn", Events.onClick ToggleSettings ] [ text "Close" ]
-                ]
-            , div [ Attr.class "field" ]
-                [ label [] [ text "System Prompt" ]
-                , textarea
-                    [ Attr.rows 3
-                    , Attr.value model.settings.systemPrompt
-                    , Events.onInput UpdateSystemPrompt
-                    ]
-                    []
-                ]
-            , div [ Attr.class "field-row" ]
-                [ div [ Attr.class "field" ]
-                    [ label [] [ text "Temperature" ]
-                    , input
-                        [ Attr.type_ "number"
-                        , Attr.step "0.1"
-                        , Attr.min "0"
-                        , Attr.max "2"
-                        , Attr.value model.settings.temperature
-                        , Events.onInput UpdateTemperature
-                        ]
-                        []
-                    ]
-                , div [ Attr.class "field" ]
-                    [ label [] [ text "Max Tokens (blank = auto)" ]
-                    , input
-                        [ Attr.type_ "number"
-                        , Attr.min "1"
-                        , Attr.placeholder "Auto"
-                        , Attr.value model.settings.maxTokens
-                        , Events.onInput UpdateMaxTokens
-                        ]
-                        []
-                    ]
-                ]
-            , div [ Attr.class "field" ]
-                [ label [ Attr.class "toggle-pill" ]
-                    [ input
-                        [ Attr.type_ "checkbox"
-                        , Attr.checked model.settings.confirmWebFetch
-                        , Events.onClick ToggleConfirmWebFetch
-                        ]
-                        []
-                    , span [] [ text "Confirm before model-initiated web_fetch URLs (recommended)" ]
-                    ]
-                ]
-            , div [ Attr.class "field" ]
-                [ label [] [ text "Bearer API Key (optional)" ]
-                , input
-                    [ Attr.type_ "password"
-                    , Attr.placeholder "Leave blank unless --api-key is set"
-                    , Attr.value model.settings.apiKey
-                    , Events.onInput UpdateApiKey
-                    ]
-                    []
-                ]
-            , div [ Attr.class "modal-actions" ]
-                [ div [ Attr.style "display" "flex", Attr.style "gap" "8px", Attr.style "flex-wrap" "wrap" ]
-                    [ button
-                        [ Attr.class "btn"
-                        , Attr.disabled (isBusy model)
-                        , Events.onClick ClearKvCache
-                        ]
-                        [ text "Clear NPU KV Cache" ]
-                    , button
-                        [ Attr.class "btn"
-                        , Attr.title "Download full structured transcript + client event log as JSON (API key redacted)"
-                        , Attr.disabled (List.isEmpty (activeConversation model).messages)
-                        , Events.onClick (DownloadTranscript "json")
-                        ]
-                        [ text "Export JSON" ]
-                    ]
-                , button
-                    [ Attr.class "btn btn-primary"
-                    , Events.onClick ToggleSettings
-                    ]
-                    [ text "Done" ]
-                ]
-            ]
-        ]
 
 
 
@@ -2619,21 +2746,36 @@ viewBlock prefix copiedBlockId idx block =
                     else
                         lang
 
-                btnLabel =
-                    if copiedBlockId == Just blockId then
-                        "Copied"
-
-                    else
-                        "Copy"
+                isCopied =
+                    copiedBlockId == Just blockId
             in
             div [ Attr.class "code-block" ]
                 [ div [ Attr.class "code-header" ]
                     [ span [] [ text labelText ]
                     , button
-                        [ Attr.class "code-copy"
+                        [ Attr.classList [ ( "code-copy", True ), ( "copied", isCopied ) ]
+                        , Attr.title
+                            (if isCopied then
+                                "Copied"
+
+                             else
+                                "Copy code"
+                            )
+                        , Attr.attribute "aria-label"
+                            (if isCopied then
+                                "Copied"
+
+                             else
+                                "Copy code"
+                            )
                         , Events.onClick (CopyCode blockId content)
                         ]
-                        [ text btnLabel ]
+                        [ if isCopied then
+                            Icons.check 13
+
+                          else
+                            Icons.copy 13
+                        ]
                     ]
                 , pre [] [ code [] [ text content ] ]
                 ]

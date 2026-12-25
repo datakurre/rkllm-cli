@@ -1,5 +1,6 @@
 from collections import OrderedDict
 from dataclasses import dataclass
+from pathlib import Path
 import base64
 import ctypes
 import hashlib
@@ -7,6 +8,7 @@ import io
 import os
 import re
 import threading
+
 
 RKNN_SUCC = 0
 RKNN_MAX_DIMS = 16
@@ -374,6 +376,10 @@ class RKNNImageEncoder:
     def _init_ctx(self) -> None:
         if self._ctx != 0:
             return
+        if self._rknn_lib_override is None and not Path(self.model_path).is_file():
+            raise FileNotFoundError(
+                f"Vision encoder model file not found: '{self.model_path}'"
+            )
         lib = self._get_lib()
         ctx = RknnContext(0)
         path_bytes = self.model_path.encode("utf-8")
@@ -385,8 +391,19 @@ class RKNNImageEncoder:
             None,
         )
         if ret < 0:
+            err_names = {
+                -1: "RKNN_ERR_FAIL",
+                -2: "RKNN_ERR_TIMEOUT",
+                -3: "RKNN_ERR_DEVICE_UNAVAILABLE",
+                -4: "RKNN_ERR_MALLOC_FAIL",
+                -5: "RKNN_ERR_PARAM_INVALID",
+                -6: "RKNN_ERR_MODEL_INVALID",
+                -10: "RKNN_ERR_DEVICE_UNMATCH",
+                -13: "RKNN_ERR_TARGET_PLATFORM_UNMATCH",
+            }
+            hint = f" ({err_names[ret]})" if ret in err_names else ""
             raise RuntimeError(
-                f"rknn_init failed for '{self.model_path}' with code {ret}"
+                f"rknn_init failed for '{self.model_path}' with code {ret}{hint}"
             )
         self._ctx = int(ctx.value)
         try:
