@@ -1,4 +1,4 @@
-const CACHE_NAME = "rkllm-pwa-v7";
+const CACHE_NAME = "rkllm-pwa-v9";
 const CORE_STATIC_ASSETS = [
   "/",
   "/index.html",
@@ -34,12 +34,14 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
-  // Always bypass API, health, and authenticated requests so SSE streams and auth are never cached.
+  // Always bypass API, health, no-store, and authenticated requests so SSE streams and auth are never cached.
   if (
     event.request.method !== "GET" ||
+    event.request.cache === "no-store" ||
     url.pathname.startsWith("/v1/") ||
     url.pathname === "/health" ||
-    event.request.headers.has("Authorization")
+    event.request.headers.has("Authorization") ||
+    event.request.headers.has("X-RKLLM-Harness-Token")
   ) {
     return;
   }

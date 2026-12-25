@@ -7,6 +7,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="RKLLM" />
+  <meta name="rkllm-harness-token" content="" />
   <title>RKLLM Chat</title>
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   <link rel="apple-touch-icon" href="/icon.svg" />
@@ -1219,6 +1220,67 @@
         return key ? { "Authorization": "Bearer " + key } : {};
       }
 
+      let currentHarnessToken = (
+        (document.querySelector('meta[name="rkllm-harness-token"]') || {}).getAttribute
+          ? document.querySelector('meta[name="rkllm-harness-token"]').getAttribute("content")
+          : ""
+      ) || "";
+      currentHarnessToken = currentHarnessToken.trim();
+      let harnessTokenRefreshPromise = null;
+
+      function harnessHeaders(apiKeyOverride) {
+        const headers = authHeaders(apiKeyOverride);
+        if (currentHarnessToken) {
+          headers["X-RKLLM-Harness-Token"] = currentHarnessToken;
+        }
+        return headers;
+      }
+
+      async function refreshHarnessToken() {
+        if (harnessTokenRefreshPromise) return harnessTokenRefreshPromise;
+        harnessTokenRefreshPromise = (async () => {
+          try {
+            const resp = await fetch("/", { cache: "no-store", credentials: "same-origin" });
+            if (!resp.ok) return false;
+            const html = await resp.text();
+            const match = html.match(/<meta\s+name="rkllm-harness-token"\s+content="([^"]+)"/i);
+            if (match && match[1] && match[1].trim() && match[1].trim() !== currentHarnessToken) {
+              currentHarnessToken = match[1].trim();
+              const metaEl = document.querySelector('meta[name="rkllm-harness-token"]');
+              if (metaEl) metaEl.setAttribute("content", currentHarnessToken);
+              log("harness token refreshed");
+              return true;
+            }
+          } catch (err) {
+            warn("harness token refresh failed", err);
+          } finally {
+            harnessTokenRefreshPromise = null;
+          }
+          return false;
+        })();
+        return harnessTokenRefreshPromise;
+      }
+
+      async function fetchWithHarnessAuth(url, init, apiKeyOverride) {
+        const opts = init ? { ...init } : {};
+        const baseHeaders = opts.headers ? { ...opts.headers } : {};
+        const key = (typeof apiKeyOverride === "string" ? apiKeyOverride : currentApiKey || "").trim();
+        let resp = await fetch(url, {
+          ...opts,
+          headers: { ...baseHeaders, ...harnessHeaders(apiKeyOverride) }
+        });
+        if (resp.status === 401 && !key && !(opts.signal && opts.signal.aborted)) {
+          const refreshed = await refreshHarnessToken();
+          if (refreshed && !(opts.signal && opts.signal.aborted)) {
+            resp = await fetch(url, {
+              ...opts,
+              headers: { ...baseHeaders, ...harnessHeaders(apiKeyOverride) }
+            });
+          }
+        }
+        return resp;
+      }
+
       // --- Null-origin WASM sandbox bridge ---
       const sandboxIframe = document.getElementById("wasm-sandbox");
       let sandboxReady = false;
@@ -1276,9 +1338,10 @@
             return;
           }
           try {
-            const resp = await fetch("/vendor/pyodide/" + encodeURIComponent(filename), {
-              headers: authHeaders()
-            });
+            const resp = await fetchWithHarnessAuth(
+              "/vendor/pyodide/" + encodeURIComponent(filename),
+              {}
+            );
             if (!resp.ok) {
               throw new Error("HTTP " + resp.status + " fetching " + filename);
             }
@@ -1348,9 +1411,8 @@
       async function loadPyodideCoreAssets(apiKey) {
         if (cachedPyodideCore) return cachedPyodideCore;
         const t0 = performance.now();
-        const headers = authHeaders(apiKey);
         const names = [
-          "pyodide.mjs",
+          "pyodide.js",
           "pyodide.asm.mjs",
           "pyodide.asm.wasm",
           "python_stdlib.zip",
@@ -1358,7 +1420,7 @@
         ];
         const fetched = await Promise.all(
           names.map(async (name) => {
-            const resp = await fetch("/vendor/pyodide/" + name, { headers });
+            const resp = await fetchWithHarnessAuth("/vendor/pyodide/" + name, {}, apiKey);
             if (!resp.ok) {
               throw new Error("Failed to load Pyodide core asset " + name + " (HTTP " + resp.status + ")");
             }
@@ -2060,23 +2122,23 @@
           try {
             if (name === "web_fetch") {
               const url = typeof parsedArgs.url === "string" ? parsedArgs.url : String(parsedArgs.url || "");
-              const headers = {
-                "Content-Type": "application/json",
-                ...authHeaders(apiKey)
-              };
               const fetchCtrl = new AbortController();
               activeToolFetchController = fetchCtrl;
               let resp;
               try {
-                resp = await fetch("/v1/tools/fetch", {
-                  method: "POST",
-                  headers,
-                  signal: fetchCtrl.signal,
-                  body: JSON.stringify({
-                    url,
-                    max_chars: parsedArgs.max_chars || 12000
-                  })
-                });
+                resp = await fetchWithHarnessAuth(
+                  "/v1/tools/fetch",
+                  {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    signal: fetchCtrl.signal,
+                    body: JSON.stringify({
+                      url,
+                      max_chars: parsedArgs.max_chars || 12000
+                    })
+                  },
+                  apiKey
+                );
               } finally {
                 if (activeToolFetchController === fetchCtrl) {
                   activeToolFetchController = null;
@@ -2155,9 +2217,11 @@
                   transfer.push(copy);
                 }
                 payload.assets = clonedAssets;
-                pyodideWorkerInitialized = true;
               }
               const res = await runInSandbox(payload, transfer);
+              if (res.pyodideReady) {
+                pyodideWorkerInitialized = true;
+              }
               sendToolResult(Boolean(res.ok), formatSandboxOutput(res), res.images || []);
               return;
             }

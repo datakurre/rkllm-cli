@@ -11,6 +11,7 @@ from fastapi import HTTPException
 from fastapi import Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from fastapi.responses import HTMLResponse
 from fastapi.responses import JSONResponse
 from fastapi.responses import StreamingResponse
 from pathlib import Path
@@ -51,6 +52,7 @@ import asyncio
 import hmac
 import json
 import logging
+import secrets
 import sys
 import threading
 import time
@@ -1735,6 +1737,56 @@ def _sse_line(payload: dict[str, Any]) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
+_HARNESS_TOKEN_META_PLACEHOLDER = '<meta name="rkllm-harness-token" content="" />'
+
+
+def _inject_harness_token(html: str, token: str) -> str:
+    meta_tag = f'<meta name="rkllm-harness-token" content="{token}" />'
+    if _HARNESS_TOKEN_META_PLACEHOLDER in html:
+        return html.replace(_HARNESS_TOKEN_META_PLACEHOLDER, meta_tag, 1)
+    idx = html.lower().find("</head>")
+    if idx != -1:
+        return html[:idx] + f"  {meta_tag}\n" + html[idx:]
+    return meta_tag + "\n" + html
+
+
+class _ScopedCORSMiddleware:
+    """Apply wildcard CORS only to OpenAI-compatible API and /health endpoints,
+    never to WebUI HTML/static files or same-origin harness endpoints."""
+
+    def __init__(self, app):
+        self._app = app
+        self._cors = CORSMiddleware(
+            app,
+            allow_origins=["*"],
+            allow_credentials=False,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
+
+    @staticmethod
+    def _allows_wildcard_cors(path: str) -> bool:
+        if path in (
+            "/health",
+            "/v1/chat/completions",
+            "/v1/completions",
+            "/v1/kv_cache/clear",
+            "/v1/models",
+        ):
+            return True
+        if path.startswith("/v1/models/") and path != "/v1/models/select":
+            return True
+        return False
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http" and self._allows_wildcard_cors(
+            scope.get("path", "")
+        ):
+            await self._cors(scope, receive, send)
+            return
+        await self._app(scope, receive, send)
+
+
 def create_app(
     engine: RKLLMServerEngine,
     *,
@@ -1755,14 +1807,10 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.engine = engine
+    harness_token = secrets.token_urlsafe(32)
+    app.state.harness_token = harness_token
 
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=False,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    app.add_middleware(_ScopedCORSMiddleware)
 
     @app.exception_handler(HTTPException)
     async def _http_exc_handler(_request: Request, exc: HTTPException):
@@ -1788,10 +1836,10 @@ def create_app(
 
     async def verify_same_origin(request: Request):
         sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
-        if sec_fetch_site == "cross-site":
+        if sec_fetch_site in ("cross-site", "same-site"):
             raise HTTPException(
                 status_code=403,
-                detail="Cross-site browser requests are not allowed for this endpoint.",
+                detail="Cross-origin browser requests are not allowed for this endpoint.",
             )
         origin = (request.headers.get("origin") or "").strip()
         if not origin:
@@ -1814,6 +1862,24 @@ def create_app(
             raise HTTPException(
                 status_code=403,
                 detail="Cross-origin browser requests are not allowed for this endpoint.",
+            )
+
+    async def verify_harness_auth(
+        request: Request,
+        authorization: str | None = Header(default=None),
+        x_rkllm_harness_token: str | None = Header(
+            default=None, alias="X-RKLLM-Harness-Token"
+        ),
+    ):
+        await verify_same_origin(request)
+        if engine.config.api_key:
+            await verify_auth(authorization=authorization)
+            return
+        token = (x_rkllm_harness_token or "").strip()
+        if not token or not hmac.compare_digest(token, harness_token):
+            raise HTTPException(
+                status_code=401,
+                detail="Missing or invalid WebUI harness token. Reload the page if the server was restarted.",
             )
 
     webui_root: Path | None = None
@@ -2028,7 +2094,7 @@ def create_app(
 
     @app.post(
         "/v1/tools/fetch",
-        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+        dependencies=[Depends(verify_harness_auth)],
     )
     async def tools_web_fetch(req: WebFetchRequest):
         if not engine.config.enable_web_fetch:
@@ -2044,7 +2110,7 @@ def create_app(
     @app.get(
         "/vendor/pyodide/{filename}",
         include_in_schema=False,
-        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+        dependencies=[Depends(verify_harness_auth)],
     )
     async def vendor_pyodide_asset(filename: str):
         if resolved_pyodide_cache is None:
@@ -2058,9 +2124,9 @@ def create_app(
         except PyodideCacheError as exc:
             return _openai_error(exc.status_code, exc.message)
         # Only versioned wheel filenames are safely immutable across Pyodide upgrades;
-        # unversioned core filenames (pyodide.mjs, pyodide-lock.json, etc.) use ETag revalidation.
+        # unversioned core filenames (pyodide.js, pyodide-lock.json, etc.) use ETag revalidation.
         cache_control = (
-            "public, max-age=31536000, immutable"
+            "private, max-age=31536000, immutable"
             if filename.lower().endswith(".whl")
             else "no-cache"
         )
@@ -3232,13 +3298,29 @@ def create_app(
                 )
             return FileResponse(asset_path, media_type=media_type, headers=headers)
 
+        def _serve_index_html() -> HTMLResponse:
+            asset_path = webui_root / "index.html"
+            if not asset_path.is_file():
+                raise HTTPException(
+                    status_code=404, detail="WebUI asset 'index.html' not found"
+                )
+            raw_html = asset_path.read_text(encoding="utf-8")
+            injected = _inject_harness_token(raw_html, harness_token)
+            return HTMLResponse(
+                content=injected,
+                headers={
+                    "Cache-Control": "no-store",
+                    "Content-Security-Policy": _index_csp,
+                },
+            )
+
         @app.get("/", include_in_schema=False)
         async def webui_index():
-            return _serve_asset("index.html")
+            return _serve_index_html()
 
         @app.get("/index.html", include_in_schema=False)
         async def webui_index_html():
-            return _serve_asset("index.html")
+            return _serve_index_html()
 
         @app.get("/sandbox.html", include_in_schema=False)
         async def webui_sandbox_html():

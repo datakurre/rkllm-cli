@@ -595,7 +595,7 @@ def test_server_tools_fetch_sandbox_csp_and_vendor_routes(tmp_path):
         )
         assert s_pfwd == 200
 
-        # Versioned wheel gets immutable Cache-Control
+        # Versioned wheel gets private immutable Cache-Control
         s_pwhl, h_pwhl, b_pwhl = await asgi_request(
             app,
             "GET",
@@ -603,21 +603,31 @@ def test_server_tools_fetch_sandbox_csp_and_vendor_routes(tmp_path):
             headers=auth_hdr,
         )
         assert s_pwhl == 200
+        assert "private" in h_pwhl["cache-control"]
         assert "immutable" in h_pwhl["cache-control"]
         assert b_pwhl == py_wheel
+
+        # Harness token alone must NEVER bypass configured --api-key
+        s_bypass, _, _ = await asgi_request(
+            app,
+            "GET",
+            "/vendor/pyodide/pyodide.asm.wasm",
+            headers={"X-RKLLM-Harness-Token": app.state.harness_token},
+        )
+        assert s_bypass == 401
 
         s_pbad, _, _ = await asgi_request(
             app, "GET", "/vendor/pyodide/unknown.whl", headers=auth_hdr
         )
         assert s_pbad == 404
 
-        # /v1/tools/fetch requires Bearer auth, rejects cross-origin/cross-site, and enforces SSRF blocklist
+        # /v1/tools/fetch requires Bearer auth, rejects cross-origin/cross-site/same-site, and enforces SSRF blocklist
         s_noauth, _, _ = await asgi_request(
             app, "POST", "/v1/tools/fetch", json_body={"url": "http://100.64.0.1/"}
         )
         assert s_noauth == 401
 
-        s_xorigin, _, _ = await asgi_request(
+        s_xorigin, h_xorigin, _ = await asgi_request(
             app,
             "POST",
             "/v1/tools/fetch",
@@ -625,6 +635,7 @@ def test_server_tools_fetch_sandbox_csp_and_vendor_routes(tmp_path):
             json_body={"url": "https://public.example/"},
         )
         assert s_xorigin == 403
+        assert "access-control-allow-origin" not in h_xorigin
 
         s_xsite, _, _ = await asgi_request(
             app,
@@ -634,6 +645,15 @@ def test_server_tools_fetch_sandbox_csp_and_vendor_routes(tmp_path):
             json_body={"url": "https://public.example/"},
         )
         assert s_xsite == 403
+
+        s_ssite, _, _ = await asgi_request(
+            app,
+            "POST",
+            "/v1/tools/fetch",
+            headers={**auth_hdr, "Sec-Fetch-Site": "same-site"},
+            json_body={"url": "https://public.example/"},
+        )
+        assert s_ssite == 403
 
         s_ssrf, _, b_ssrf = await asgi_request(
             app,
@@ -650,6 +670,129 @@ def test_server_tools_fetch_sandbox_csp_and_vendor_routes(tmp_path):
         assert "Blocked" in json.loads(b_ssrf)["error"]["message"]
 
     run_with_engine(engine, scenario)
+
+
+def test_harness_token_auth_without_api_key_and_scoped_cors(tmp_path):
+    (tmp_path / "index.html").write_text(
+        '<html><head><meta name="rkllm-harness-token" content="" /></head><body>PWA</body></html>',
+        encoding="utf-8",
+    )
+    py_wasm = b"\x00asm\x01\x00\x00\x00py"
+    py_lock = json.dumps({"packages": {}}).encode("utf-8")
+    py_lock_path = tmp_path / "vendor" / "pyodide" / "pyodide-lock.json"
+    py_lock_path.parent.mkdir(parents=True)
+    py_lock_path.write_bytes(py_lock)
+
+    py_cache = PyodideAssetCache(
+        cache_dir=tmp_path / "py-cache",
+        lockfile_path=py_lock_path,
+        core_hashes={
+            "pyodide-lock.json": hashlib.sha256(py_lock).hexdigest(),
+            "pyodide.asm.wasm": hashlib.sha256(py_wasm).hexdigest(),
+        },
+        fetcher=lambda _url, _m: py_wasm,
+    )
+
+    fake = MockStreamingRKLLMLib()
+    cfg = ServerConfig(
+        model_path="/models/Qwen3.5-9B.rkllm",
+        model_name="Qwen/Qwen3.5-9B",
+        api_key=None,
+        webui_dir=str(tmp_path),
+    )
+    engine = RKLLMServerEngine(cfg, rkllm_lib=fake)
+    app = create_app(engine, pyodide_cache=py_cache)
+
+    async def scenario(_unused):
+        # /health keeps wildcard CORS for external OpenAI clients
+        s_h, h_h, _ = await asgi_request(
+            app, "GET", "/health", headers={"Origin": "https://client.example"}
+        )
+        assert s_h == 200
+        assert h_h.get("access-control-allow-origin") == "*"
+
+        # GET / injects per-boot harness token, sets no-store, and NEVER sends wildcard CORS
+        s_idx, h_idx, b_idx = await asgi_request(
+            app, "GET", "/", headers={"Origin": "https://evil.example"}
+        )
+        assert s_idx == 200
+        assert h_idx["cache-control"] == "no-store"
+        assert "access-control-allow-origin" not in h_idx
+        html = b_idx.decode("utf-8")
+        token = app.state.harness_token
+        assert f'<meta name="rkllm-harness-token" content="{token}" />' in html
+
+        # Without --api-key, /vendor/pyodide/* and /v1/tools/fetch still require X-RKLLM-Harness-Token
+        s_p_no, _, _ = await asgi_request(
+            app, "GET", "/vendor/pyodide/pyodide.asm.wasm"
+        )
+        assert s_p_no == 401
+
+        s_p_bad, _, _ = await asgi_request(
+            app,
+            "GET",
+            "/vendor/pyodide/pyodide.asm.wasm",
+            headers={"X-RKLLM-Harness-Token": "wrong-token"},
+        )
+        assert s_p_bad == 401
+
+        s_p_same_site, _, _ = await asgi_request(
+            app,
+            "GET",
+            "/vendor/pyodide/pyodide.asm.wasm",
+            headers={
+                "X-RKLLM-Harness-Token": token,
+                "Sec-Fetch-Site": "same-site",
+            },
+        )
+        assert s_p_same_site == 403
+
+        s_p_ok, h_p_ok, b_p_ok = await asgi_request(
+            app,
+            "GET",
+            "/vendor/pyodide/pyodide.asm.wasm",
+            headers={
+                "X-RKLLM-Harness-Token": token,
+                "Sec-Fetch-Site": "same-origin",
+            },
+        )
+        assert s_p_ok == 200
+        assert "access-control-allow-origin" not in h_p_ok
+        assert b_p_ok == py_wasm
+
+        s_f_no, _, _ = await asgi_request(
+            app, "POST", "/v1/tools/fetch", json_body={"url": "http://100.64.0.1/"}
+        )
+        assert s_f_no == 401
+
+        s_f_ok, _, b_f_ok = await asgi_request(
+            app,
+            "POST",
+            "/v1/tools/fetch",
+            headers={
+                "X-RKLLM-Harness-Token": token,
+                "Sec-Fetch-Site": "same-origin",
+            },
+            json_body={"url": "http://100.64.0.1/secret"},
+        )
+        # Passed harness auth and hit SSRF blocklist (403)
+        assert s_f_ok == 403
+        assert "Blocked" in json.loads(b_f_ok)["error"]["message"]
+
+    run_with_engine(engine, scenario)
+
+
+def test_sandbox_html_avoids_blob_esm_import_for_pyodide():
+    from pathlib import Path
+
+    sandbox_src = (
+        Path(__file__).resolve().parent.parent / "webui" / "sandbox.html"
+    ).read_text(encoding="utf-8")
+    assert "import(pyodideUrl)" not in sandbox_src
+    assert "import(asmUrl)" not in sandbox_src
+    assert "origImportScripts(pyodideUrl)" in sandbox_src
+    assert "origImportScripts(asmUrl)" in sandbox_src
+    assert "chr(10) + '...[truncated]'" in sandbox_src
 
 
 def test_serve_cli_has_tools_and_pyodide_options():

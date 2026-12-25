@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src blob:; connect-src 'none'; frame-ancestors 'self';" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src blob:; connect-src 'none';" />
   <title>RKLLM WASM Sandbox</title>
 </head>
 <body>
@@ -241,31 +241,67 @@
       });
     };
 
+    // Pyodide probes classic-worker support with importScripts("data:text/javascript,"),
+    // which triggers noisy CSP violations in Firefox because data: scripts stay blocked
+    // (and Pyodide 314+ rejects classic workers if that probe succeeds). Throwing here
+    // keeps data: scripts blocked without triggering browser CSP errors.
+    const origImportScripts = self.importScripts.bind(self);
+    self.importScripts = (...urls) => {
+      if (urls.some((u) => typeof u === "string" && u.startsWith("data:"))) {
+        throw new Error("data: scripts are disabled in sandbox");
+      }
+      origImportScripts(...urls);
+    };
+
     async function ensurePyodide(assets) {
       if (pyodide) return pyodide;
-      if (!assets || !assets["pyodide.mjs"] || !assets["pyodide.asm.mjs"]) {
+      if (!assets || !assets["pyodide.js"] || !assets["pyodide.asm.mjs"]) {
         throw new Error("Pyodide core assets missing for worker initialization");
       }
       coreAssets = assets;
+      // Load Pyodide via classic importScripts() instead of ES module import(blobUrl).
+      // Dynamic import() uses CORS fetch mode, which WebKit/Safari rejects for blob:null/...
+      // URLs created inside a null-origin sandboxed iframe.
       const pyodideUrl = URL.createObjectURL(
-        new Blob([assets["pyodide.mjs"]], { type: "application/javascript" })
+        new Blob([assets["pyodide.js"]], { type: "application/javascript" })
       );
-      const asmUrl = URL.createObjectURL(
-        new Blob([assets["pyodide.asm.mjs"]], { type: "application/javascript" })
-      );
-      const [{ loadPyodide }, asmMod] = await Promise.all([
-        import(pyodideUrl),
-        import(asmUrl)
-      ]);
-      URL.revokeObjectURL(pyodideUrl);
-      URL.revokeObjectURL(asmUrl);
+      try {
+        origImportScripts(pyodideUrl);
+      } finally {
+        URL.revokeObjectURL(pyodideUrl);
+      }
+      if (typeof self.loadPyodide !== "function") {
+        throw new Error("Pyodide classic loader did not expose loadPyodide");
+      }
 
-      pyodide = await loadPyodide({
+      const asmSourceRaw = new TextDecoder("utf-8").decode(assets["pyodide.asm.mjs"]);
+      const asmExportRe = /\\bexport\\s+default\\s+_createPyodideModule\\s*;?/;
+      if (!asmExportRe.test(asmSourceRaw)) {
+        throw new Error("Unexpected pyodide.asm.mjs format (missing default export)");
+      }
+      const asmClassicSource = asmSourceRaw
+        .replace(/\\bimport\\.meta\\.url\\b/g, JSON.stringify(PY_ORIGIN + "pyodide.asm.mjs"))
+        .replace(asmExportRe, "self.__rkllmCreatePyodideModule = _createPyodideModule;");
+      const asmUrl = URL.createObjectURL(
+        new Blob([asmClassicSource], { type: "application/javascript" })
+      );
+      try {
+        origImportScripts(asmUrl);
+      } finally {
+        URL.revokeObjectURL(asmUrl);
+      }
+      const createPyodideModule = self.__rkllmCreatePyodideModule;
+      delete self.__rkllmCreatePyodideModule;
+      if (typeof createPyodideModule !== "function") {
+        throw new Error("Pyodide WASM loader did not expose _createPyodideModule");
+      }
+
+      pyodide = await self.loadPyodide({
         indexURL: PY_ORIGIN,
         stdLibURL: PY_ORIGIN + "python_stdlib.zip",
         lockFileURL: PY_ORIGIN + "pyodide-lock.json",
         packageBaseUrl: PY_ORIGIN,
-        createPyodideModule: asmMod.default
+        createPyodideModule
       });
       return pyodide;
     }
@@ -319,7 +355,7 @@
           "    _max_out = " + MAX_OUT_CHARS,
           "    _max_figs = " + MAX_FIGS,
           "    def _cap(s):",
-          "        return s if len(s) <= _max_out else s[:_max_out] + '\\n...[truncated]'",
+          "        return s if len(s) <= _max_out else s[:_max_out] + chr(10) + '...[truncated]'",
           "    os.environ['MPLBACKEND'] = 'Agg'",
           "    __files__ = json.loads(__files_json__)",
           "    __fdir__ = pathlib.Path('/files')",
@@ -365,7 +401,8 @@
           stderr: parsed.stderr || "",
           result: "",
           error: parsed.error || "",
-          images: Array.isArray(parsed.images) ? parsed.images : []
+          images: Array.isArray(parsed.images) ? parsed.images : [],
+          pyodideReady: Boolean(pyodide)
         });
       } catch (err) {
         self.postMessage({
@@ -374,7 +411,8 @@
           stdout: "",
           stderr: "",
           error: (err && err.message) ? err.message : String(err),
-          images: []
+          images: [],
+          pyodideReady: Boolean(pyodide)
         });
       }
     };
@@ -565,7 +603,8 @@
         stderr: capText(data.stderr),
         result: capText(data.result),
         error: capText(data.error),
-        images: safeImgs
+        images: safeImgs,
+        pyodideReady: Boolean(data.pyodideReady)
       }, "*");
     };
     pyodideWorker.onerror = (err) => {
