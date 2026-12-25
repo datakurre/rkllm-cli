@@ -114,6 +114,7 @@ class ServeFileConfig:
     pyodide_max_cache_mb: int | None = None
     perf: bool | None = None
     log_level: str | None = None
+    trace_file: str | None = None
 
 
 def _pick(
@@ -318,4 +319,5 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
         ),
         perf=bool(server_sec["perf"]) if "perf" in server_sec else None,
         log_level=str(server_sec["log_level"]) if "log_level" in server_sec else None,
+        trace_file=_resolve_path_value(server_sec.get("trace_file"), base_dir),
     )

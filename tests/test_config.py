@@ -29,6 +29,7 @@ host = "0.0.0.0"
 port = 9090
 default_model = "Qwen/Qwen3.5-9B"
 perf = true
+trace_file = "./traces/requests.jsonl"
 
 [defaults]
 max_context_len = 16384
@@ -54,6 +55,7 @@ max_context_len = 8192
     assert cfg.host == "0.0.0.0"
     assert cfg.port == 9090
     assert cfg.perf is True
+    assert cfg.trace_file == str((tmp_path / "traces" / "requests.jsonl").resolve())
     assert cfg.default_model == "Qwen/Qwen3.5-9B"
     assert list(cfg.models.keys()) == ["Qwen/Qwen3.5-9B", "google/gemma-4-12B-it"]
 

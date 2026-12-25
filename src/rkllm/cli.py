@@ -9,6 +9,7 @@ import os
 import sys
 import typer
 
+
 cli = typer.Typer(help="RKLLM Runtime v2.0.0 CLI")
 
 
@@ -539,6 +540,13 @@ def serve(
         str,
         typer.Option(help="Uvicorn log level (critical, error, warning, info, debug)."),
     ] = "info",
+    trace_file: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_TRACE_FILE",
+            help="Optional JSONL file path to log full request prompts, raw model outputs, sampling params, and stats for debugging.",
+        ),
+    ] = None,
 ):
     from click.core import ParameterSource
     from rkllm.chat import resolve_chat_template
@@ -547,7 +555,40 @@ def serve(
     from rkllm.server import create_app
     from rkllm.server import RKLLMServerEngine
     from rkllm.server import ServerConfig
+    import logging
     import uvicorn
+
+    class _HealthAccessLogFilter(logging.Filter):
+        def filter(self, record: logging.LogRecord) -> bool:
+            # Suppress noisy 200 OK GET /health access log lines unless debug logging is active
+            args = record.args
+            if isinstance(args, tuple) and len(args) >= 5:
+                method, path, status = args[1], args[2], args[4]
+                if method == "GET" and path == "/health" and status == 200:
+                    return False
+            msg = record.getMessage()
+            return not ('"GET /health ' in msg and msg.rstrip().endswith(" 200"))
+
+    def _configure_server_logging(level_name: str) -> None:
+        level = getattr(logging, level_name.upper(), logging.INFO)
+        rkllm_logger = logging.getLogger("rkllm")
+        rkllm_logger.setLevel(level)
+        if not rkllm_logger.handlers:
+            handler = logging.StreamHandler(sys.stderr)
+            handler.setFormatter(
+                logging.Formatter(
+                    "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+                    datefmt="%Y-%m-%dT%H:%M:%S",
+                )
+            )
+            rkllm_logger.addHandler(handler)
+            rkllm_logger.propagate = False
+        if level > logging.DEBUG:
+            access_logger = logging.getLogger("uvicorn.access")
+            if not any(
+                isinstance(f, _HealthAccessLogFilter) for f in access_logger.filters
+            ):
+                access_logger.addFilter(_HealthAccessLogFilter())
 
     def _from_cli(param_name: str) -> bool:
         return ctx.get_parameter_source(param_name) == ParameterSource.COMMANDLINE
@@ -608,6 +649,12 @@ def serve(
             if (_from_cli("log_level") or file_cfg.log_level is None)
             else file_cfg.log_level
         )
+        eff_trace_file = (
+            trace_file
+            if (_from_cli("trace_file") or file_cfg.trace_file is None)
+            else file_cfg.trace_file
+        )
+        _configure_server_logging(eff_log_level)
 
         selected_name = model_name or model or file_cfg.default_model
         assert selected_name is not None
@@ -652,6 +699,7 @@ def serve(
             pyodide_cache_dir=eff_pyodide_cache_dir,
             pyodide_max_cache_mb=eff_pyodide_max_cache_mb,
             show_perf=eff_perf,
+            trace_file=eff_trace_file,
             models=file_cfg.models,
         )
         engine = RKLLMServerEngine(server_cfg)
@@ -711,7 +759,9 @@ def serve(
         pyodide_cache_dir=pyodide_cache_dir,
         pyodide_max_cache_mb=pyodide_max_cache_mb,
         show_perf=perf,
+        trace_file=trace_file,
     )
+    _configure_server_logging(log_level)
     engine = RKLLMServerEngine(server_cfg)
     app = create_app(engine)
     uvicorn.run(app, host=host, port=port, log_level=log_level)
@@ -733,6 +783,12 @@ def top(
             help="RKLLM server /health URL to poll (pass empty string to disable).",
         ),
     ] = "http://127.0.0.1:8080/health",
+    health_interval: Annotated[
+        float,
+        typer.Option(
+            help="Minimum seconds between /health HTTP polls (default 5.0s).",
+        ),
+    ] = 5.0,
     once: Annotated[
         bool,
         typer.Option(
@@ -747,6 +803,7 @@ def top(
     run_monitor(
         interval=interval,
         health_url=url if (url and url.strip()) else None,
+        health_interval=health_interval,
         once=once,
     )
 

@@ -1116,8 +1116,11 @@ processNextToolCall model =
                         else if nextCall.name == "search_document" then
                             "Searching attached document…"
 
-                        else
+                        else if nextCall.name == "run_js" then
                             "Running JS WASM sandbox…"
+
+                        else
+                            "Running tool " ++ nextCall.name ++ "…"
 
                     running =
                         { mRest
@@ -1177,12 +1180,50 @@ dispatchToolCall model call =
             , ( "name", Encode.string call.name )
             , ( "arguments", Encode.string call.arguments )
             , ( "apiKey", Encode.string model.settings.apiKey )
+            , ( "availableTools", Encode.list Encode.string (buildEnabledToolNames model) )
             , ( "files"
               , Encode.object
                     (List.map (\f -> ( f.name, Encode.string f.content )) model.attachedFiles)
               )
             ]
         )
+
+
+buildEnabledToolNames : Model -> List String
+buildEnabledToolNames model =
+    let
+        ( srvFetch, srvQjs, srvPy ) =
+            case model.health of
+                HealthOk h ->
+                    ( h.webFetch, h.quickjs, h.pyodide )
+
+                _ ->
+                    ( True, True, True )
+    in
+    (if model.settings.enableWebFetch && srvFetch then
+        [ "web_fetch" ]
+
+     else
+        []
+    )
+        ++ (if model.settings.enableJsSandbox && srvQjs then
+                [ "run_js" ]
+
+            else
+                []
+           )
+        ++ (if model.settings.enablePySandbox && srvPy then
+                [ "run_python" ]
+
+            else
+                []
+           )
+        ++ (if not (List.isEmpty model.attachedFiles) then
+                [ "read_document", "search_document" ]
+
+            else
+                []
+           )
 
 
 extractUrlArg : String -> String

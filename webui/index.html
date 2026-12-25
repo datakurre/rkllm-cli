@@ -1724,7 +1724,7 @@
       // --- Tool execution port ---
       if (app.ports.executeTool) {
         app.ports.executeTool.subscribe(async (req) => {
-          const { callId, name, arguments: rawArgs, apiKey, files } = req;
+          const { callId, name, arguments: rawArgs, apiKey, files, availableTools } = req;
           if (typeof apiKey === "string") {
             currentApiKey = apiKey;
           }
@@ -1864,8 +1864,14 @@
               return;
             }
 
-            warn("unknown tool requested", name);
-            sendToolResult(false, "Unknown tool: " + name, []);
+            const availList = Array.isArray(availableTools)
+              ? availableTools.filter((t) => typeof t === "string" && t)
+              : [];
+            const availSuffix = availList.length > 0
+              ? (". Available tools: " + availList.join(", "))
+              : "";
+            warn("unknown tool requested", { name, availableTools: availList });
+            sendToolResult(false, "Unknown tool: " + name + availSuffix, []);
           } catch (err) {
             if (err && (err.name === "AbortError" || err.isCancelled)) {
               warn("tool execution cancelled", name);
@@ -1964,6 +1970,14 @@
                 if (!data || data === "[DONE]") continue;
                 try {
                   const ev = JSON.parse(data);
+                  if (ev.error) {
+                    const errMsg = typeof ev.error === "string"
+                      ? ev.error
+                      : (ev.error.message || JSON.stringify(ev.error));
+                    logErr("stream error event", ev.error);
+                    app.ports.onStreamEvent.send({ type: "error", message: errMsg });
+                    return;
+                  }
                   if (ev.usage) {
                     promptTokens = ev.usage.prompt_tokens || promptTokens;
                     completionTokens = ev.usage.completion_tokens || completionTokens;

@@ -474,6 +474,7 @@ def run_monitor(
     *,
     interval: float = 1.0,
     health_url: str | None = "http://127.0.0.1:8080/health",
+    health_interval: float = 5.0,
     once: bool = False,
 ) -> None:
     is_tty = sys.stdout.isatty()
@@ -485,11 +486,28 @@ def run_monitor(
         print(render_dashboard(snap, interval=interval, color=is_tty))
         return
 
+    cached_health: dict | None = None
+    last_health_poll: float = 0.0
+    eff_health_interval = max(0.2, float(health_interval))
+
     try:
         if is_tty:
             sys.stdout.write("\033[?25l")  # hide cursor
         while True:
-            snap, prev_cpu = collect_snapshot(prev_cpu=prev_cpu, health_url=health_url)
+            now = time.monotonic()
+            should_poll_health = bool(health_url) and (
+                last_health_poll == 0.0
+                or (now - last_health_poll) >= eff_health_interval
+            )
+            snap, prev_cpu = collect_snapshot(
+                prev_cpu=prev_cpu,
+                health_url=health_url if should_poll_health else None,
+            )
+            if should_poll_health:
+                cached_health = snap.server_health
+                last_health_poll = now
+            elif health_url:
+                snap.server_health = cached_health
             frame = render_dashboard(snap, interval=interval, color=is_tty)
             if is_tty:
                 sys.stdout.write("\033[H\033[2J")

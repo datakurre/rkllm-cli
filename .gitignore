@@ -4,4 +4,5 @@ __pycache__
 devenv.local.nix
 pi-session-*.html
 result
+rkllm-transcript-*.md
 session-*.md

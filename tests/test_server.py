@@ -38,10 +38,12 @@ class MockStreamingRKLLMLib:
         *,
         chunk_delay: float = 0.0,
         error_on_run: bool = False,
+        error_after_chunks: int | None = None,
     ):
         self.responses = list(responses or [[b"Hello ", b"world!"]])
         self.chunk_delay = chunk_delay
         self.error_on_run = error_on_run
+        self.error_after_chunks = error_after_chunks
 
         self.init_param = None
         self.init_callback = None
@@ -213,6 +215,16 @@ class MockStreamingRKLLMLib:
                 res = RKLLMResult(text=raw_bytes, token_id=token_idx)
                 cb(ctypes.pointer(res), None, LLMCallState.RKLLM_RUN_NORMAL)
                 emitted += 1
+                if (
+                    self.error_after_chunks is not None
+                    and emitted >= self.error_after_chunks
+                ):
+                    cb(
+                        ctypes.POINTER(RKLLMResult)(),
+                        None,
+                        LLMCallState.RKLLM_RUN_ERROR,
+                    )
+                    return -1
 
             if not self._abort_flag.is_set():
                 eos_res = RKLLMResult(text=b"", token_id=999)
@@ -1170,6 +1182,221 @@ def test_webui_static_serving(tmp_path):
     run_with_engine(engine, scenario)
 
 
+def test_streaming_errors_and_context_length_exceeded():
+    # 1. Pre-stream error with oversized prompt returns HTTP 400 context_length_exceeded
+    #    (not HTTP 200 with silent empty finish_reason="stop" and [DONE])
+    overflow_fake = MockStreamingRKLLMLib(error_on_run=True)
+    overflow_engine = RKLLMServerEngine(
+        ServerConfig(
+            model_path="/models/Qwen3.5-9B.rkllm",
+            model_name="Qwen/Qwen3.5-9B",
+            max_context_len=1024,
+            checkpoint=True,
+        ),
+        rkllm_lib=overflow_fake,
+    )
+
+    async def overflow_scenario(app):
+        huge_tool_output = "x" * 3000
+        status, _, body = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-9B",
+                "messages": [
+                    {"role": "user", "content": "Build game"},
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_1",
+                        "content": huge_tool_output,
+                    },
+                ],
+                "stream": True,
+            },
+        )
+        assert status == 400
+        err_json = json.loads(body)
+        assert err_json["error"]["code"] == "context_length_exceeded"
+        assert err_json["error"]["type"] == "invalid_request_error"
+        assert "maximum context length" in err_json["error"]["message"]
+        # KV cache cleared on error even when checkpoint=True
+        assert overflow_fake.cleared_kv == [0]
+
+        # Short prompt pre-stream error returns HTTP 500 server_error
+        s500, _, b500 = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-9B",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "stream": True,
+            },
+        )
+        assert s500 == 500
+        assert json.loads(b500)["error"]["type"] == "server_error"
+
+        # /v1/completions streaming pre-stream overflow also returns HTTP 400
+        sc, _, bc = await asgi_request(
+            app,
+            "POST",
+            "/v1/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-9B",
+                "prompt": huge_tool_output,
+                "stream": True,
+            },
+        )
+        assert sc == 400
+        assert json.loads(bc)["error"]["code"] == "context_length_exceeded"
+
+    run_with_engine(overflow_engine, overflow_scenario)
+
+    # 2. Mid-stream error after first chunk emits SSE error frame without [DONE]
+    mid_fake = MockStreamingRKLLMLib(
+        responses=[[b"partial ", b"more"], [b"recovered"]],
+        error_after_chunks=1,
+    )
+    mid_engine = RKLLMServerEngine(
+        ServerConfig(
+            model_path="/models/Qwen3.5-9B.rkllm",
+            model_name="Qwen/Qwen3.5-9B",
+            checkpoint=True,
+        ),
+        rkllm_lib=mid_fake,
+    )
+
+    async def mid_scenario(app):
+        status, _, body = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-9B",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "stream": True,
+            },
+        )
+        assert status == 200
+        raw_text = body.decode("utf-8")
+        assert "data: [DONE]" not in raw_text
+        lines = [
+            line[len("data: ") :]
+            for line in raw_text.splitlines()
+            if line.startswith("data: ")
+        ]
+        events = [json.loads(line) for line in lines]
+        assert any("error" in ev for ev in events)
+        assert not any(
+            ev.get("choices") and ev["choices"][0].get("finish_reason") == "stop"
+            for ev in events
+        )
+        assert mid_fake.cleared_kv == [0]
+
+        # Lock was cleanly released; subsequent request runs normally
+        mid_fake.error_after_chunks = None
+        s2, _, b2 = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-9B",
+                "messages": [{"role": "user", "content": "Next"}],
+                "repetition_penalty": 1.05,
+            },
+        )
+        assert s2 == 200
+        assert json.loads(b2)["choices"][0]["message"]["content"] == "recovered"
+        assert mid_fake.runs[1]["repeat_penalty"] == pytest.approx(1.05)
+
+    run_with_engine(mid_engine, mid_scenario)
+
+
+def test_request_trace_file_logs_prompt_raw_output_sampling_and_errors(tmp_path):
+    trace_path = tmp_path / "logs" / "trace.jsonl"
+    fake = MockStreamingRKLLMLib(
+        responses=[
+            [
+                b"Need weather</think>\n",
+                b"<tool_call>\n<function=web_fetch>\n<parameter=url>\nhttps://fmi.fi\n</parameter>\n</function>\n</tool_call>",
+            ]
+        ]
+    )
+    engine = RKLLMServerEngine(
+        ServerConfig(
+            model_path="/models/Qwen3.5-9B.rkllm",
+            model_name="Qwen/Qwen3.5-9B",
+            max_context_len=1024,
+            checkpoint=True,
+            trace_file=str(trace_path),
+        ),
+        rkllm_lib=fake,
+    )
+
+    async def scenario(app):
+        s1, _, _ = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-9B",
+                "messages": [{"role": "user", "content": "Weather?"}],
+                "stream": True,
+                "enable_thinking": True,
+                "temperature": 0.6,
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "web_fetch",
+                            "parameters": {"type": "object"},
+                        },
+                    }
+                ],
+            },
+        )
+        assert s1 == 200
+
+        fake.error_on_run = True
+        s2, _, _ = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-9B",
+                "messages": [{"role": "user", "content": "y" * 3000}],
+                "stream": True,
+            },
+        )
+        assert s2 == 400
+
+    run_with_engine(engine, scenario)
+
+    lines = trace_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+
+    rec1 = json.loads(lines[0])
+    assert rec1["status"] == "ok"
+    assert rec1["finish_reason"] == "tool_calls"
+    assert rec1["enable_thinking"] is True
+    assert rec1["checkpoint"] is True
+    assert rec1["tool_names"] == ["web_fetch"]
+    assert rec1["client_overrides"]["temperature"] == pytest.approx(0.6)
+    assert rec1["effective_sampling"]["temperature"] == pytest.approx(0.6)
+    assert rec1["effective_sampling"]["top_k"] == 20
+    assert rec1["effective_sampling"]["repeat_penalty"] == pytest.approx(1.0)
+    assert "<|im_start|>user\nWeather?<|im_end|>" in rec1["rendered_prompt"]
+    assert "<function=web_fetch>" in rec1["raw_output"]
+    assert rec1["parsed_reasoning"] == "Need weather"
+    assert rec1["parsed_tool_calls"][0]["function"]["name"] == "web_fetch"
+
+    rec2 = json.loads(lines[1])
+    assert rec2["status"] == "error"
+    assert rec2["error"]["code"] == "context_length_exceeded"
+    assert "maximum context length" in rec2["error"]["message"]
+
+
 def test_serve_cli_help_does_not_require_librkllmrt():
     runner = CliRunner()
     res = runner.invoke(cli, ["serve", "--help"])
@@ -1182,3 +1409,4 @@ def test_serve_cli_help_does_not_require_librkllmrt():
     assert "--api-key" in res.output
     assert "--webui-dir" in res.output
     assert "--no-webui" in res.output
+    assert "--trace-file" in res.output

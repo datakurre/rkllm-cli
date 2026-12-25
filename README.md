@@ -8,30 +8,21 @@ Both `rkllm repl` and `rkllm serve` accept either a local `.rkllm` file path or 
 
 ### RK3588 model files
 
-The following RK3588 model files can be used with `rkllm repl` or `rkllm serve`. For `serve`, pass the corresponding `--model-name`:
+The following RK3588 LLM (`.rkllm`) and matching vision encoder (`.rknn`) files are covered for `rkllm repl` and `rkllm serve`. For `serve`, pass the corresponding `--model-name` and `--vision-model`:
 
-| Model file | Server model ID |
-| --- | --- |
-| `Qwen3.5-4B-rk3588-w8a8-opt-1-hybrid-ratio-0.0.rkllm` | `Qwen/Qwen3.5-4B` |
-| `Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm` | `Qwen/Qwen3.5-9B` |
-| `gemma-4-12B-it-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm` | `google/gemma-4-12B-it` |
-| `gemma-4-E4B-it-rk3588-w8a8-opt-1-hybrid-ratio-0.0.rkllm` | `google/gemma-4-E4B-it` |
+| Server model ID | LLM model file (`.rkllm`) | Vision encoder file (`.rknn`) |
+| --- | --- | --- |
+| `ornith-ai/Ornith-1.5-9B` *(default)* | `Ornith-1.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm` | `Ornith-1.5-9B_vision_rk3588.rknn` |
+| `Qwen/Qwen3.5-9B` | `Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm` | `Qwen3.5-9B_vision_rk3588.rknn` |
+| `Qwen/Qwen3.5-4B` | `Qwen3.5-4B-rk3588-w8a8-opt-1-hybrid-ratio-0.0.rkllm` | `Qwen3.5-4B_vision_rk3588.rknn` |
 
-Start the OpenAI-compatible server with the matching command. These examples use the same host, port, context, CPU affinity, and performance options; the chat template is detected automatically from each filename and is specified explicitly here.
+Start the OpenAI-compatible server with a single model (LLM + vision). All three models use the ChatML template and hybrid linear attention, so `--chat-template chatml` and `--checkpoint` prefix reuse are recommended (`--chat-template chatml` is required for `ornith-ai/Ornith-1.5-9B`; omit `--vision-model` for text-only serving, or pass `--no-vision-keep-loaded` to load the `.rknn` encoder on demand and save RAM):
 
 ```bash
-# Qwen3.5: checkpoint prefix reuse is recommended
-rkllm serve ./Qwen3.5-4B-rk3588-w8a8-opt-1-hybrid-ratio-0.0.rkllm \
-  --model-name Qwen/Qwen3.5-4B \
-  --host 0.0.0.0 \
-  --port 8080 \
-  --max-context-len 16384 \
-  --cpu-order 4,5,6,7 \
-  --chat-template chatml \
-  --checkpoint \
-  --perf
-rkllm serve ./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
-  --model-name Qwen/Qwen3.5-9B \
+# Ornith-1.5-9B (default)
+rkllm serve ./Ornith-1.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
+  --model-name ornith-ai/Ornith-1.5-9B \
+  --vision-model ./Ornith-1.5-9B_vision_rk3588.rknn \
   --host 0.0.0.0 \
   --port 8080 \
   --max-context-len 16384 \
@@ -40,31 +31,37 @@ rkllm serve ./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
   --checkpoint \
   --perf
 
-# Gemma 4
-rkllm serve ./gemma-4-12B-it-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
-  --model-name google/gemma-4-12B-it \
+# Qwen3.5-9B
+rkllm serve ./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
+  --model-name Qwen/Qwen3.5-9B \
+  --vision-model ./Qwen3.5-9B_vision_rk3588.rknn \
   --host 0.0.0.0 \
   --port 8080 \
   --max-context-len 16384 \
   --cpu-order 4,5,6,7 \
-  --chat-template gemma4 \
+  --chat-template chatml \
+  --checkpoint \
   --perf
-rkllm serve ./gemma-4-E4B-it-rk3588-w8a8-opt-1-hybrid-ratio-0.0.rkllm \
-  --model-name google/gemma-4-E4B-it \
+
+# Qwen3.5-4B
+rkllm serve ./Qwen3.5-4B-rk3588-w8a8-opt-1-hybrid-ratio-0.0.rkllm \
+  --model-name Qwen/Qwen3.5-4B \
+  --vision-model ./Qwen3.5-4B_vision_rk3588.rknn \
   --host 0.0.0.0 \
   --port 8080 \
   --max-context-len 16384 \
   --cpu-order 4,5,6,7 \
-  --chat-template gemma4 \
+  --chat-template chatml \
+  --checkpoint \
   --perf
 ```
 
-For Nix, replace `rkllm serve` with `nix run github:datakurre/rkllm-cli -- serve` in each command. Use a context length supported by the model and device; configure clients with the same value. Binding to `0.0.0.0` makes the server reachable on network interfaces, so restrict access with a firewall or configure `--api-key` on untrusted networks.
+For Nix, replace `rkllm serve` with `nix run github:datakurre/rkllm-cli -- serve` in each command. All three models support up to `262144` native tokens, while RKLLM v2.0.0 allocates KV cache dynamically from `--max-context-len`; `16384` (a multiple of `128` for `--checkpoint` alignment) is a safe limit for 16 GB RK3588 devices with vision enabled—configure clients with the same context limit and an output limit `<= max_context_len`. Binding to `0.0.0.0` makes the server reachable on network interfaces, so restrict access with a firewall or configure `--api-key` on untrusted networks.
 
 ### Interactive REPL (`rkllm repl`)
 
 ```bash
-rkllm repl ./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
+rkllm repl ./Ornith-1.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
   --max-context-len 8192 \
   --cpu-order 4,5,6,7 \
   --perf
@@ -73,28 +70,30 @@ rkllm repl ./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
 Or run directly via Nix on `aarch64-linux` (bundles the RKLLM/RKNN runtimes and built-in web UI automatically):
 
 ```bash
-nix run github:datakurre/rkllm-cli -- repl ./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm --max-context-len 8192
+nix run github:datakurre/rkllm-cli -- repl ./Ornith-1.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm --max-context-len 8192
 ```
 
 Useful REPL options and commands:
 - `--max-context-len` (default `4096`) and `--max-new-tokens` (default `-1`, resolved to `max_context_len`).
 - `--cpu-order 4,5,6,7` — pin worker threads to RK3588 big cores.
-- `--thinking / --no-thinking` — toggle thinking mode on models such as Qwen3 / Qwen3.5.
+- `--thinking / --no-thinking` — toggle thinking mode on models such as Ornith-1.5 / Qwen3.5.
 - `--keep-history / --no-keep-history` and `--checkpoint / --no-checkpoint` — control KV-cache history vs v2.0.0 prefix checkpointing.
 - `--use-hf-tokenizer` — tokenize with Hugging Face `AutoTokenizer` (when passing a Hugging Face repo ID).
 - Interactive commands: `clear` / `/clear` (reset KV cache), `exit` / `quit`.
 
 ### OpenAI-Compatible Server (`rkllm serve`)
 
-Serves `/v1/models`, `/v1/chat/completions` (streaming SSE, reasoning, tool calling), `/v1/completions`, `/v1/kv_cache/clear`, `/health`, and the built-in web UI at `/` behind a strict single-worker FIFO queue so concurrent client requests never collide on the RK3588 NPU.
+Serves `/v1/models`, `/v1/chat/completions` (streaming SSE, reasoning, tool calling, multimodal vision), `/v1/completions`, `/v1/kv_cache/clear`, `/health`, and the built-in web UI at `/` behind a strict single-worker FIFO queue so concurrent client requests never collide on the RK3588 NPU.
 
 ```bash
-rkllm serve ./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
-  --model-name Qwen/Qwen3.5-9B \
+rkllm serve ./Ornith-1.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
+  --model-name ornith-ai/Ornith-1.5-9B \
+  --vision-model ./Ornith-1.5-9B_vision_rk3588.rknn \
   --host 127.0.0.1 \
   --port 8080 \
   --max-context-len 16384 \
   --cpu-order 4,5,6,7 \
+  --chat-template chatml \
   --checkpoint \
   --perf
 ```
@@ -102,10 +101,12 @@ rkllm serve ./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
 Or via Nix on `aarch64-linux`:
 
 ```bash
-nix run github:datakurre/rkllm-cli -- serve ./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
-  --model-name Qwen/Qwen3.5-9B \
+nix run github:datakurre/rkllm-cli -- serve ./Ornith-1.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
+  --model-name ornith-ai/Ornith-1.5-9B \
+  --vision-model ./Ornith-1.5-9B_vision_rk3588.rknn \
   --max-context-len 16384 \
   --cpu-order 4,5,6,7 \
+  --chat-template chatml \
   --checkpoint \
   --perf
 ```
@@ -113,56 +114,55 @@ nix run github:datakurre/rkllm-cli -- serve ./Qwen3.5-9B-rk3588-w4a8-opt-1-hybri
 Key options:
 - `-c, --config` (`RKLLM_CONFIG`) — TOML or JSON configuration file defining server defaults and multiple switchable models (omit the positional `MODEL` argument when using `--config`).
 - `--max-context-len` (default `8192`) and `--max-new-tokens` (default `-1`, resolved to `max_context_len`).
-- `--chat-template auto|chatml|gemma4|hf|runtime` — auto-detects ChatML (Qwen2.5/3/3.5), Gemma 4, Hugging Face (`--tokenizer`), or RKLLM runtime default.
-- `--checkpoint / --no-checkpoint` — enables RKLLM v2.0.0 in-memory prefix checkpointing (recommended for Qwen3.5 / linear-attention models). When disabled, the KV cache is cleared between independent requests.
+- `--chat-template auto|chatml|hf|runtime` — prompt template (`auto` selects `chatml` for `Qwen*` names or `hf` when `--tokenizer` is set; pass `chatml` explicitly for `ornith-ai/Ornith-1.5-9B`).
+- `--checkpoint / --no-checkpoint` — enables RKLLM v2.0.0 in-memory prefix checkpointing (recommended for Ornith-1.5 and Qwen3.5 linear-attention models). When disabled, the KV cache is cleared between independent requests.
 - `--thinking / --no-thinking` — default thinking mode (can be overridden per request via `enable_thinking`, `chat_template_kwargs.enable_thinking`, or `reasoning_effort`).
 - `--api-key` (or `RKLLM_API_KEY`) — optional Bearer token required on `/v1/*`.
 - `--webui / --no-webui` & `--webui-dir` (or `RKLLM_WEBUI_DIR`) — serves the built-in web UI at `/` (pre-wired automatically in the Nix `rkllm-cli` package).
 - `--web-fetch / --no-web-fetch` — enables the SSRF-hardened `POST /v1/tools/fetch` endpoint for the web UI's `web_fetch` tool.
 - `--pyodide-cache / --no-pyodide-cache`, `--pyodide-cache-dir` (`RKLLM_PYODIDE_CACHE_DIR`), `--pyodide-max-cache-mb` — SHA-256 verified pull-through cache at `/vendor/pyodide/*` for in-browser Python analysis.
-- `--vision-model` (`RKLLM_VISION_MODEL`), `--vision-core-num`, `--vision-keep-loaded / --no-vision-keep-loaded`, `--image-start`, `--image-end`, `--image-content` — optional matching `.rknn` vision encoder for multimodal photo/image input (enables OpenAI `image_url` base64 data URIs and the web UI **+ Photo** camera button).
+- `--vision-model` (`RKLLM_VISION_MODEL`), `--vision-core-num`, `--vision-keep-loaded / --no-vision-keep-loaded`, `--image-start`, `--image-end`, `--image-content` — matching `.rknn` vision encoder for multimodal photo/image input (defaults to `<|vision_start|>`, `<|vision_end|>`, `<|image_pad|>` for Ornith-1.5 and Qwen3.5, enables OpenAI `image_url` base64 data URIs and the web UI **+ Photo** camera button).
 
 #### Configuration file & dynamic model switching (`--config`)
 
-Create a TOML (or JSON) config file (e.g. `rkllm.toml`) to define all your local models once and switch between them at runtime from the WebUI topbar dropdown, `POST /v1/models/select`, or automatically whenever an OpenAI client (`pi`, `opencode`, etc.) requests another configured `"model"` ID:
+Write a TOML (or JSON) config file (e.g. `rkllm.toml`) in your models directory to register all three LLM + vision models once, set `ornith-ai/Ornith-1.5-9B` as the default, and switch between them at runtime from the WebUI topbar dropdown, `POST /v1/models/select`, or automatically whenever an OpenAI client (`pi`, `opencode`, etc.) requests another configured `"model"` ID:
 
-```toml
+```bash
+cat <<'EOF' > rkllm.toml
 [server]
 host = "127.0.0.1"
 port = 8080
-default_model = "Qwen/Qwen3.5-9B"
+default_model = "ornith-ai/Ornith-1.5-9B"
 perf = true
 
 [defaults]
 max_context_len = 16384
 cpu_order = "4,5,6,7"
+chat_template = "chatml"
+checkpoint = true
+vision_core_num = 3
+vision_keep_loaded = true  # set to false to load .rknn on demand and save RAM
+
+[models."ornith-ai/Ornith-1.5-9B"]
+model = "./Ornith-1.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm"
+vision_model = "./Ornith-1.5-9B_vision_rk3588.rknn"
 
 [models."Qwen/Qwen3.5-9B"]
 model = "./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm"
-# vision_model = "./qwen3.5_vision_rk3588.rknn"
-chat_template = "chatml"
-checkpoint = true
+vision_model = "./Qwen3.5-9B_vision_rk3588.rknn"
 
 [models."Qwen/Qwen3.5-4B"]
 model = "./Qwen3.5-4B-rk3588-w8a8-opt-1-hybrid-ratio-0.0.rkllm"
-chat_template = "chatml"
-checkpoint = true
-
-[models."google/gemma-4-12B-it"]
-model = "./gemma-4-12B-it-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm"
-chat_template = "gemma4"
-checkpoint = false
-
-[models."google/gemma-4-E4B-it"]
-model = "./gemma-4-E4B-it-rk3588-w8a8-opt-1-hybrid-ratio-0.0.rkllm"
-chat_template = "gemma4"
-checkpoint = false
+vision_model = "./Qwen3.5-4B_vision_rk3588.rknn"
+EOF
 ```
 
 Start the server with the config file (relative paths are resolved relative to the config file's directory; explicit CLI flags override `[server]` values):
 
 ```bash
 rkllm serve --config ./rkllm.toml
+# Or via Nix on aarch64-linux:
+nix run github:datakurre/rkllm-cli -- serve --config ./rkllm.toml
 # Or override the initially loaded model:
 rkllm serve --config ./rkllm.toml --model-name Qwen/Qwen3.5-4B
 ```
@@ -203,15 +203,23 @@ The recommended setup keeps `rkllm serve` bound to loopback (`127.0.0.1`) and us
 
 ### 1. Start `rkllm serve` on the RK3588 host
 
-On your Mind2 / RK3588 device:
+On your Mind2 / RK3588 device, start the server using the `rkllm.toml` configuration file from above (loads `ornith-ai/Ornith-1.5-9B` with vision by default and supports switching to `Qwen/Qwen3.5-9B` and `Qwen/Qwen3.5-4B`):
 
 ```bash
-rkllm serve ./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
-  --model-name Qwen/Qwen3.5-9B \
+rkllm serve --config ./rkllm.toml
+```
+
+Or run a single model directly without a config file:
+
+```bash
+rkllm serve ./Ornith-1.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
+  --model-name ornith-ai/Ornith-1.5-9B \
+  --vision-model ./Ornith-1.5-9B_vision_rk3588.rknn \
   --host 127.0.0.1 \
   --port 8080 \
   --max-context-len 16384 \
   --cpu-order 4,5,6,7 \
+  --chat-template chatml \
   --checkpoint \
   --perf
 ```
@@ -247,7 +255,7 @@ To test a chat completion over the tailnet:
 curl https://mind2.<your-tailnet>.ts.net/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "Qwen/Qwen3.5-9B",
+    "model": "ornith-ai/Ornith-1.5-9B",
     "messages": [{"role": "user", "content": "Hello from tailnet!"}]
   }'
 ```
@@ -263,13 +271,9 @@ tailscale serve --https=443 off
 If you prefer binding directly to the Tailscale interface without HTTPS certificates:
 
 ```bash
-rkllm serve ./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
-  --model-name Qwen/Qwen3.5-9B \
+rkllm serve --config ./rkllm.toml \
   --host "$(tailscale ip -4)" \
-  --port 8080 \
-  --max-context-len 16384 \
-  --cpu-order 4,5,6,7 \
-  --checkpoint
+  --port 8080
 ```
 
 Clients then connect to `http://<MIND2_TAILSCALE_IP>:8080/v1` (note: browser PWA installation and service workers require HTTPS via Tailscale Serve).
@@ -294,14 +298,7 @@ Environment=RKLLM_LOG_LEVEL=1
 # Environment=RKLLM_API_KEY=your-secret-token
 # Optional (if not using the Nix-wrapped binary):
 # Environment=RKLLM_WEBUI_DIR=/path/to/webui-dist
-ExecStart=/usr/local/bin/rkllm serve /home/defaultuser/models/Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
-  --model-name Qwen/Qwen3.5-9B \
-  --host 127.0.0.1 \
-  --port 8080 \
-  --max-context-len 16384 \
-  --cpu-order 4,5,6,7 \
-  --checkpoint \
-  --perf
+ExecStart=/usr/local/bin/rkllm serve --config /home/defaultuser/models/rkllm.toml
 Restart=on-failure
 RestartSec=5
 
@@ -349,10 +346,26 @@ Register your Mind2 / RK3588 server as a custom `openai-completions` provider in
       },
       "models": [
         {
+          "id": "ornith-ai/Ornith-1.5-9B",
+          "name": "Ornith 1.5 9B (Mind2 NPU)",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "contextWindow": 16384,
+          "maxTokens": 4096
+        },
+        {
           "id": "Qwen/Qwen3.5-9B",
           "name": "Qwen3.5 9B (Mind2 NPU)",
           "reasoning": true,
-          "input": ["text"],
+          "input": ["text", "image"],
+          "contextWindow": 16384,
+          "maxTokens": 4096
+        },
+        {
+          "id": "Qwen/Qwen3.5-4B",
+          "name": "Qwen3.5 4B (Mind2 NPU)",
+          "reasoning": true,
+          "input": ["text", "image"],
           "contextWindow": 16384,
           "maxTokens": 4096
         }
@@ -365,16 +378,15 @@ Register your Mind2 / RK3588 server as a custom `openai-completions` provider in
 Notes for Pi:
 - **`apiKey`**: Use `"-"` when `rkllm serve` is running without `--api-key`, or `"$RKLLM_API_KEY"` (env var reference) if you enabled `--api-key` / `RKLLM_API_KEY`.
 - **`thinkingFormat: "qwen-chat-template"`**: Lets Pi's thinking-level toggle (`Shift+Tab` / `--thinking`) dynamically switch `chat_template_kwargs.enable_thinking` per request without restarting `rkllm serve`. (If you omit `thinkingFormat`, `rkllm serve` also maps OpenAI `reasoning_effort`.)
-- **`contextWindow`**: Match `--max-context-len` passed to `rkllm serve` so Pi triggers auto-compaction before hitting the NPU runtime context limit.
-- Add each model you want to use to the provider's `models` array, using its Server model ID from the table above as `id`. The example's `thinkingFormat` is for Qwen; omit it or use a separate provider configuration for Gemma 4.
+- **`contextWindow` & `maxTokens`**: Match `contextWindow` to `max_context_len` (`16384`) configured in `rkllm.toml` / `rkllm serve` (with `maxTokens` `<= contextWindow`) so Pi triggers auto-compaction before hitting the NPU runtime context limit.
+- **`input: ["text", "image"]`**: Enables sending images when the matching `.rknn` vision encoder is configured (change to `["text"]` if running text-only).
 
 Select any registered model by its Server model ID:
 
 ```bash
+pi --provider mind2 --model ornith-ai/Ornith-1.5-9B
 pi --provider mind2 --model Qwen/Qwen3.5-9B
 pi --provider mind2 --model Qwen/Qwen3.5-4B
-pi --provider mind2 --model google/gemma-4-12B-it
-pi --provider mind2 --model google/gemma-4-E4B-it
 ```
 
 Or switch interactively inside a running Pi session with `/model`, or set it as your default in `~/.pi/agent/settings.json`:
@@ -383,7 +395,7 @@ Or switch interactively inside a running Pi session with `/model`, or set it as 
 {
   "$schema": "https://pi.dev/schemas/settings.schema.json",
   "defaultProvider": "mind2",
-  "defaultModel": "Qwen/Qwen3.5-9B",
+  "defaultModel": "ornith-ai/Ornith-1.5-9B",
   "defaultThinkingLevel": "off"
 }
 ```
@@ -395,8 +407,8 @@ Add your Mind2 / RK3588 server as a custom OpenAI-compatible provider in `~/.con
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "mind2/Qwen/Qwen3.5-9B",
-  "small_model": "mind2/Qwen/Qwen3.5-9B",
+  "model": "mind2/ornith-ai/Ornith-1.5-9B",
+  "small_model": "mind2/ornith-ai/Ornith-1.5-9B",
   "providers": {
     "mind2": {
       "name": "Jolla Mind2 (RKLLM)",
@@ -414,11 +426,39 @@ Add your Mind2 / RK3588 server as a custom OpenAI-compatible provider in `~/.con
         "streamUsage": true
       },
       "models": {
+        "ornith-ai/Ornith-1.5-9B": {
+          "name": "Ornith 1.5 9B (RK3588 NPU)",
+          "capabilities": {
+            "tools": true,
+            "temperature": true,
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 16384,
+            "output": 4096
+          }
+        },
         "Qwen/Qwen3.5-9B": {
           "name": "Qwen3.5 9B (RK3588 NPU)",
           "capabilities": {
             "tools": true,
-            "temperature": true
+            "temperature": true,
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 16384,
+            "output": 4096
+          }
+        },
+        "Qwen/Qwen3.5-4B": {
+          "name": "Qwen3.5 4B (RK3588 NPU)",
+          "capabilities": {
+            "tools": true,
+            "temperature": true,
+            "input": ["text", "image"],
+            "output": ["text"]
           },
           "limit": {
             "context": 16384,
@@ -433,19 +473,17 @@ Add your Mind2 / RK3588 server as a custom OpenAI-compatible provider in `~/.con
 
 Notes for OpenCode:
 - **`apiKey`**: Use `"-"` when `rkllm serve` is running without `--api-key`, or `"{env:RKLLM_API_KEY}"` if you enabled `--api-key` / `RKLLM_API_KEY`.
-- **Timeouts & `--checkpoint`**: OpenCode sends a large system prompt + tool definitions on every turn. Run `rkllm serve` with `--checkpoint` (for Qwen3.5 prefix reuse) and keep generous `timeout` / `headerTimeout` / `chunkTimeout` values (or `false`) so long RK3588 prefills and FIFO-queued background requests don't time out.
-- **`limit.context`**: Match `--max-context-len` passed to `rkllm serve` (e.g. `16384`) so OpenCode compacts context before hitting the NPU limit.
-- **`small_model`**: Pointing `small_model` at the same local model keeps title/summary generation on your Mind2; `rkllm serve` serializes any concurrent requests cleanly in FIFO order.
-- Add the selected Server model ID from the table above as a key under the provider's `models` object. The OpenCode model name is `mind2/<Server model ID>`.
+- **Timeouts & `--checkpoint`**: OpenCode sends a large system prompt + tool definitions on every turn. Run `rkllm serve` with `--checkpoint` (for Ornith-1.5 and Qwen3.5 prefix reuse) and keep generous `timeout` / `headerTimeout` / `chunkTimeout` values (or `false`) so long RK3588 prefills and FIFO-queued background requests don't time out.
+- **`limit.context` & `limit.output`**: Match `limit.context` to `max_context_len` (`16384`) configured in `rkllm.toml` / `rkllm serve` (with `limit.output` `<= limit.context`) so OpenCode compacts context before hitting the NPU limit.
+- **`small_model`**: Pointing `small_model` at the same local model avoids unloading/reloading models on the RK3588 NPU for background title/summary requests; `rkllm serve` serializes concurrent requests cleanly in FIFO order.
 - **Older OpenCode versions**: If your OpenCode release uses the older deprecated `provider` key instead of `providers`, rename `providers` → `provider`, `package` → `npm`, and `settings` → `options`.
 
 Launch OpenCode with any registered model (or switch inside OpenCode with `/models`):
 
 ```bash
+opencode -m mind2/ornith-ai/Ornith-1.5-9B
 opencode -m mind2/Qwen/Qwen3.5-9B
 opencode -m mind2/Qwen/Qwen3.5-4B
-opencode -m mind2/google/gemma-4-12B-it
-opencode -m mind2/google/gemma-4-E4B-it
 ```
 
 #### Other Mobile & Web Clients (Maid, ChatterUI, Chatbox, Hollama, Open WebUI)
@@ -454,5 +492,5 @@ opencode -m mind2/google/gemma-4-E4B-it
 2. Add a custom **OpenAI-Compatible** provider:
    - **Base URL:** `https://mind2.<your-tailnet>.ts.net/v1` (omit `/v1` if the client appends it automatically)
    - **API Key:** `-` (or your `RKLLM_API_KEY`)
-   - **Model ID:** `Qwen/Qwen3.5-9B` (must match `/v1/models`)
+   - **Model ID:** `ornith-ai/Ornith-1.5-9B` (or `Qwen/Qwen3.5-9B` / `Qwen/Qwen3.5-4B`, matching `/v1/models`)
 3. Because RK3588 prompt prefill on long contexts can take several seconds and concurrent requests are queued FIFO on the NPU, configure a generous HTTP timeout (180–300s) if your client exposes one.

@@ -1,6 +1,7 @@
 from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from dataclasses import field
 from fastapi import Depends
@@ -45,6 +46,7 @@ import sys
 import time
 import uuid
 
+
 logger = logging.getLogger("rkllm.server")
 
 
@@ -84,6 +86,7 @@ class ServerConfig:
     pyodide_cache_dir: str | None = None
     pyodide_max_cache_mb: int = 500
     show_perf: bool = False
+    trace_file: str | None = None
     models: dict[str, ModelProfile] | None = None
     created: int = field(default_factory=lambda: int(time.time()))
 
@@ -95,8 +98,10 @@ class GenerationStats:
     prefill_time_ms: float = 0.0
     generate_time_ms: float = 0.0
     memory_usage_mb: float = 0.0
+    kv_cache_size: int = 0
     hit_eos: bool = False
     stopped_by_seq: bool = False
+    aborted: bool = False
     error: str | None = None
 
 
@@ -129,6 +134,7 @@ class ChatCompletionRequest(BaseModel):
     top_p: float | None = None
     top_k: int | None = None
     repeat_penalty: float | None = None
+    repetition_penalty: float | None = None
     frequency_penalty: float | None = None
     presence_penalty: float | None = None
     stop: str | list[str] | None = None
@@ -153,6 +159,7 @@ class CompletionRequest(BaseModel):
     top_p: float | None = None
     top_k: int | None = None
     repeat_penalty: float | None = None
+    repetition_penalty: float | None = None
     frequency_penalty: float | None = None
     presence_penalty: float | None = None
     stop: str | list[str] | None = None
@@ -320,6 +327,7 @@ class RKLLMServerEngine:
         self._busy = False
         self._queued = 0
         self._switching_to: str | None = None
+        self._abort_requested = False
         self._started = False
 
     def _apply_profile_metadata(self, profile: ModelProfile) -> None:
@@ -490,6 +498,26 @@ class RKLLMServerEngine:
             self.model.set_chat_template("", "", "")
 
         self.active_model_name = profile.model_name
+        logger.info(
+            "Model ready: id=%s template=%s max_ctx=%d checkpoint=%s thinking=%s "
+            "sampling=(temp=%.2f top_k=%d top_p=%.2f rep=%.2f freq=%.2f pres=%.2f) vision=%s",
+            profile.model_name,
+            self.chat_template,
+            profile.max_context_len,
+            (
+                f"on(interval={profile.checkpoint_interval},max={profile.checkpoint_max_count})"
+                if profile.checkpoint
+                else "off"
+            ),
+            "on" if profile.enable_thinking else "off",
+            profile.temperature,
+            profile.top_k,
+            profile.top_p,
+            profile.repeat_penalty,
+            profile.frequency_penalty,
+            profile.presence_penalty,
+            "on" if self.has_vision else "off",
+        )
 
     def start(self) -> None:
         if self._started:
@@ -613,7 +641,9 @@ class RKLLMServerEngine:
         model = self.model
         loop = asyncio.get_running_loop()
         event_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
-        checkpoint_params = self._checkpoint_params()
+        multimodal_active = bool(raw_images)
+        checkpoint_params = None if multimodal_active else self._checkpoint_params()
+        self._abort_requested = False
 
         def worker() -> GenerationStats:
             stats = GenerationStats()
@@ -671,7 +701,11 @@ class RKLLMServerEngine:
 
             tools_configured = False
             try:
-                if self.config.prompt_cache_path:
+                if multimodal_active:
+                    # Two images can share identical <image> placeholders with
+                    # different embeddings; never reuse KV/LA checkpoints across them.
+                    model.clear_kv_cache(keep_system_prompt=False)
+                elif self.config.prompt_cache_path:
                     model.load_prompt_cache(self.config.prompt_cache_path)
                 elif checkpoint_params is None:
                     # Independent stateless requests: clear residual KV cache
@@ -715,7 +749,9 @@ class RKLLMServerEngine:
                     cache_pos = kv_sizes[0] if kv_sizes else 0
                 except Exception:
                     cache_pos = 0
-                if cache_pos > 0:
+                stats.kv_cache_size = cache_pos
+                stats.aborted = self._abort_requested
+                if stats.error is None and cache_pos > 0:
                     stats.prompt_tokens = max(
                         stats.prompt_tokens,
                         cache_pos - max(0, sampled_tokens - 1),
@@ -739,10 +775,22 @@ class RKLLMServerEngine:
                     print(
                         f"[perf] prefill: {stats.prompt_tokens} tok / {stats.prefill_time_ms:.1f} ms ({prefill_tps:.2f} tok/s) | "
                         f"generate: {stats.completion_tokens} tok / {stats.generate_time_ms:.1f} ms ({gen_tps:.2f} tok/s) | "
-                        f"mem: {stats.memory_usage_mb:.1f} MB",
+                        f"mem: {stats.memory_usage_mb:.1f} MB | "
+                        f"sampling: temp={sampling_params.temperature:.2f} top_k={sampling_params.top_k} "
+                        f"top_p={sampling_params.top_p:.2f} rep={sampling_params.repeat_penalty:.2f} "
+                        f"freq={sampling_params.frequency_penalty:.2f} pres={sampling_params.presence_penalty:.2f} "
+                        f"think={'on' if enable_thinking else 'off'} ckpt={'on' if checkpoint_params is not None else 'off'}",
                         file=sys.stderr,
                         flush=True,
                     )
+                if stats.error is not None or self._abort_requested:
+                    try:
+                        model.clear_kv_cache(keep_system_prompt=False)
+                    except Exception:
+                        logger.debug(
+                            "clear_kv_cache after error/abort ignored error",
+                            exc_info=True,
+                        )
                 loop.call_soon_threadsafe(event_queue.put_nowait, ("done", stats))
             return stats
 
@@ -750,6 +798,7 @@ class RKLLMServerEngine:
         return event_queue, future
 
     def abort_current(self) -> None:
+        self._abort_requested = True
         if self.model is not None:
             try:
                 self.model.abort()
@@ -758,7 +807,10 @@ class RKLLMServerEngine:
 
 
 def _openai_error(
-    status_code: int, message: str, error_type: str | None = None
+    status_code: int,
+    message: str,
+    error_type: str | None = None,
+    code: str | int | None = None,
 ) -> JSONResponse:
     if error_type is None:
         if status_code == 401:
@@ -775,10 +827,360 @@ def _openai_error(
             "error": {
                 "message": message,
                 "type": error_type,
-                "code": status_code,
+                "code": status_code if code is None else code,
             }
         },
     )
+
+
+def _classify_generation_error(
+    stats: GenerationStats,
+    prompt_or_tokens: str | list[int],
+    max_context_len: int,
+) -> tuple[int, str, str, str | int]:
+    """Classify an RKLLM failure, surfacing likely context-length overflows as HTTP 400."""
+    base_msg = stats.error or "RKLLM inference failed"
+    if (
+        stats.completion_tokens == 0
+        and stats.prefill_time_ms <= 0.0
+        and max_context_len > 0
+    ):
+        if (
+            isinstance(prompt_or_tokens, list)
+            and len(prompt_or_tokens) >= max_context_len
+        ):
+            return (
+                400,
+                (
+                    f"This model's maximum context length is {max_context_len} tokens. "
+                    f"Your messages resulted in {len(prompt_or_tokens)} tokens. "
+                    "Please reduce the length of the messages."
+                ),
+                "invalid_request_error",
+                "context_length_exceeded",
+            )
+        if (
+            isinstance(prompt_or_tokens, str)
+            and len(prompt_or_tokens) >= max_context_len * 2
+        ):
+            return (
+                400,
+                (
+                    f"This model's maximum context length is {max_context_len} tokens. "
+                    f"Your prompt ({len(prompt_or_tokens)} chars) appears to exceed the "
+                    f"context limit ({base_msg}). Please reduce the length of the messages."
+                ),
+                "invalid_request_error",
+                "context_length_exceeded",
+            )
+    return 500, base_msg, "server_error", 500
+
+
+class _ManagedStreamingResponse(StreamingResponse):
+    """StreamingResponse that guarantees async cleanup even if iteration never starts."""
+
+    def __init__(self, content: AsyncIterator[str], cleanup, **kwargs: Any):
+        super().__init__(content, **kwargs)
+        self._cleanup = cleanup
+        self._cleaned = False
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            if not self._cleaned:
+                self._cleaned = True
+                await self._cleanup()
+
+
+def _sampling_dict(sp: RKLLMSamplingParam) -> dict[str, Any]:
+    return {
+        "temperature": round(float(sp.temperature), 4),
+        "top_k": int(sp.top_k),
+        "top_p": round(float(sp.top_p), 4),
+        "repeat_penalty": round(float(sp.repeat_penalty), 4),
+        "frequency_penalty": round(float(sp.frequency_penalty), 4),
+        "presence_penalty": round(float(sp.presence_penalty), 4),
+    }
+
+
+def _format_sampling(sp: RKLLMSamplingParam) -> str:
+    return (
+        f"temp={sp.temperature:.2f} top_k={sp.top_k} top_p={sp.top_p:.2f} "
+        f"rep={sp.repeat_penalty:.2f} freq={sp.frequency_penalty:.2f} "
+        f"pres={sp.presence_penalty:.2f}"
+    )
+
+
+def _extract_tool_names(tools: list[dict[str, Any]] | None) -> list[str]:
+    if not tools:
+        return []
+    names: list[str] = []
+    for t in tools:
+        if isinstance(t, dict):
+            fn = t.get("function")
+            if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+                names.append(fn["name"])
+            elif isinstance(t.get("name"), str):
+                names.append(t["name"])
+    return names
+
+
+def _client_sampling_overrides(req: Any) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key in (
+        "temperature",
+        "top_p",
+        "top_k",
+        "repeat_penalty",
+        "repetition_penalty",
+        "frequency_penalty",
+        "presence_penalty",
+        "max_tokens",
+        "max_completion_tokens",
+        "enable_thinking",
+        "reasoning_effort",
+        "chat_template_kwargs",
+    ):
+        val = getattr(req, key, None)
+        if val is not None:
+            out[key] = val
+    return out
+
+
+def _write_trace_record(trace_file: str | None, record: dict[str, Any]) -> None:
+    if not trace_file:
+        return
+    try:
+        path = Path(trace_file)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(record, ensure_ascii=False) + "\n"
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+    except Exception:
+        logger.warning("Failed to append trace record to %s", trace_file, exc_info=True)
+
+
+class _RequestLogContext:
+    """Tracks per-request structured diagnostics and optional JSONL trace output."""
+
+    def __init__(
+        self,
+        *,
+        request_id: str,
+        endpoint: str,
+        model: str,
+        stream: bool,
+        messages_count: int,
+        tool_names: list[str],
+        image_count: int,
+        client_overrides: dict[str, Any],
+        trace_file: str | None,
+    ):
+        self.request_id = request_id
+        self.endpoint = endpoint
+        self.model = model
+        self.stream = stream
+        self.messages_count = messages_count
+        self.tool_names = tool_names
+        self.image_count = image_count
+        self.client_overrides = client_overrides
+        self.trace_file = trace_file
+        self._enqueued_at = time.perf_counter()
+        self._started_at: float | None = None
+        self.queue_wait_ms: float = 0.0
+        self.chat_template: str = ""
+        self.enable_thinking: bool = False
+        self.checkpoint_on: bool = False
+        self.max_new_tokens: int = 0
+        self.effective_sampling: dict[str, Any] = {}
+        self.rendered_prompt: str | None = None
+        self.prompt_chars: int = 0
+        self.prompt_input_tokens: int | None = None
+        self._capture_raw = bool(trace_file) or logger.isEnabledFor(logging.DEBUG)
+        self.raw_chunks: list[str] = []
+        self._finished = False
+
+    def on_start(
+        self,
+        *,
+        prompt_or_tokens: str | list[int],
+        chat_template: str,
+        enable_thinking: bool,
+        checkpoint_on: bool,
+        sampling_params: RKLLMSamplingParam,
+        max_new_tokens: int,
+    ) -> None:
+        now = time.perf_counter()
+        self._started_at = now
+        self.queue_wait_ms = (now - self._enqueued_at) * 1000.0
+        self.chat_template = chat_template
+        self.enable_thinking = enable_thinking
+        self.checkpoint_on = checkpoint_on
+        self.max_new_tokens = max_new_tokens
+        self.effective_sampling = _sampling_dict(sampling_params)
+        if isinstance(prompt_or_tokens, str):
+            self.prompt_chars = len(prompt_or_tokens)
+            if self._capture_raw:
+                self.rendered_prompt = prompt_or_tokens
+        else:
+            self.prompt_input_tokens = len(prompt_or_tokens)
+
+        prompt_desc = (
+            f"prompt_chars={self.prompt_chars}"
+            if self.prompt_input_tokens is None
+            else f"prompt_ids={self.prompt_input_tokens}"
+        )
+        tools_desc = ",".join(self.tool_names) if self.tool_names else "none"
+        overrides_desc = (
+            json.dumps(self.client_overrides, ensure_ascii=False)
+            if self.client_overrides
+            else "{}"
+        )
+        logger.info(
+            "[%s] start endpoint=%s model=%s stream=%s template=%s msgs=%d tools=[%s] imgs=%d "
+            "%s think=%s ckpt=%s max_new=%d queue_wait_ms=%.1f sampling=(%s) client=%s",
+            self.request_id,
+            self.endpoint,
+            self.model,
+            self.stream,
+            self.chat_template,
+            self.messages_count,
+            tools_desc,
+            self.image_count,
+            prompt_desc,
+            "on" if self.enable_thinking else "off",
+            "on" if self.checkpoint_on else "off",
+            self.max_new_tokens,
+            self.queue_wait_ms,
+            _format_sampling(sampling_params),
+            overrides_desc,
+        )
+        if logger.isEnabledFor(logging.DEBUG) and self.rendered_prompt is not None:
+            logger.debug("[%s] prompt:\n%s", self.request_id, self.rendered_prompt)
+
+    def on_raw_chunk(self, text: str) -> None:
+        if self._capture_raw and text:
+            self.raw_chunks.append(text)
+
+    def on_finish(
+        self,
+        stats: GenerationStats,
+        *,
+        finish_reason: str | None = None,
+        parser: OutputStreamParser | None = None,
+        error_code: str | int | None = None,
+        error_message: str | None = None,
+        aborted: bool = False,
+    ) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        now = time.perf_counter()
+        total_ms = (now - self._enqueued_at) * 1000.0
+        run_ms = (now - self._started_at) * 1000.0 if self._started_at else 0.0
+        eff_aborted = aborted or stats.aborted
+        is_error = bool(error_message or (stats.error and not stats.stopped_by_seq))
+        status_label = "error" if is_error else ("aborted" if eff_aborted else "ok")
+
+        content_text = parser.content_text if parser is not None else ""
+        reasoning_text = parser.reasoning_text if parser is not None else ""
+        parsed_tools = (
+            [tc.to_openai_dict() for tc in parser.tool_calls]
+            if parser is not None
+            else []
+        )
+        parsed_tool_names = [
+            tc["function"]["name"] for tc in parsed_tools if "function" in tc
+        ]
+        gen_tps = (
+            stats.completion_tokens / (stats.generate_time_ms / 1000.0)
+            if stats.generate_time_ms > 0
+            else 0.0
+        )
+
+        msg = (
+            "[%s] done status=%s finish=%s prompt_tok=%d gen_tok=%d prefill_ms=%.1f "
+            "gen_ms=%.1f (%.2f tok/s) run_ms=%.1f total_ms=%.1f kv_pos=%d "
+            "content_chars=%d reasoning_chars=%d tool_calls=[%s] mem_mb=%.1f"
+        )
+        args: list[Any] = [
+            self.request_id,
+            status_label,
+            finish_reason or "-",
+            stats.prompt_tokens,
+            stats.completion_tokens,
+            stats.prefill_time_ms,
+            stats.generate_time_ms,
+            gen_tps,
+            run_ms,
+            total_ms,
+            stats.kv_cache_size,
+            len(content_text),
+            len(reasoning_text),
+            ",".join(parsed_tool_names),
+            stats.memory_usage_mb,
+        ]
+        if is_error:
+            msg += " error_code=%s error=%s"
+            args.extend([error_code, error_message or stats.error])
+            logger.error(msg, *args)
+        elif eff_aborted:
+            logger.warning(msg, *args)
+        else:
+            logger.info(msg, *args)
+
+        raw_output = "".join(self.raw_chunks) if self._capture_raw else None
+        if logger.isEnabledFor(logging.DEBUG) and raw_output is not None:
+            logger.debug("[%s] raw_output:\n%s", self.request_id, raw_output)
+
+        if self.trace_file:
+            record: dict[str, Any] = {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "request_id": self.request_id,
+                "endpoint": self.endpoint,
+                "model": self.model,
+                "stream": self.stream,
+                "chat_template": self.chat_template,
+                "enable_thinking": self.enable_thinking,
+                "checkpoint": self.checkpoint_on,
+                "messages_count": self.messages_count,
+                "tool_names": self.tool_names,
+                "image_count": self.image_count,
+                "prompt_chars": self.prompt_chars,
+                "prompt_input_tokens": self.prompt_input_tokens,
+                "client_overrides": self.client_overrides,
+                "effective_sampling": self.effective_sampling,
+                "max_new_tokens": self.max_new_tokens,
+                "status": status_label,
+                "finish_reason": finish_reason,
+                "aborted": eff_aborted,
+                "error": (
+                    {"code": error_code, "message": error_message or stats.error}
+                    if is_error
+                    else None
+                ),
+                "usage": {
+                    "prompt_tokens": stats.prompt_tokens,
+                    "completion_tokens": stats.completion_tokens,
+                    "total_tokens": stats.prompt_tokens + stats.completion_tokens,
+                },
+                "timings": {
+                    "queue_wait_ms": round(self.queue_wait_ms, 1),
+                    "prefill_ms": round(stats.prefill_time_ms, 1),
+                    "generate_ms": round(stats.generate_time_ms, 1),
+                    "run_ms": round(run_ms, 1),
+                    "total_ms": round(total_ms, 1),
+                },
+                "kv_cache_size": stats.kv_cache_size,
+                "memory_usage_mb": round(stats.memory_usage_mb, 1),
+                "rendered_prompt": self.rendered_prompt,
+                "raw_output": raw_output,
+                "parsed_reasoning": reasoning_text,
+                "parsed_content": content_text,
+                "parsed_tool_calls": parsed_tools,
+            }
+            _write_trace_record(self.trace_file, record)
 
 
 def _sse_line(payload: dict[str, Any]) -> str:
@@ -1069,64 +1471,186 @@ def create_app(
         model_id = target_model
         include_usage = bool(req.stream_options and req.stream_options.include_usage)
 
+        eff_repeat_penalty = (
+            req.repeat_penalty
+            if req.repeat_penalty is not None
+            else req.repetition_penalty
+        )
+        req_log = _RequestLogContext(
+            request_id=completion_id,
+            endpoint="/v1/chat/completions",
+            model=model_id,
+            stream=req.stream,
+            messages_count=len(raw_messages),
+            tool_names=_extract_tool_names(req.tools),
+            image_count=len(raw_images),
+            client_overrides=_client_sampling_overrides(req),
+            trace_file=engine.config.trace_file,
+        )
+
         if req.stream:
+            stack = AsyncExitStack()
+            future: asyncio.Future[GenerationStats] | None = None
+            cleaned = False
 
-            async def event_stream() -> AsyncIterator[str]:
-                async with engine.acquire_slot():
+            async def _cleanup_stream() -> None:
+                nonlocal cleaned
+                if cleaned:
+                    return
+                cleaned = True
+                was_aborted = False
+                if future is not None and not future.done():
+                    was_aborted = True
+                    engine.abort_current()
+                final_stats = GenerationStats(aborted=was_aborted)
+                if future is not None:
+                    try:
+                        final_stats = await asyncio.shield(future)
+                    except BaseException:
+                        pass
+                if not req_log._finished:
+                    req_log.on_finish(final_stats, aborted=True)
+                await stack.aclose()
+
+            try:
+                await stack.enter_async_context(engine.acquire_slot())
+                try:
                     await engine._ensure_active_model_locked(target_model)
-                    enable_thinking = _resolve_enable_thinking(
-                        req, engine.config.enable_thinking
+                except Exception as exc:
+                    logger.exception("Failed to switch to model '%s'", target_model)
+                    req_log.on_finish(
+                        GenerationStats(error=str(exc)),
+                        error_code=500,
+                        error_message=f"Failed to load model '{target_model}': {exc}",
                     )
-                    prepared = prepare_chat_prompt(
-                        raw_messages,
-                        template=engine.chat_template,
-                        model_name=engine._model_hint,
-                        enable_thinking=enable_thinking,
-                        tools=req.tools,
-                        tool_choice=req.tool_choice,
-                        response_format=req.response_format,
-                        hf_tokenizer=engine.hf_tokenizer,
+                    await _cleanup_stream()
+                    return _openai_error(
+                        500, f"Failed to load model '{target_model}': {exc}"
                     )
-                    if prepared.images and not isinstance(
-                        prepared.prompt_or_tokens, str
-                    ):
-                        raise HTTPException(
-                            status_code=400,
-                            detail="Multimodal image input requires a string chat template (chatml, gemma4, or runtime).",
-                        )
-                    sampling_params = _build_sampling_params(
-                        engine.config,
-                        temperature=req.temperature,
-                        top_p=req.top_p,
-                        top_k=req.top_k,
-                        repeat_penalty=req.repeat_penalty,
-                        frequency_penalty=req.frequency_penalty,
-                        presence_penalty=req.presence_penalty,
+                enable_thinking = _resolve_enable_thinking(
+                    req, engine.config.enable_thinking
+                )
+                prepared = prepare_chat_prompt(
+                    raw_messages,
+                    template=engine.chat_template,
+                    model_name=engine._model_hint,
+                    enable_thinking=enable_thinking,
+                    tools=req.tools,
+                    tool_choice=req.tool_choice,
+                    response_format=req.response_format,
+                    hf_tokenizer=engine.hf_tokenizer,
+                )
+                if prepared.images and not isinstance(prepared.prompt_or_tokens, str):
+                    await _cleanup_stream()
+                    return _openai_error(
+                        400,
+                        "Multimodal image input requires a string chat template (chatml, gemma4, or runtime).",
                     )
-                    parser = OutputStreamParser(
-                        prefilled_thinking=prepared.prefilled_thinking,
-                        parse_tools=parse_tools,
-                        stop_sequences=stop_sequences,
-                    )
-                    queue, future = engine._start_generation(
-                        prompt_or_tokens=prepared.prompt_or_tokens,
-                        role=prepared.role,
-                        enable_thinking=enable_thinking,
-                        max_new_tokens=max_new_tokens,
-                        sampling_params=sampling_params,
-                        system_prompt=prepared.system_prompt,
-                        runtime_tools_json=prepared.runtime_tools_json,
-                        raw_images=raw_images or None,
-                    )
-                    tool_index = 0
-                    stats = GenerationStats()
-                    emitted_role = False
+                sampling_params = _build_sampling_params(
+                    engine.config,
+                    temperature=req.temperature,
+                    top_p=req.top_p,
+                    top_k=req.top_k,
+                    repeat_penalty=eff_repeat_penalty,
+                    frequency_penalty=req.frequency_penalty,
+                    presence_penalty=req.presence_penalty,
+                )
+                parser = OutputStreamParser(
+                    prefilled_thinking=prepared.prefilled_thinking,
+                    parse_tools=parse_tools,
+                    stop_sequences=stop_sequences,
+                )
+                req_log.on_start(
+                    prompt_or_tokens=prepared.prompt_or_tokens,
+                    chat_template=engine.chat_template,
+                    enable_thinking=enable_thinking,
+                    checkpoint_on=(
+                        bool(engine._checkpoint_params()) and not bool(raw_images)
+                    ),
+                    sampling_params=sampling_params,
+                    max_new_tokens=max_new_tokens,
+                )
+                queue, future = engine._start_generation(
+                    prompt_or_tokens=prepared.prompt_or_tokens,
+                    role=prepared.role,
+                    enable_thinking=enable_thinking,
+                    max_new_tokens=max_new_tokens,
+                    sampling_params=sampling_params,
+                    system_prompt=prepared.system_prompt,
+                    runtime_tools_json=prepared.runtime_tools_json,
+                    raw_images=raw_images or None,
+                )
 
-                    def make_chunk(
-                        delta_obj: dict[str, Any],
-                        finish_reason: str | None = None,
-                    ) -> str:
-                        return _sse_line(
+                # Wait for the first worker event before committing HTTP 200 SSE headers
+                # so prefill/context-overflow errors return a proper HTTP 400/500 JSON error.
+                first_event: tuple[str, Any] | None = None
+                while True:
+                    try:
+                        first_event = await asyncio.wait_for(queue.get(), timeout=0.5)
+                        break
+                    except TimeoutError:
+                        if await request.is_disconnected():
+                            await _cleanup_stream()
+                            return JSONResponse(status_code=499, content={})
+                        continue
+
+                if first_event[0] == "error":
+                    err_text = str(first_event[1])
+                    final_stats = GenerationStats(error=err_text)
+                    try:
+                        final_stats = await asyncio.shield(future)
+                    except BaseException:
+                        pass
+                    if not final_stats.error:
+                        final_stats.error = err_text
+                    err_status, err_msg, err_type, err_code = (
+                        _classify_generation_error(
+                            final_stats,
+                            prepared.prompt_or_tokens,
+                            engine.config.max_context_len,
+                        )
+                    )
+                    req_log.on_finish(
+                        final_stats,
+                        parser=parser,
+                        error_code=err_code,
+                        error_message=err_msg,
+                    )
+                    await _cleanup_stream()
+                    return _openai_error(
+                        err_status, err_msg, error_type=err_type, code=err_code
+                    )
+
+                if first_event[0] == "done":
+                    done_stats: GenerationStats = first_event[1]
+                    if done_stats.error:
+                        err_status, err_msg, err_type, err_code = (
+                            _classify_generation_error(
+                                done_stats,
+                                prepared.prompt_or_tokens,
+                                engine.config.max_context_len,
+                            )
+                        )
+                        req_log.on_finish(
+                            done_stats,
+                            parser=parser,
+                            error_code=err_code,
+                            error_message=err_msg,
+                        )
+                        await _cleanup_stream()
+                        return _openai_error(
+                            err_status, err_msg, error_type=err_type, code=err_code
+                        )
+                    empty_reason = _finish_reason(
+                        done_stats, max_new_tokens, has_tool_calls=False
+                    )
+                    req_log.on_finish(
+                        done_stats, finish_reason=empty_reason, parser=parser
+                    )
+                    await _cleanup_stream()
+
+                    async def empty_stream() -> AsyncIterator[str]:
+                        yield _sse_line(
                             {
                                 "id": completion_id,
                                 "object": "chat.completion.chunk",
@@ -1135,112 +1659,218 @@ def create_app(
                                 "choices": [
                                     {
                                         "index": 0,
-                                        "delta": delta_obj,
+                                        "delta": {"role": "assistant", "content": ""},
                                         "logprobs": None,
-                                        "finish_reason": finish_reason,
+                                        "finish_reason": None,
                                     }
                                 ],
                             }
                         )
+                        yield _sse_line(
+                            {
+                                "id": completion_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {},
+                                        "logprobs": None,
+                                        "finish_reason": empty_reason,
+                                    }
+                                ],
+                            }
+                        )
+                        if include_usage:
+                            yield _sse_line(
+                                {
+                                    "id": completion_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": model_id,
+                                    "choices": [],
+                                    "usage": {
+                                        "prompt_tokens": done_stats.prompt_tokens,
+                                        "completion_tokens": done_stats.completion_tokens,
+                                        "total_tokens": done_stats.prompt_tokens
+                                        + done_stats.completion_tokens,
+                                    },
+                                }
+                            )
+                        yield "data: [DONE]\n\n"
 
-                    try:
-                        yield make_chunk({"role": "assistant", "content": ""})
-                        emitted_role = True
+                    return StreamingResponse(
+                        empty_stream(),
+                        media_type="text/event-stream",
+                        headers={
+                            "Cache-Control": "no-cache",
+                            "Connection": "keep-alive",
+                            "X-Accel-Buffering": "no",
+                        },
+                    )
+            except BaseException:
+                await _cleanup_stream()
+                raise
 
-                        while True:
+            async def event_stream() -> AsyncIterator[str]:
+                tool_index = 0
+                stats = GenerationStats()
+                pending_event: tuple[str, Any] | None = first_event
+                disconnected = False
+
+                def make_chunk(
+                    delta_obj: dict[str, Any],
+                    finish_reason: str | None = None,
+                ) -> str:
+                    return _sse_line(
+                        {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_id,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": delta_obj,
+                                    "logprobs": None,
+                                    "finish_reason": finish_reason,
+                                }
+                            ],
+                        }
+                    )
+
+                try:
+                    yield make_chunk({"role": "assistant", "content": ""})
+
+                    while True:
+                        if pending_event is not None:
+                            kind, payload = pending_event
+                            pending_event = None
+                        else:
                             try:
                                 kind, payload = await asyncio.wait_for(
                                     queue.get(), timeout=0.5
                                 )
                             except TimeoutError:
                                 if await request.is_disconnected():
+                                    disconnected = True
                                     engine.abort_current()
                                     break
                                 continue
 
-                            if kind == "text":
-                                delta = parser.feed(payload)
-                                if delta.reasoning_content:
-                                    yield make_chunk(
-                                        {"reasoning_content": delta.reasoning_content}
-                                    )
-                                if delta.content:
-                                    yield make_chunk({"content": delta.content})
-                                for tc in delta.tool_calls:
-                                    if not req.parallel_tool_calls and tool_index >= 1:
-                                        continue
-                                    yield make_chunk(
-                                        {
-                                            "tool_calls": [
-                                                tc.to_openai_dict(index=tool_index)
-                                            ]
-                                        }
-                                    )
-                                    tool_index += 1
-                                if delta.stopped:
-                                    stats.stopped_by_seq = True
-                                    engine.abort_current()
-                            elif kind == "error":
-                                stats.error = str(payload)
-                                logger.error("RKLLM streaming error: %s", stats.error)
-                            elif kind == "done":
-                                stopped_flag = stats.stopped_by_seq
-                                stats = payload
-                                stats.stopped_by_seq = stopped_flag
-                                break
-
-                        tail = parser.finish()
-                        if tail.reasoning_content:
-                            yield make_chunk(
-                                {"reasoning_content": tail.reasoning_content}
-                            )
-                        if tail.content:
-                            yield make_chunk({"content": tail.content})
-                        for tc in tail.tool_calls:
-                            if not req.parallel_tool_calls and tool_index >= 1:
-                                continue
-                            yield make_chunk(
-                                {"tool_calls": [tc.to_openai_dict(index=tool_index)]}
-                            )
-                            tool_index += 1
-                        if tail.stopped:
-                            stats.stopped_by_seq = True
-
-                        if emitted_role:
-                            reason = _finish_reason(
-                                stats, max_new_tokens, has_tool_calls=(tool_index > 0)
-                            )
-                            yield make_chunk({}, finish_reason=reason)
-                            if include_usage:
-                                yield _sse_line(
+                        if kind == "text":
+                            req_log.on_raw_chunk(payload)
+                            delta = parser.feed(payload)
+                            if delta.reasoning_content:
+                                yield make_chunk(
+                                    {"reasoning_content": delta.reasoning_content}
+                                )
+                            if delta.content:
+                                yield make_chunk({"content": delta.content})
+                            for tc in delta.tool_calls:
+                                if not req.parallel_tool_calls and tool_index >= 1:
+                                    continue
+                                yield make_chunk(
                                     {
-                                        "id": completion_id,
-                                        "object": "chat.completion.chunk",
-                                        "created": created,
-                                        "model": model_id,
-                                        "choices": [],
-                                        "usage": {
-                                            "prompt_tokens": stats.prompt_tokens,
-                                            "completion_tokens": stats.completion_tokens,
-                                            "total_tokens": stats.prompt_tokens
-                                            + stats.completion_tokens,
-                                        },
+                                        "tool_calls": [
+                                            tc.to_openai_dict(index=tool_index)
+                                        ]
                                     }
                                 )
-                            yield "data: [DONE]\n\n"
-                    except BaseException:
-                        engine.abort_current()
-                        raise
-                    finally:
-                        # Always wait for the NPU worker thread to finish
-                        # before releasing the NPU lock.
-                        try:
-                            await asyncio.shield(future)
-                        except BaseException:
-                            pass
+                                tool_index += 1
+                            if delta.stopped:
+                                stats.stopped_by_seq = True
+                                engine.abort_current()
+                        elif kind == "error":
+                            stats.error = str(payload)
+                        elif kind == "done":
+                            stopped_flag = stats.stopped_by_seq
+                            prev_err = stats.error
+                            stats = payload
+                            stats.stopped_by_seq = stopped_flag
+                            if prev_err and not stats.error:
+                                stats.error = prev_err
+                            break
 
-            return StreamingResponse(
+                    if stats.error and not stats.stopped_by_seq:
+                        _err_status, err_msg, err_type, err_code = (
+                            _classify_generation_error(
+                                stats,
+                                prepared.prompt_or_tokens,
+                                engine.config.max_context_len,
+                            )
+                        )
+                        req_log.on_finish(
+                            stats,
+                            parser=parser,
+                            error_code=err_code,
+                            error_message=err_msg,
+                        )
+                        yield _sse_line(
+                            {
+                                "error": {
+                                    "message": err_msg,
+                                    "type": err_type,
+                                    "code": err_code,
+                                }
+                            }
+                        )
+                        return
+
+                    tail = parser.finish()
+                    if tail.reasoning_content:
+                        yield make_chunk({"reasoning_content": tail.reasoning_content})
+                    if tail.content:
+                        yield make_chunk({"content": tail.content})
+                    for tc in tail.tool_calls:
+                        if not req.parallel_tool_calls and tool_index >= 1:
+                            continue
+                        yield make_chunk(
+                            {"tool_calls": [tc.to_openai_dict(index=tool_index)]}
+                        )
+                        tool_index += 1
+                    if tail.stopped:
+                        stats.stopped_by_seq = True
+
+                    reason = _finish_reason(
+                        stats, max_new_tokens, has_tool_calls=(tool_index > 0)
+                    )
+                    req_log.on_finish(
+                        stats,
+                        finish_reason=reason,
+                        parser=parser,
+                        aborted=disconnected,
+                    )
+                    yield make_chunk({}, finish_reason=reason)
+                    if include_usage:
+                        yield _sse_line(
+                            {
+                                "id": completion_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [],
+                                "usage": {
+                                    "prompt_tokens": stats.prompt_tokens,
+                                    "completion_tokens": stats.completion_tokens,
+                                    "total_tokens": stats.prompt_tokens
+                                    + stats.completion_tokens,
+                                },
+                            }
+                        )
+                    yield "data: [DONE]\n\n"
+                except BaseException:
+                    engine.abort_current()
+                    raise
+                finally:
+                    # Always wait for the NPU worker thread to finish
+                    # before releasing the NPU lock.
+                    await _cleanup_stream()
+
+            return _ManagedStreamingResponse(
                 event_stream(),
+                _cleanup_stream,
                 media_type="text/event-stream",
                 headers={
                     "Cache-Control": "no-cache",
@@ -1255,6 +1885,11 @@ def create_app(
                 await engine._ensure_active_model_locked(target_model)
             except Exception as exc:
                 logger.exception("Failed to switch to model '%s'", target_model)
+                req_log.on_finish(
+                    GenerationStats(error=str(exc)),
+                    error_code=500,
+                    error_message=f"Failed to load model '{target_model}': {exc}",
+                )
                 return _openai_error(
                     500, f"Failed to load model '{target_model}': {exc}"
                 )
@@ -1281,7 +1916,7 @@ def create_app(
                 temperature=req.temperature,
                 top_p=req.top_p,
                 top_k=req.top_k,
-                repeat_penalty=req.repeat_penalty,
+                repeat_penalty=eff_repeat_penalty,
                 frequency_penalty=req.frequency_penalty,
                 presence_penalty=req.presence_penalty,
             )
@@ -1289,6 +1924,16 @@ def create_app(
                 prefilled_thinking=prepared.prefilled_thinking,
                 parse_tools=parse_tools,
                 stop_sequences=stop_sequences,
+            )
+            req_log.on_start(
+                prompt_or_tokens=prepared.prompt_or_tokens,
+                chat_template=engine.chat_template,
+                enable_thinking=enable_thinking,
+                checkpoint_on=(
+                    bool(engine._checkpoint_params()) and not bool(raw_images)
+                ),
+                sampling_params=sampling_params,
+                max_new_tokens=max_new_tokens,
             )
             queue, future = engine._start_generation(
                 prompt_or_tokens=prepared.prompt_or_tokens,
@@ -1301,16 +1946,19 @@ def create_app(
                 raw_images=raw_images or None,
             )
             stats = GenerationStats()
+            disconnected = False
             try:
                 while True:
                     try:
                         kind, payload = await asyncio.wait_for(queue.get(), timeout=0.5)
                     except TimeoutError:
                         if await request.is_disconnected():
+                            disconnected = True
                             engine.abort_current()
                             break
                         continue
                     if kind == "text":
+                        req_log.on_raw_chunk(payload)
                         delta = parser.feed(payload)
                         if delta.stopped:
                             stats.stopped_by_seq = True
@@ -1319,8 +1967,11 @@ def create_app(
                         stats.error = str(payload)
                     elif kind == "done":
                         stopped_flag = stats.stopped_by_seq
+                        prev_err = stats.error
                         stats = payload
                         stats.stopped_by_seq = stopped_flag
+                        if prev_err and not stats.error:
+                            stats.error = prev_err
                         break
             finally:
                 try:
@@ -1329,7 +1980,20 @@ def create_app(
                     pass
 
             if stats.error and not stats.stopped_by_seq:
-                return _openai_error(500, stats.error)
+                err_status, err_msg, err_type, err_code = _classify_generation_error(
+                    stats,
+                    prepared.prompt_or_tokens,
+                    engine.config.max_context_len,
+                )
+                req_log.on_finish(
+                    stats,
+                    parser=parser,
+                    error_code=err_code,
+                    error_message=err_msg,
+                )
+                return _openai_error(
+                    err_status, err_msg, error_type=err_type, code=err_code
+                )
 
             tail = parser.finish()
             if tail.stopped:
@@ -1352,6 +2016,12 @@ def create_app(
 
             reason = _finish_reason(
                 stats, max_new_tokens, has_tool_calls=bool(tool_calls)
+            )
+            req_log.on_finish(
+                stats,
+                finish_reason=reason,
+                parser=parser,
+                aborted=disconnected,
             )
             return {
                 "id": completion_id,
@@ -1390,98 +2060,159 @@ def create_app(
         model_id = target_model
         include_usage = bool(req.stream_options and req.stream_options.include_usage)
 
+        eff_repeat_penalty = (
+            req.repeat_penalty
+            if req.repeat_penalty is not None
+            else req.repetition_penalty
+        )
+        req_log = _RequestLogContext(
+            request_id=completion_id,
+            endpoint="/v1/completions",
+            model=model_id,
+            stream=req.stream,
+            messages_count=1,
+            tool_names=[],
+            image_count=0,
+            client_overrides=_client_sampling_overrides(req),
+            trace_file=engine.config.trace_file,
+        )
+
         if req.stream:
+            stack = AsyncExitStack()
+            future: asyncio.Future[GenerationStats] | None = None
+            cleaned = False
 
-            async def event_stream() -> AsyncIterator[str]:
-                async with engine.acquire_slot():
-                    await engine._ensure_active_model_locked(target_model)
-                    sampling_params = _build_sampling_params(
-                        engine.config,
-                        temperature=req.temperature,
-                        top_p=req.top_p,
-                        top_k=req.top_k,
-                        repeat_penalty=req.repeat_penalty,
-                        frequency_penalty=req.frequency_penalty,
-                        presence_penalty=req.presence_penalty,
-                    )
-                    parser = OutputStreamParser(
-                        prefilled_thinking=False,
-                        parse_tools=False,
-                        stop_sequences=stop_sequences,
-                    )
-                    queue, future = engine._start_generation(
-                        prompt_or_tokens=prompt_text,
-                        role="user",
-                        enable_thinking=False,
-                        max_new_tokens=max_new_tokens,
-                        sampling_params=sampling_params,
-                    )
-                    stats = GenerationStats()
+            async def _cleanup_cmpl_stream() -> None:
+                nonlocal cleaned
+                if cleaned:
+                    return
+                cleaned = True
+                was_aborted = False
+                if future is not None and not future.done():
+                    was_aborted = True
+                    engine.abort_current()
+                final_stats = GenerationStats(aborted=was_aborted)
+                if future is not None:
                     try:
-                        while True:
-                            try:
-                                kind, payload = await asyncio.wait_for(
-                                    queue.get(), timeout=0.5
-                                )
-                            except TimeoutError:
-                                if await request.is_disconnected():
-                                    engine.abort_current()
-                                    break
-                                continue
-                            if kind == "text":
-                                delta = parser.feed(payload)
-                                if delta.content:
-                                    yield _sse_line(
-                                        {
-                                            "id": completion_id,
-                                            "object": "text_completion",
-                                            "created": created,
-                                            "model": model_id,
-                                            "choices": [
-                                                {
-                                                    "index": 0,
-                                                    "text": delta.content,
-                                                    "logprobs": None,
-                                                    "finish_reason": None,
-                                                }
-                                            ],
-                                        }
-                                    )
-                                if delta.stopped:
-                                    stats.stopped_by_seq = True
-                                    engine.abort_current()
-                            elif kind == "error":
-                                stats.error = str(payload)
-                                logger.error("RKLLM streaming error: %s", stats.error)
-                            elif kind == "done":
-                                stopped_flag = stats.stopped_by_seq
-                                stats = payload
-                                stats.stopped_by_seq = stopped_flag
-                                break
+                        final_stats = await asyncio.shield(future)
+                    except BaseException:
+                        pass
+                if not req_log._finished:
+                    req_log.on_finish(final_stats, aborted=True)
+                await stack.aclose()
 
-                        tail = parser.finish()
-                        if tail.content:
-                            yield _sse_line(
-                                {
-                                    "id": completion_id,
-                                    "object": "text_completion",
-                                    "created": created,
-                                    "model": model_id,
-                                    "choices": [
-                                        {
-                                            "index": 0,
-                                            "text": tail.content,
-                                            "logprobs": None,
-                                            "finish_reason": None,
-                                        }
-                                    ],
-                                }
-                            )
-                        if tail.stopped:
-                            stats.stopped_by_seq = True
-                        reason = _finish_reason(
-                            stats, max_new_tokens, has_tool_calls=False
+            try:
+                await stack.enter_async_context(engine.acquire_slot())
+                try:
+                    await engine._ensure_active_model_locked(target_model)
+                except Exception as exc:
+                    logger.exception("Failed to switch to model '%s'", target_model)
+                    req_log.on_finish(
+                        GenerationStats(error=str(exc)),
+                        error_code=500,
+                        error_message=f"Failed to load model '{target_model}': {exc}",
+                    )
+                    await _cleanup_cmpl_stream()
+                    return _openai_error(
+                        500, f"Failed to load model '{target_model}': {exc}"
+                    )
+                sampling_params = _build_sampling_params(
+                    engine.config,
+                    temperature=req.temperature,
+                    top_p=req.top_p,
+                    top_k=req.top_k,
+                    repeat_penalty=eff_repeat_penalty,
+                    frequency_penalty=req.frequency_penalty,
+                    presence_penalty=req.presence_penalty,
+                )
+                parser = OutputStreamParser(
+                    prefilled_thinking=False,
+                    parse_tools=False,
+                    stop_sequences=stop_sequences,
+                )
+                req_log.on_start(
+                    prompt_or_tokens=prompt_text,
+                    chat_template="raw",
+                    enable_thinking=False,
+                    checkpoint_on=bool(engine._checkpoint_params()),
+                    sampling_params=sampling_params,
+                    max_new_tokens=max_new_tokens,
+                )
+                queue, future = engine._start_generation(
+                    prompt_or_tokens=prompt_text,
+                    role="user",
+                    enable_thinking=False,
+                    max_new_tokens=max_new_tokens,
+                    sampling_params=sampling_params,
+                )
+
+                first_event: tuple[str, Any] | None = None
+                while True:
+                    try:
+                        first_event = await asyncio.wait_for(queue.get(), timeout=0.5)
+                        break
+                    except TimeoutError:
+                        if await request.is_disconnected():
+                            await _cleanup_cmpl_stream()
+                            return JSONResponse(status_code=499, content={})
+                        continue
+
+                if first_event[0] == "error":
+                    err_text = str(first_event[1])
+                    final_stats = GenerationStats(error=err_text)
+                    try:
+                        final_stats = await asyncio.shield(future)
+                    except BaseException:
+                        pass
+                    if not final_stats.error:
+                        final_stats.error = err_text
+                    err_status, err_msg, err_type, err_code = (
+                        _classify_generation_error(
+                            final_stats,
+                            prompt_text,
+                            engine.config.max_context_len,
                         )
+                    )
+                    req_log.on_finish(
+                        final_stats,
+                        parser=parser,
+                        error_code=err_code,
+                        error_message=err_msg,
+                    )
+                    await _cleanup_cmpl_stream()
+                    return _openai_error(
+                        err_status, err_msg, error_type=err_type, code=err_code
+                    )
+
+                if first_event[0] == "done":
+                    done_stats: GenerationStats = first_event[1]
+                    if done_stats.error:
+                        err_status, err_msg, err_type, err_code = (
+                            _classify_generation_error(
+                                done_stats,
+                                prompt_text,
+                                engine.config.max_context_len,
+                            )
+                        )
+                        req_log.on_finish(
+                            done_stats,
+                            parser=parser,
+                            error_code=err_code,
+                            error_message=err_msg,
+                        )
+                        await _cleanup_cmpl_stream()
+                        return _openai_error(
+                            err_status, err_msg, error_type=err_type, code=err_code
+                        )
+                    empty_reason = _finish_reason(
+                        done_stats, max_new_tokens, has_tool_calls=False
+                    )
+                    req_log.on_finish(
+                        done_stats, finish_reason=empty_reason, parser=parser
+                    )
+                    await _cleanup_cmpl_stream()
+
+                    async def empty_cmpl_stream() -> AsyncIterator[str]:
                         yield _sse_line(
                             {
                                 "id": completion_id,
@@ -1493,7 +2224,7 @@ def create_app(
                                         "index": 0,
                                         "text": "",
                                         "logprobs": None,
-                                        "finish_reason": reason,
+                                        "finish_reason": empty_reason,
                                     }
                                 ],
                             }
@@ -1507,25 +2238,176 @@ def create_app(
                                     "model": model_id,
                                     "choices": [],
                                     "usage": {
-                                        "prompt_tokens": stats.prompt_tokens,
-                                        "completion_tokens": stats.completion_tokens,
-                                        "total_tokens": stats.prompt_tokens
-                                        + stats.completion_tokens,
+                                        "prompt_tokens": done_stats.prompt_tokens,
+                                        "completion_tokens": done_stats.completion_tokens,
+                                        "total_tokens": done_stats.prompt_tokens
+                                        + done_stats.completion_tokens,
                                     },
                                 }
                             )
                         yield "data: [DONE]\n\n"
-                    except BaseException:
-                        engine.abort_current()
-                        raise
-                    finally:
-                        try:
-                            await asyncio.shield(future)
-                        except BaseException:
-                            pass
 
-            return StreamingResponse(
+                    return StreamingResponse(
+                        empty_cmpl_stream(),
+                        media_type="text/event-stream",
+                        headers={
+                            "Cache-Control": "no-cache",
+                            "Connection": "keep-alive",
+                            "X-Accel-Buffering": "no",
+                        },
+                    )
+            except BaseException:
+                await _cleanup_cmpl_stream()
+                raise
+
+            async def event_stream() -> AsyncIterator[str]:
+                stats = GenerationStats()
+                pending_event: tuple[str, Any] | None = first_event
+                disconnected = False
+                try:
+                    while True:
+                        if pending_event is not None:
+                            kind, payload = pending_event
+                            pending_event = None
+                        else:
+                            try:
+                                kind, payload = await asyncio.wait_for(
+                                    queue.get(), timeout=0.5
+                                )
+                            except TimeoutError:
+                                if await request.is_disconnected():
+                                    disconnected = True
+                                    engine.abort_current()
+                                    break
+                                continue
+                        if kind == "text":
+                            req_log.on_raw_chunk(payload)
+                            delta = parser.feed(payload)
+                            if delta.content:
+                                yield _sse_line(
+                                    {
+                                        "id": completion_id,
+                                        "object": "text_completion",
+                                        "created": created,
+                                        "model": model_id,
+                                        "choices": [
+                                            {
+                                                "index": 0,
+                                                "text": delta.content,
+                                                "logprobs": None,
+                                                "finish_reason": None,
+                                            }
+                                        ],
+                                    }
+                                )
+                            if delta.stopped:
+                                stats.stopped_by_seq = True
+                                engine.abort_current()
+                        elif kind == "error":
+                            stats.error = str(payload)
+                        elif kind == "done":
+                            stopped_flag = stats.stopped_by_seq
+                            prev_err = stats.error
+                            stats = payload
+                            stats.stopped_by_seq = stopped_flag
+                            if prev_err and not stats.error:
+                                stats.error = prev_err
+                            break
+
+                    if stats.error and not stats.stopped_by_seq:
+                        _err_status, err_msg, err_type, err_code = (
+                            _classify_generation_error(
+                                stats,
+                                prompt_text,
+                                engine.config.max_context_len,
+                            )
+                        )
+                        req_log.on_finish(
+                            stats,
+                            parser=parser,
+                            error_code=err_code,
+                            error_message=err_msg,
+                        )
+                        yield _sse_line(
+                            {
+                                "error": {
+                                    "message": err_msg,
+                                    "type": err_type,
+                                    "code": err_code,
+                                }
+                            }
+                        )
+                        return
+
+                    tail = parser.finish()
+                    if tail.content:
+                        yield _sse_line(
+                            {
+                                "id": completion_id,
+                                "object": "text_completion",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "text": tail.content,
+                                        "logprobs": None,
+                                        "finish_reason": None,
+                                    }
+                                ],
+                            }
+                        )
+                    if tail.stopped:
+                        stats.stopped_by_seq = True
+                    reason = _finish_reason(stats, max_new_tokens, has_tool_calls=False)
+                    req_log.on_finish(
+                        stats,
+                        finish_reason=reason,
+                        parser=parser,
+                        aborted=disconnected,
+                    )
+                    yield _sse_line(
+                        {
+                            "id": completion_id,
+                            "object": "text_completion",
+                            "created": created,
+                            "model": model_id,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "text": "",
+                                    "logprobs": None,
+                                    "finish_reason": reason,
+                                }
+                            ],
+                        }
+                    )
+                    if include_usage:
+                        yield _sse_line(
+                            {
+                                "id": completion_id,
+                                "object": "text_completion",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [],
+                                "usage": {
+                                    "prompt_tokens": stats.prompt_tokens,
+                                    "completion_tokens": stats.completion_tokens,
+                                    "total_tokens": stats.prompt_tokens
+                                    + stats.completion_tokens,
+                                },
+                            }
+                        )
+                    yield "data: [DONE]\n\n"
+                except BaseException:
+                    engine.abort_current()
+                    raise
+                finally:
+                    await _cleanup_cmpl_stream()
+
+            return _ManagedStreamingResponse(
                 event_stream(),
+                _cleanup_cmpl_stream,
                 media_type="text/event-stream",
                 headers={
                     "Cache-Control": "no-cache",
@@ -1539,6 +2421,11 @@ def create_app(
                 await engine._ensure_active_model_locked(target_model)
             except Exception as exc:
                 logger.exception("Failed to switch to model '%s'", target_model)
+                req_log.on_finish(
+                    GenerationStats(error=str(exc)),
+                    error_code=500,
+                    error_message=f"Failed to load model '{target_model}': {exc}",
+                )
                 return _openai_error(
                     500, f"Failed to load model '{target_model}': {exc}"
                 )
@@ -1547,7 +2434,7 @@ def create_app(
                 temperature=req.temperature,
                 top_p=req.top_p,
                 top_k=req.top_k,
-                repeat_penalty=req.repeat_penalty,
+                repeat_penalty=eff_repeat_penalty,
                 frequency_penalty=req.frequency_penalty,
                 presence_penalty=req.presence_penalty,
             )
@@ -1555,6 +2442,14 @@ def create_app(
                 prefilled_thinking=False,
                 parse_tools=False,
                 stop_sequences=stop_sequences,
+            )
+            req_log.on_start(
+                prompt_or_tokens=prompt_text,
+                chat_template="raw",
+                enable_thinking=False,
+                checkpoint_on=bool(engine._checkpoint_params()),
+                sampling_params=sampling_params,
+                max_new_tokens=max_new_tokens,
             )
             queue, future = engine._start_generation(
                 prompt_or_tokens=prompt_text,
@@ -1564,16 +2459,19 @@ def create_app(
                 sampling_params=sampling_params,
             )
             stats = GenerationStats()
+            disconnected = False
             try:
                 while True:
                     try:
                         kind, payload = await asyncio.wait_for(queue.get(), timeout=0.5)
                     except TimeoutError:
                         if await request.is_disconnected():
+                            disconnected = True
                             engine.abort_current()
                             break
                         continue
                     if kind == "text":
+                        req_log.on_raw_chunk(payload)
                         delta = parser.feed(payload)
                         if delta.stopped:
                             stats.stopped_by_seq = True
@@ -1582,8 +2480,11 @@ def create_app(
                         stats.error = str(payload)
                     elif kind == "done":
                         stopped_flag = stats.stopped_by_seq
+                        prev_err = stats.error
                         stats = payload
                         stats.stopped_by_seq = stopped_flag
+                        if prev_err and not stats.error:
+                            stats.error = prev_err
                         break
             finally:
                 try:
@@ -1592,12 +2493,31 @@ def create_app(
                     pass
 
             if stats.error and not stats.stopped_by_seq:
-                return _openai_error(500, stats.error)
+                err_status, err_msg, err_type, err_code = _classify_generation_error(
+                    stats,
+                    prompt_text,
+                    engine.config.max_context_len,
+                )
+                req_log.on_finish(
+                    stats,
+                    parser=parser,
+                    error_code=err_code,
+                    error_message=err_msg,
+                )
+                return _openai_error(
+                    err_status, err_msg, error_type=err_type, code=err_code
+                )
 
             tail = parser.finish()
             if tail.stopped:
                 stats.stopped_by_seq = True
             reason = _finish_reason(stats, max_new_tokens, has_tool_calls=False)
+            req_log.on_finish(
+                stats,
+                finish_reason=reason,
+                parser=parser,
+                aborted=disconnected,
+            )
             return {
                 "id": completion_id,
                 "object": "text_completion",

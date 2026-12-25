@@ -110,6 +110,7 @@ def test_top_cli_help_and_once():
     assert res.exit_code == 0
     assert "--interval" in res.output
     assert "--url" in res.output
+    assert "--health-interval" in res.output
     assert "--once" in res.output
 
     once_res = runner.invoke(cli, ["top", "--once", "--url", ""])
