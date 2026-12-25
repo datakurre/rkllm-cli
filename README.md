@@ -164,6 +164,7 @@ vision_model = "./Qwen3.5-9B-vision-rk3588.rknn"
 [models."Qwen/Qwen3.5-4B"]
 model = "./Qwen3.5-4B-rk3588-w8a8-opt-1-hybrid-ratio-0.0.rkllm"
 vision_model = "./Qwen3.5-4B-vision-rk3588.rknn"
+max_new_tokens = 2048             # keeps single-turn replies bounded when clients leave max_tokens=Auto
 EOF
 ```
 
@@ -457,14 +458,25 @@ pi --provider mind2 --model Qwen/Qwen3.5-9B
 pi --provider mind2 --model Qwen/Qwen3.5-4B
 ```
 
-Or switch interactively inside a running Pi session with `/model`, or set it as your default in `~/.pi/agent/settings.json`:
+Or switch interactively inside a running Pi session with `/model`, or set it as your default in `~/.pi/agent/settings.json` (with generous timeouts for long RK3588 prefills and multi-minute generations):
 
 ```json
 {
   "$schema": "https://pi.dev/schemas/settings.schema.json",
   "defaultProvider": "mind2",
   "defaultModel": "ornith-ai/Ornith-1.5-9B",
-  "defaultThinkingLevel": "off"
+  "defaultThinkingLevel": "off",
+  "httpIdleTimeoutMs": 0,
+  "retry": {
+    "enabled": true,
+    "maxRetries": 3,
+    "baseDelayMs": 2000,
+    "provider": {
+      "timeoutMs": 1800000,
+      "maxRetries": 0,
+      "maxRetryDelayMs": 60000
+    }
+  }
 }
 ```
 
@@ -560,8 +572,8 @@ Add your Mind2 / RK3588 server as a custom OpenAI-compatible provider in `~/.con
             "output": ["text"]
           },
           "limit": {
-            "context": 16384,
-            "output": 4096
+            "context": 12288,
+            "output": 2048
           }
         }
       }
@@ -572,8 +584,8 @@ Add your Mind2 / RK3588 server as a custom OpenAI-compatible provider in `~/.con
 
 Notes for OpenCode:
 - **`apiKey`**: Use `"-"` when `rkllm serve` is running without `--api-key`, or `"{env:RKLLM_API_KEY}"` if you enabled `--api-key` / `RKLLM_API_KEY`.
-- **Timeouts & `--checkpoint`**: OpenCode sends a large system prompt + tool definitions on every turn. Run `rkllm serve` with `--checkpoint` (for Ornith-1.5 and Qwen3.5 prefix reuse) and keep generous `timeout` / `headerTimeout` / `chunkTimeout` values (or `false`) so long RK3588 prefills and FIFO-queued background requests don't time out.
-- **`limit.context` & `limit.output`**: Match `limit.context` to `max_context_len` (`16384`) configured in `rkllm.toml` / `rkllm serve` (with `limit.output` `<= limit.context`) so OpenCode compacts context before hitting the NPU limit.
+- **Timeouts & `--checkpoint`**: OpenCode sends a large system prompt + tool definitions on every turn. Run `rkllm serve` with `--checkpoint` (enabled automatically for Ornith-1.5 and Qwen3.5) and keep generous `timeout` / `headerTimeout` / `chunkTimeout` values (or `false`) so long RK3588 prefills and FIFO-queued background requests don't time out.
+- **`limit.context` & `limit.output`**: Match `limit.context` to `max_context_len` (`16384`, or `12288` with `output: 2048` on `Qwen/Qwen3.5-4B` to trigger earlier compaction and keep single-turn writes short) configured in `rkllm.toml` / `rkllm serve` (with `limit.output` `<= limit.context`) so OpenCode compacts context before hitting the NPU limit.
 - **`small_model`**: Pointing `small_model` at the same local model avoids unloading/reloading models on the RK3588 NPU for background title/summary requests; `rkllm serve` serializes concurrent requests cleanly in FIFO order.
 - **Older OpenCode versions**: If your OpenCode release uses the older deprecated `provider` key instead of `providers`, rename `providers` → `provider`, `package` → `npm`, and `settings` → `options`.
 

@@ -601,6 +601,55 @@
       color: var(--warn);
     }
 
+    .ctx-pill {
+      display: inline-flex;
+      align-items: center;
+      height: 28px;
+      padding: 0 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-muted);
+      font-size: 11px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .ctx-pill.warn {
+      background: rgba(251, 191, 36, 0.14);
+      border-color: rgba(251, 191, 36, 0.55);
+      color: var(--warn);
+    }
+
+    .ctx-pill.crit {
+      background: rgba(248, 113, 113, 0.14);
+      border-color: rgba(248, 113, 113, 0.6);
+      color: var(--danger);
+    }
+
+    .ctx-banner {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: rgba(251, 191, 36, 0.12);
+      border: 1px solid rgba(251, 191, 36, 0.45);
+      color: var(--warn);
+      border-radius: 10px;
+      padding: 7px 10px;
+      margin: 0 auto 10px auto;
+      max-width: 780px;
+      width: 100%;
+      font-size: 12.5px;
+    }
+
+    .ctx-banner.crit {
+      background: rgba(248, 113, 113, 0.14);
+      border-color: var(--danger);
+      color: var(--danger);
+    }
+
     .queue-panel {
       background: var(--bg-elev);
       border-bottom: 1px solid var(--border);
@@ -2762,9 +2811,11 @@
             messages: req.messages,
             stream: true,
             stream_options: { include_usage: true },
-            temperature: req.temperature,
             chat_template_kwargs: { enable_thinking: Boolean(req.enableThinking) }
           };
+          if (typeof req.temperature === "number" && Number.isFinite(req.temperature)) {
+            body.temperature = req.temperature;
+          }
           if (req.promptCacheKey && String(req.promptCacheKey).trim()) {
             body.prompt_cache_key = String(req.promptCacheKey).trim();
           }
@@ -3191,10 +3242,12 @@
           const body = {
             model: (req && req.model) || "rkllm",
             messages: (req && req.messages) || [],
-            temperature: req ? req.temperature : 0.7,
             chat_template_kwargs: { enable_thinking: Boolean(req && req.enableThinking) },
             client_request_id: clientRequestId
           };
+          if (req && typeof req.temperature === "number" && Number.isFinite(req.temperature)) {
+            body.temperature = req.temperature;
+          }
           if (req && req.promptCacheKey && String(req.promptCacheKey).trim()) {
             body.prompt_cache_key = String(req.promptCacheKey).trim();
           }

@@ -133,6 +133,7 @@ type alias Settings =
     , enableJsSandbox : Bool
     , enablePySandbox : Bool
     , confirmWebFetch : Bool
+    , autoTrimContext : Bool
     }
 
 
@@ -329,13 +330,14 @@ defaultSettings : Settings
 defaultSettings =
     { systemPrompt = "You are a helpful, concise assistant."
     , enableThinking = False
-    , temperature = "0.7"
+    , temperature = ""
     , maxTokens = ""
     , apiKey = ""
     , enableWebFetch = False
     , enableJsSandbox = False
     , enablePySandbox = False
     , confirmWebFetch = True
+    , autoTrimContext = True
     }
 
 
@@ -467,7 +469,9 @@ type Msg
     | ToggleJsSandbox
     | TogglePySandbox
     | ToggleConfirmWebFetch
+    | ToggleAutoTrimContext
     | ToggleAllowAllTools
+    | TrimConversationContext
     | UpdateSystemPrompt String
     | UpdateTemperature String
     | UpdateMaxTokens String
@@ -1176,6 +1180,57 @@ update msg model =
         ToggleConfirmWebFetch ->
             updateSettings (\s -> { s | confirmWebFetch = not s.confirmWebFetch }) model
 
+        ToggleAutoTrimContext ->
+            updateSettings (\s -> { s | autoTrimContext = not s.autoTrimContext }) model
+
+        TrimConversationContext ->
+            if isBusy model then
+                ( model, Cmd.none )
+
+            else
+                let
+                    conv =
+                        activeConversation model
+
+                    targetBudget =
+                        case model.health of
+                            HealthOk h ->
+                                max 512 ((h.maxContextLen * 55) // 100)
+
+                            _ ->
+                                4096
+
+                    ( trimmedMsgs, droppedCount ) =
+                        trimConversationInPlace targetBudget conv.messages
+                in
+                if droppedCount <= 0 then
+                    ( { model | statusNotice = Just "Nothing older to trim — only the latest turn remains." }, Cmd.none )
+
+                else
+                    let
+                        updated =
+                            { model
+                                | conversations =
+                                    List.map
+                                        (\c ->
+                                            if c.id == conv.id then
+                                                { c | messages = trimmedMsgs }
+
+                                            else
+                                                c
+                                        )
+                                        model.conversations
+                                , errorBanner = Nothing
+                                , statusNotice =
+                                    Just
+                                        ("Trimmed "
+                                            ++ String.fromInt droppedCount
+                                            ++ " older message(s) to free context."
+                                        )
+                            }
+                    in
+                    ( updated, persist updated )
+
         ToggleAllowAllTools ->
             let
                 enableAll =
@@ -1376,20 +1431,88 @@ launchAssistantStream placeholderId model =
         conv =
             activeConversation model
 
-        activeMessages =
+        rawActiveMessages =
             conv.messages
                 |> List.filter (\m -> m.id /= placeholderId)
 
-        ( modelName, useAsyncJobs, currentQDepth ) =
+        healthCtx =
             case model.health of
                 HealthOk h ->
-                    ( h.model, h.asyncJobs, h.queue.depth )
+                    { modelName = h.model
+                    , useAsyncJobs = h.asyncJobs
+                    , currentQDepth = h.queue.depth
+                    , maybeMaxCtx = Just h.maxContextLen
+                    }
 
                 _ ->
-                    ( "rkllm", False, 0 )
+                    { modelName = "rkllm"
+                    , useAsyncJobs = False
+                    , currentQDepth = 0
+                    , maybeMaxCtx = Nothing
+                    }
+
+        modelName =
+            healthCtx.modelName
+
+        useAsyncJobs =
+            healthCtx.useAsyncJobs
+
+        currentQDepth =
+            healthCtx.currentQDepth
+
+        maybeMaxCtx =
+            healthCtx.maybeMaxCtx
 
         enabledTools =
             buildEnabledTools model
+
+        ( activeMessages, autoTrimmedCount ) =
+            case ( model.settings.autoTrimContext, maybeMaxCtx ) of
+                ( True, Just maxCtx ) ->
+                    if maxCtx > 0 then
+                        let
+                            explicitMaxTok =
+                                String.toInt (String.trim model.settings.maxTokens)
+                                    |> Maybe.andThen
+                                        (\n ->
+                                            if n > 0 then
+                                                Just n
+
+                                            else
+                                                Nothing
+                                        )
+
+                            reserve =
+                                Maybe.withDefault (maxCtx // 4) explicitMaxTok
+                                    |> clamp 512 (maxCtx // 3)
+
+                            sysEst =
+                                (String.length model.settings.systemPrompt // 4)
+                                    + (List.length enabledTools * 120)
+                                    + (List.length model.attachedFiles * 80)
+                                    + 128
+
+                            msgBudget =
+                                max 512 (maxCtx - reserve - sysEst)
+                        in
+                        trimMessagesToBudget msgBudget rawActiveMessages
+
+                    else
+                        ( rawActiveMessages, 0 )
+
+                _ ->
+                    ( rawActiveMessages, 0 )
+
+        trimNotice =
+            if autoTrimmedCount > 0 then
+                Just
+                    ("Auto-trimmed "
+                        ++ String.fromInt autoTrimmedCount
+                        ++ " older message(s) to fit context window."
+                    )
+
+            else
+                model.statusNotice
 
         streamReq =
             encodeStreamRequest
@@ -1421,6 +1544,7 @@ launchAssistantStream placeholderId model =
                 { model
                     | streaming = False
                     , nextConvSeq = model.nextConvSeq + 1
+                    , statusNotice = trimNotice
                 }
                     |> setConvPendingJob conv.id (Just pending)
 
@@ -1437,9 +1561,148 @@ launchAssistantStream placeholderId model =
         )
 
     else
-        ( { model | streaming = True }
-        , Cmd.batch [ persist { model | streaming = True }, startStream streamReq, scrollBottom () ]
+        let
+            updatedModel =
+                { model | streaming = True, statusNotice = trimNotice }
+        in
+        ( updatedModel
+        , Cmd.batch [ persist updatedModel, startStream streamReq, scrollBottom () ]
         )
+
+
+estimateMessageTokens : ChatMessage -> Int
+estimateMessageTokens m =
+    let
+        tcChars =
+            List.foldl (\tc acc -> acc + String.length tc.name + String.length tc.arguments + 16) 0 m.toolCalls
+
+        textChars =
+            String.length m.content + String.length m.reasoning + tcChars
+
+        imgTokens =
+            List.length m.images * 256
+    in
+    8 + (textChars // 4) + imgTokens
+
+
+groupTurns : List ChatMessage -> List (List ChatMessage)
+groupTurns messages =
+    let
+        step m acc =
+            case ( m.role, acc ) of
+                ( UserRole, _ ) ->
+                    [ m ] :: acc
+
+                ( _, [] ) ->
+                    [ [ m ] ]
+
+                ( _, cur :: rest ) ->
+                    (m :: cur) :: rest
+    in
+    List.foldl step [] messages
+        |> List.map List.reverse
+        |> List.reverse
+
+
+estimateConversationTokens : Settings -> List AttachedFile -> Conversation -> Int
+estimateConversationTokens settings files conv =
+    let
+        findLastWithStats msgs =
+            case msgs of
+                [] ->
+                    Nothing
+
+                m :: rest ->
+                    case findLastWithStats rest of
+                        Just found ->
+                            Just found
+
+                        Nothing ->
+                            case m.stats of
+                                Just st ->
+                                    if st.promptTokens + st.completionTokens > 0 then
+                                        Just ( st.promptTokens + st.completionTokens, rest )
+
+                                    else
+                                        Nothing
+
+                                Nothing ->
+                                    Nothing
+    in
+    case findLastWithStats conv.messages of
+        Just ( baseTokens, afterMsgs ) ->
+            baseTokens + List.sum (List.map estimateMessageTokens afterMsgs)
+
+        Nothing ->
+            let
+                sysToks =
+                    (String.length settings.systemPrompt // 4)
+                        + (List.length files * 80)
+                        + 32
+            in
+            sysToks + List.sum (List.map estimateMessageTokens conv.messages)
+
+
+trimMessagesToBudget : Int -> List ChatMessage -> ( List ChatMessage, Int )
+trimMessagesToBudget budget messages =
+    let
+        turns =
+            groupTurns messages
+
+        turnTokens t =
+            List.sum (List.map estimateMessageTokens t)
+
+        dropLoop remaining dropped =
+            case remaining of
+                [] ->
+                    ( [], dropped )
+
+                [ only ] ->
+                    ( only, dropped )
+
+                oldest :: rest ->
+                    let
+                        totalToks =
+                            List.sum (List.map turnTokens remaining)
+                    in
+                    if totalToks <= budget then
+                        ( List.concat remaining, dropped )
+
+                    else
+                        dropLoop rest (dropped + List.length oldest)
+    in
+    dropLoop turns 0
+
+
+trimConversationInPlace : Int -> List ChatMessage -> ( List ChatMessage, Int )
+trimConversationInPlace budget messages =
+    let
+        turns =
+            groupTurns messages
+    in
+    case turns of
+        [] ->
+            ( [], 0 )
+
+        [ only ] ->
+            ( only, 0 )
+
+        oldest :: rest ->
+            -- Always drop at least the oldest turn when user clicks Trim, then continue until <= budget
+            let
+                ( kept, moreDropped ) =
+                    trimMessagesToBudget budget (List.concat rest)
+            in
+            ( kept, List.length oldest + moreDropped )
+
+
+formatTokensCompact : Int -> String
+formatTokensCompact n =
+    if n >= 1000 then
+        formatOneDecimal (toFloat n / 1000.0) ++ "k"
+
+    else
+        String.fromInt (max 0 n)
 
 
 setConvPendingJob : String -> Maybe PendingJob -> Model -> Model
@@ -2733,6 +2996,20 @@ viewDrawerSettings model caps =
           else
             text ""
         , div [ Attr.class "field" ]
+            [ label
+                [ Attr.class "toggle-pill"
+                , Attr.title "Automatically drop oldest turns from outgoing requests when approaching the model context limit"
+                ]
+                [ input
+                    [ Attr.type_ "checkbox"
+                    , Attr.checked model.settings.autoTrimContext
+                    , Events.onClick ToggleAutoTrimContext
+                    ]
+                    []
+                , span [] [ text "Auto-trim near context limit" ]
+                ]
+            ]
+        , div [ Attr.class "field" ]
             [ label [] [ text "System Prompt" ]
             , textarea
                 [ Attr.rows 3
@@ -2749,6 +3026,7 @@ viewDrawerSettings model caps =
                     , Attr.step "0.1"
                     , Attr.min "0"
                     , Attr.max "2"
+                    , Attr.placeholder "Auto"
                     , Attr.value model.settings.temperature
                     , Events.onInput UpdateTemperature
                     ]
@@ -3047,7 +3325,8 @@ viewTopbar model =
             , queueBadge
             ]
         , div [ Attr.class "topbar-right" ]
-            [ button
+            [ viewContextBadge model
+            , button
                 [ Attr.class "btn-icon"
                 , Attr.title "New chat"
                 , Attr.attribute "aria-label" "New chat"
@@ -3057,6 +3336,59 @@ viewTopbar model =
                 [ Icons.squarePen 18 ]
             ]
         ]
+
+
+viewContextBadge : Model -> Html Msg
+viewContextBadge model =
+    let
+        conv =
+            activeConversation model
+    in
+    case ( model.health, List.isEmpty conv.messages ) of
+        ( HealthOk h, False ) ->
+            if h.maxContextLen > 0 then
+                let
+                    used =
+                        estimateConversationTokens model.settings model.attachedFiles conv
+
+                    pct =
+                        (used * 100) // h.maxContextLen
+
+                    levelClass =
+                        if pct >= 90 then
+                            "crit"
+
+                        else if pct >= 75 then
+                            "warn"
+
+                        else
+                            ""
+
+                    labelText =
+                        formatTokensCompact used ++ "/" ++ formatTokensCompact h.maxContextLen
+                in
+                span
+                    [ Attr.classList
+                        [ ( "ctx-pill", True )
+                        , ( levelClass, not (String.isEmpty levelClass) )
+                        ]
+                    , Attr.title
+                        ("Estimated context usage: "
+                            ++ String.fromInt used
+                            ++ " / "
+                            ++ String.fromInt h.maxContextLen
+                            ++ " tokens ("
+                            ++ String.fromInt pct
+                            ++ "%)"
+                        )
+                    ]
+                    [ text labelText ]
+
+            else
+                text ""
+
+        _ ->
+            text ""
 
 
 formatDurationShort : Float -> String
@@ -3238,6 +3570,69 @@ viewQueuePanel model =
                 text ""
 
 
+viewContextWarningBanner : Model -> Conversation -> Html Msg
+viewContextWarningBanner model conv =
+    case model.health of
+        HealthOk h ->
+            if h.maxContextLen > 0 && not (List.isEmpty conv.messages) then
+                let
+                    used =
+                        estimateConversationTokens model.settings model.attachedFiles conv
+
+                    pct =
+                        (used * 100) // h.maxContextLen
+
+                    canTrim =
+                        List.length (groupTurns conv.messages) > 1
+                in
+                if pct >= 75 then
+                    div
+                        [ Attr.classList
+                            [ ( "ctx-banner", True )
+                            , ( "crit", pct >= 90 )
+                            ]
+                        ]
+                        [ Icons.alertCircle 15
+                        , span [ Attr.class "banner-text" ]
+                            [ text
+                                ("Context "
+                                    ++ String.fromInt pct
+                                    ++ "% full ("
+                                    ++ formatTokensCompact used
+                                    ++ " / "
+                                    ++ formatTokensCompact h.maxContextLen
+                                    ++ " tok)"
+                                    ++ (if model.settings.autoTrimContext then
+                                            " · auto-trim active"
+
+                                        else
+                                            ""
+                                       )
+                                )
+                            ]
+                        , if canTrim then
+                            button
+                                [ Attr.type_ "button"
+                                , Attr.class "btn btn-sm"
+                                , Attr.disabled (isBusy model)
+                                , Events.onClick TrimConversationContext
+                                ]
+                                [ text "Trim oldest" ]
+
+                          else
+                            text ""
+                        ]
+
+                else
+                    text ""
+
+            else
+                text ""
+
+        _ ->
+            text ""
+
+
 viewMessages : Model -> Conversation -> Html Msg
 viewMessages model conv =
     div [ Attr.class "messages", Attr.id "messages-scroll" ]
@@ -3257,6 +3652,7 @@ viewMessages model conv =
 
             Nothing ->
                 text ""
+        , viewContextWarningBanner model conv
         , if List.isEmpty conv.messages then
             viewEmptyState model
 
@@ -4041,6 +4437,7 @@ settingsDecoder =
         |> andMap (optionalField "enableJsSandbox" Decode.bool defaultSettings.enableJsSandbox)
         |> andMap (optionalField "enablePySandbox" Decode.bool defaultSettings.enablePySandbox)
         |> andMap (optionalField "confirmWebFetch" Decode.bool defaultSettings.confirmWebFetch)
+        |> andMap (optionalField "autoTrimContext" Decode.bool defaultSettings.autoTrimContext)
 
 
 andMap : Decoder a -> Decoder (a -> b) -> Decoder b
@@ -4490,6 +4887,7 @@ encodeSettings s =
         , ( "enableJsSandbox", Encode.bool s.enableJsSandbox )
         , ( "enablePySandbox", Encode.bool s.enablePySandbox )
         , ( "confirmWebFetch", Encode.bool s.confirmWebFetch )
+        , ( "autoTrimContext", Encode.bool s.autoTrimContext )
         ]
 
 
@@ -4881,9 +5279,12 @@ encodeStreamRequest req =
                 )
                 req.messages
 
-        temp =
-            String.toFloat req.settings.temperature
-                |> Maybe.withDefault 0.7
+        maybeTemp =
+            if String.isEmpty (String.trim req.settings.temperature) then
+                Nothing
+
+            else
+                String.toFloat (String.trim req.settings.temperature)
 
         maxToks =
             String.toInt (String.trim req.settings.maxTokens)
@@ -4893,7 +5294,7 @@ encodeStreamRequest req =
         [ ( "model", Encode.string req.model )
         , ( "promptCacheKey", Encode.string req.promptCacheKey )
         , ( "apiKey", Encode.string req.settings.apiKey )
-        , ( "temperature", Encode.float temp )
+        , ( "temperature", Maybe.map Encode.float maybeTemp |> Maybe.withDefault Encode.null )
         , ( "maxTokens", Encode.int maxToks )
         , ( "enableThinking", Encode.bool req.settings.enableThinking )
         , ( "messages", Encode.list identity (systemMessages ++ historyMessages) )
