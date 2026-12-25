@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
   <meta name="theme-color" content="#0d1117" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -62,7 +62,16 @@
       font-family: var(--font-sans);
       font-size: 15px;
       line-height: 1.55;
+      overflow-x: hidden;
+      overscroll-behavior: none;
+      touch-action: manipulation;
+      -webkit-text-size-adjust: 100%;
+      text-size-adjust: 100%;
       -webkit-font-smoothing: antialiased;
+    }
+
+    button, input, select, textarea, summary, label {
+      touch-action: manipulation;
     }
 
     .icon {
@@ -1108,7 +1117,14 @@
       .composer-wrap {
         padding: 5px 8px calc(6px + env(safe-area-inset-bottom));
       }
-      .composer textarea {
+    }
+
+    /* Prevent iOS Safari / mobile browser auto-zoom when focusing form controls */
+    @media (pointer: coarse), (max-width: 780px) {
+      .composer textarea,
+      .model-select,
+      .field input:not([type="checkbox"]),
+      .field textarea {
         font-size: 16px;
       }
     }

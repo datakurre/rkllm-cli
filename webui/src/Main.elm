@@ -363,6 +363,7 @@ type Msg
     | ToggleJsSandbox
     | TogglePySandbox
     | ToggleConfirmWebFetch
+    | ToggleAllowAllTools
     | UpdateSystemPrompt String
     | UpdateTemperature String
     | UpdateMaxTokens String
@@ -859,6 +860,51 @@ update msg model =
 
         ToggleConfirmWebFetch ->
             updateSettings (\s -> { s | confirmWebFetch = not s.confirmWebFetch }) model
+
+        ToggleAllowAllTools ->
+            let
+                enableAll =
+                    not (isAllowAllTools model)
+
+                ( updated, saveCmd ) =
+                    updateSettings
+                        (\s ->
+                            if enableAll then
+                                { s
+                                    | enableWebFetch = True
+                                    , enableJsSandbox = True
+                                    , enablePySandbox = True
+                                    , confirmWebFetch = False
+                                }
+
+                            else
+                                { s
+                                    | enableWebFetch = False
+                                    , enableJsSandbox = False
+                                    , enablePySandbox = False
+                                    , confirmWebFetch = True
+                                }
+                        )
+                        model
+            in
+            if enableAll then
+                case updated.pendingApproval of
+                    Just pending ->
+                        let
+                            running =
+                                { updated
+                                    | pendingApproval = Nothing
+                                    , runningTool = Just pending.call
+                                    , statusNotice = Just ("Running " ++ pending.call.name ++ "…")
+                                }
+                        in
+                        ( running, Cmd.batch [ saveCmd, dispatchToolCall running pending.call ] )
+
+                    Nothing ->
+                        ( updated, saveCmd )
+
+            else
+                ( updated, saveCmd )
 
         UpdateSystemPrompt val ->
             updateSettings (\s -> { s | systemPrompt = val }) model
@@ -1702,6 +1748,24 @@ hasActiveCapabilities model =
         || (model.settings.enablePySandbox && caps.pyodide)
 
 
+isAllowAllTools : Model -> Bool
+isAllowAllTools model =
+    let
+        caps =
+            serverCaps model
+
+        s =
+            model.settings
+
+        hasAnyTool =
+            caps.webFetch || caps.quickjs || caps.pyodide
+    in
+    hasAnyTool
+        && (not caps.webFetch || (s.enableWebFetch && not s.confirmWebFetch))
+        && (not caps.quickjs || s.enableJsSandbox)
+        && (not caps.pyodide || s.enablePySandbox)
+
+
 viewSidebar : Model -> Html Msg
 viewSidebar model =
     let
@@ -1909,8 +1973,30 @@ viewToggleChip cfg =
 
 viewDrawerSettings : Model -> ServerCaps -> Html Msg
 viewDrawerSettings model caps =
+    let
+        hasAnyTool =
+            caps.webFetch || caps.quickjs || caps.pyodide
+    in
     div [ Attr.class "drawer-settings" ]
-        [ if caps.webFetch then
+        [ if hasAnyTool then
+            div [ Attr.class "field" ]
+                [ label
+                    [ Attr.class "toggle-pill"
+                    , Attr.title "Enable all available tools and run all tool calls without confirmation"
+                    ]
+                    [ input
+                        [ Attr.type_ "checkbox"
+                        , Attr.checked (isAllowAllTools model)
+                        , Events.onClick ToggleAllowAllTools
+                        ]
+                        []
+                    , span [] [ text "Allow all tool calls" ]
+                    ]
+                ]
+
+          else
+            text ""
+        , if caps.webFetch then
             div [ Attr.class "field" ]
                 [ label [ Attr.class "toggle-pill" ]
                     [ input
