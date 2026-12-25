@@ -8,9 +8,10 @@ Agent-driven development guide, architecture reference, verification rules, and 
 
 `rkllm-cli` is a Python 3.12 CLI, OpenAI-compatible HTTP server, live NPU monitor, and local-first Elm PWA for **Rockchip RKLLM Runtime v2.0.0** targeting `aarch64-linux` RK3588 devices (such as Jolla Mind2).
 
-- **CLI entry point (`rkllm` → `rkllm.cli:main`)** provides four subcommands:
+- **CLI entry point (`rkllm` → `rkllm.cli:main`)** provides five subcommands:
   - `rkllm repl`: interactive terminal chat over `.rkllm` models (local file or Hugging Face repo).
   - `rkllm serve`: OpenAI-compatible FastAPI/Uvicorn server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/models/select`, `/v1/kv_cache/clear`, `/v1/prompt_cache/*`, `/v1/tools/fetch`, `/health`) plus the built-in Elm PWA at `/`.
+  - `rkllm describe`: script-friendly vision client calling `/v1/chat/completions` to describe images in multiple formats (`text`, `json`, `jsonl`, `csv`, `tsv`, `markdown`, `xmp`), sidecars, and pixel-lossless EXIF (`exiftool` or built-in JPEG/PNG/WebP writer).
   - `rkllm cache`: build (`save`), `list`, `inspect`, `delete`, and `clear` RKLLM `.bin` disk prompt caches.
   - `rkllm top`: live terminal dashboard for RAM/Swap, CPU, 3-core RK3588 NPU load/clock/governor, SoC thermals, `rkllm` process RSS/HWM, and `/health`.
 - **Cross-platform development**: runtime deployment targets `aarch64-linux` with `librkllmrt.so` and `librknnrt.so`, while development, Python tests (using in-memory `ctypes` mocks), and Elm WebUI builds (`nix build .#webui`) run directly on `x86_64-linux` without NPU hardware.
@@ -19,7 +20,8 @@ Agent-driven development guide, architecture reference, verification rules, and 
 
 ```text
 src/rkllm/
-  cli.py            # Typer CLI (repl, serve, top), CLI/config merge, HF model resolution
+  cli.py            # Typer CLI (repl, serve, describe, cache, top), CLI/config merge, HF model resolution
+  describe.py       # Vision API client, image resize/encode, multi-format/XMP formatters, lossless EXIF writer
   types.py          # RKLLM Runtime v2.0.0 ctypes structs, enums, callbacks, CDLL loader
   RKLLM.py          # Safe Python wrapper over librkllmrt.so (lifecycle, run, KV cache, LoRA)
   vision.py         # RKNN v2.0.0 ctypes wrapper (librknnrt.so), image preprocessing, LRU cache
@@ -48,6 +50,7 @@ tests/
   test_config.py    # TOML/JSON config parsing, validation, dynamic model switching
   test_prompt_cache.py # In-memory prefix cache, LRU disk cache, /v1/prompt_cache/*, rkllm cache CLI
   test_tools.py     # SSRF web_fetch, Pyodide SHA-256 cache, sandbox CSP, RKNN vision encoder
+  test_describe.py  # rkllm describe client, formats, XMP sidecars, lossless JPEG/PNG/WebP EXIF & CLI
   test_monitor.py   # /proc and /sys parsers and rkllm top dashboard rendering
 flake.nix           # Flake outputs: webui (x86_64 + aarch64), rkllm-cli (aarch64 wrapped binary)
 devenv.nix          # Dev shell combining uv2nix editable venv + airockchip libs + nixfmt hook

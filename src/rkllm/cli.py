@@ -1595,5 +1595,390 @@ def cache_clear(
     print(f"Cleared {removed} prompt cache {'entry' if removed == 1 else 'entries'}.")
 
 
+@cli.command(name="describe", no_args_is_help=True)
+def describe(
+    images: Annotated[
+        list[str],
+        typer.Argument(
+            help="One or more image paths to describe (pass '-' to read newline-separated paths from stdin)."
+        ),
+    ],
+    url: Annotated[
+        str,
+        typer.Option(
+            "-u",
+            "--url",
+            envvar="RKLLM_URL",
+            help="RKLLM server base URL (or /v1/chat/completions endpoint).",
+        ),
+    ] = "http://127.0.0.1:8080",
+    api_key: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_API_KEY",
+            help="Optional Bearer API key for the RKLLM server.",
+        ),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option(
+            "-m",
+            "--model",
+            envvar="RKLLM_MODEL",
+            help="Model ID to request (defaults to the server's active model).",
+        ),
+    ] = None,
+    prompt: Annotated[
+        str | None,
+        typer.Option(
+            "-p",
+            "--prompt",
+            help="Prompt sent with each image (defaults to a concise description prompt, or JSON schema prompt with --structured).",
+        ),
+    ] = None,
+    prompt_file: Annotated[
+        str | None,
+        typer.Option(
+            help="Read the prompt text from a file.",
+        ),
+    ] = None,
+    system: Annotated[
+        str | None,
+        typer.Option(
+            help="Optional system prompt.",
+        ),
+    ] = None,
+    structured: Annotated[
+        bool,
+        typer.Option(
+            "--structured",
+            help="Request structured JSON metadata (title, description, keywords) from the vision model.",
+        ),
+    ] = False,
+    output_format: Annotated[
+        str,
+        typer.Option(
+            "-f",
+            "--format",
+            help="Output format: text, json, jsonl, csv, tsv, markdown (md), or xmp.",
+        ),
+    ] = "text",
+    output: Annotated[
+        str | None,
+        typer.Option(
+            "-o",
+            "--output",
+            help="Write combined formatted output to this file instead of stdout.",
+        ),
+    ] = None,
+    sidecar: Annotated[
+        bool,
+        typer.Option(
+            "--sidecar",
+            help="Write a per-image sidecar file next to each image (e.g. photo.jpg.txt, photo.jpg.json, photo.jpg.xmp).",
+        ),
+    ] = False,
+    write_exif: Annotated[
+        bool,
+        typer.Option(
+            "--write-exif",
+            help="Write description (and title/keywords with --structured) losslessly into each image's EXIF metadata.",
+        ),
+    ] = False,
+    exif_tag: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--exif-tag",
+            help="EXIF/XMP/IPTC tag(s) to write (repeatable or comma-separated; defaults to ImageDescription,UserComment).",
+        ),
+    ] = None,
+    exif_backend: Annotated[
+        str,
+        typer.Option(
+            help="EXIF writer backend: auto (prefers exiftool, falls back to lossless builtin), exiftool, or builtin.",
+        ),
+    ] = "auto",
+    skip_existing_exif: Annotated[
+        bool,
+        typer.Option(
+            "--skip-existing-exif",
+            help="Skip calling the API for images that already have an EXIF description.",
+        ),
+    ] = False,
+    backup: Annotated[
+        bool,
+        typer.Option(
+            "--backup",
+            help="Save a <image>_original backup before modifying EXIF metadata.",
+        ),
+    ] = False,
+    max_size: Annotated[
+        int,
+        typer.Option(
+            help="Max image dimension (px) when resizing before upload (0 sends original bytes when supported).",
+        ),
+    ] = 896,
+    jpeg_quality: Annotated[
+        int,
+        typer.Option(
+            help="JPEG quality (1-95) used when resizing/converting images for upload.",
+        ),
+    ] = 85,
+    max_tokens: Annotated[
+        int | None,
+        typer.Option(
+            help="Maximum tokens to generate per image (defaults to server setting).",
+        ),
+    ] = None,
+    temperature: Annotated[
+        float | None,
+        typer.Option(
+            help="Sampling temperature override.",
+        ),
+    ] = None,
+    top_p: Annotated[
+        float | None,
+        typer.Option(
+            help="Sampling top-p override.",
+        ),
+    ] = None,
+    thinking: Annotated[
+        bool | None,
+        typer.Option(
+            "--thinking/--no-thinking",
+            help="Override model thinking mode per request (defaults to server setting).",
+        ),
+    ] = None,
+    timeout: Annotated[
+        float,
+        typer.Option(
+            help="HTTP timeout in seconds per image request.",
+        ),
+    ] = 300.0,
+    continue_on_error: Annotated[
+        bool,
+        typer.Option(
+            "--continue-on-error",
+            help="Continue processing remaining images if one fails (still exits non-zero).",
+        ),
+    ] = False,
+    quiet: Annotated[
+        bool,
+        typer.Option(
+            "-q",
+            "--quiet",
+            help="Suppress formatted stdout output and informational stderr logs.",
+        ),
+    ] = False,
+):
+    """Describe one or more images via a running `rkllm serve` API, with multi-format and lossless EXIF output."""
+    from rkllm.describe import _csv_headers
+    from rkllm.describe import _csv_row
+    from rkllm.describe import _sanitize_tsv_cell
+    from rkllm.describe import describe_image
+    from rkllm.describe import DescribeError
+    from rkllm.describe import format_markdown_entry
+    from rkllm.describe import format_results
+    from rkllm.describe import format_text_entry
+    from rkllm.describe import format_xmp
+    from rkllm.describe import ImageDescriptionResult
+    from rkllm.describe import normalize_chat_completions_url
+    from rkllm.describe import normalize_format
+    from rkllm.describe import read_existing_exif_description
+    from rkllm.describe import resolve_exif_backend
+    from rkllm.describe import write_exif_metadata
+    from rkllm.describe import write_sidecar_file
+    import csv
+    import json
+
+    try:
+        canonical_fmt = normalize_format(output_format)
+        normalize_chat_completions_url(url)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+    if write_exif:
+        try:
+            resolve_exif_backend(exif_backend)
+        except (ValueError, DescribeError) as exc:
+            raise typer.BadParameter(str(exc)) from exc
+
+    eff_prompt = prompt
+    if prompt_file:
+        try:
+            eff_prompt = Path(os.path.expanduser(prompt_file)).read_text(
+                encoding="utf-8"
+            )
+        except OSError as exc:
+            raise typer.BadParameter(
+                f"Could not read --prompt-file '{prompt_file}': {exc}"
+            ) from exc
+
+    parsed_exif_tags: list[str] | None = None
+    if exif_tag:
+        parsed_exif_tags = []
+        for raw in exif_tag:
+            for part in raw.split(","):
+                cleaned = part.strip()
+                if cleaned:
+                    parsed_exif_tags.append(cleaned)
+
+    resolved_paths: list[Path] = []
+    for item in images:
+        if item == "-":
+            for line in sys.stdin:
+                stripped = line.strip()
+                if stripped:
+                    resolved_paths.append(Path(os.path.expanduser(stripped)))
+        else:
+            resolved_paths.append(Path(os.path.expanduser(item)))
+
+    if not resolved_paths:
+        raise typer.BadParameter("No image paths provided.")
+
+    emit_stream = (output is not None) or (not quiet)
+    out_handle = None
+    csv_writer = None
+    if emit_stream:
+        if output is not None:
+            out_path = Path(os.path.expanduser(output))
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_handle = out_path.open("w", encoding="utf-8", newline="")
+        else:
+            out_handle = sys.stdout
+
+        if canonical_fmt == "csv":
+            csv_writer = csv.writer(out_handle, lineterminator="\n")
+            csv_writer.writerow(_csv_headers(structured))
+            out_handle.flush()
+        elif canonical_fmt == "tsv":
+            out_handle.write("\t".join(_csv_headers(structured)) + "\n")
+            out_handle.flush()
+
+    results: list[ImageDescriptionResult] = []
+    multiple = len(resolved_paths) > 1
+    had_error = False
+
+    def _emit_incremental(res: ImageDescriptionResult, index: int) -> None:
+        if not emit_stream or out_handle is None:
+            return
+        if canonical_fmt == "json":
+            return  # Emitted as complete JSON object/array at end
+        if canonical_fmt == "jsonl":
+            out_handle.write(
+                json.dumps(res.to_dict(structured=structured), ensure_ascii=False)
+                + "\n"
+            )
+        elif canonical_fmt == "csv":
+            assert csv_writer is not None
+            csv_writer.writerow(_csv_row(res, structured=structured))
+        elif canonical_fmt == "tsv":
+            row = _csv_row(res, structured=structured)
+            out_handle.write("\t".join(_sanitize_tsv_cell(c) for c in row) + "\n")
+        elif canonical_fmt == "text":
+            if index > 0 and multiple:
+                out_handle.write("\n")
+            out_handle.write(
+                format_text_entry(res, multiple=multiple, structured=structured)
+            )
+        elif canonical_fmt == "markdown":
+            if index > 0:
+                out_handle.write("\n")
+            out_handle.write(format_markdown_entry(res, structured=structured))
+        elif canonical_fmt == "xmp":
+            if index > 0:
+                out_handle.write("\n")
+            out_handle.write(format_xmp(res))
+        out_handle.flush()
+
+    try:
+        for idx, img_path in enumerate(resolved_paths):
+            try:
+                if skip_existing_exif and img_path.is_file():
+                    existing = read_existing_exif_description(img_path)
+                    if existing:
+                        res = ImageDescriptionResult(
+                            file=str(img_path),
+                            description=existing,
+                            skipped=True,
+                            skip_reason="existing_exif",
+                        )
+                        if sidecar:
+                            sc = write_sidecar_file(
+                                img_path, res, canonical_fmt, structured=structured
+                            )
+                            res.sidecar_path = str(sc)
+                        if not quiet:
+                            print(
+                                f"[skip] {img_path}: existing EXIF description",
+                                file=sys.stderr,
+                            )
+                        results.append(res)
+                        _emit_incremental(res, idx)
+                        continue
+
+                res = describe_image(
+                    img_path,
+                    api_url=url,
+                    api_key=api_key,
+                    model=model,
+                    prompt=eff_prompt,
+                    system=system,
+                    structured=structured,
+                    max_size=max_size,
+                    jpeg_quality=jpeg_quality,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    thinking=thinking,
+                    timeout=timeout,
+                )
+
+                if write_exif:
+                    used_backend, written_fields = write_exif_metadata(
+                        img_path,
+                        res,
+                        fields=parsed_exif_tags,
+                        backend=exif_backend,
+                        structured=structured,
+                        backup=backup,
+                    )
+                    res.exif_written = bool(written_fields)
+                    res.exif_backend = used_backend
+                    res.exif_fields = written_fields
+
+                if sidecar:
+                    sc = write_sidecar_file(
+                        img_path, res, canonical_fmt, structured=structured
+                    )
+                    res.sidecar_path = str(sc)
+
+                results.append(res)
+                _emit_incremental(res, idx)
+            except (DescribeError, OSError, ValueError) as exc:
+                had_error = True
+                print(f"[error] {img_path}: {exc}", file=sys.stderr)
+                if not continue_on_error:
+                    break
+                err_res = ImageDescriptionResult(file=str(img_path), error=str(exc))
+                results.append(err_res)
+                _emit_incremental(err_res, idx)
+
+        if (
+            emit_stream
+            and out_handle is not None
+            and canonical_fmt == "json"
+            and results
+        ):
+            out_handle.write(format_results(results, "json", structured=structured))
+            out_handle.flush()
+    finally:
+        if output is not None and out_handle is not None:
+            out_handle.close()
+
+    if had_error:
+        raise typer.Exit(code=1)
+
+
 def main():
     cli()

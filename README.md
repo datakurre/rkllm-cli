@@ -217,6 +217,38 @@ rkllm cache clear --all    # removes all entries including pinned
 
 You can also manage caches over HTTP on a running `rkllm serve` instance via `GET /v1/prompt_cache`, `POST /v1/prompt_cache/save`, `DELETE /v1/prompt_cache/{cache_id}`, and `POST /v1/prompt_cache/clear`.
 
+### Image Description CLI (`rkllm describe`)
+
+Calls a running `rkllm serve` vision-enabled API (`/v1/chat/completions`) to describe one or more local images, with script-friendly output formats (`text`, `json`, `jsonl`, `csv`, `tsv`, `markdown`, `xmp`), per-image sidecar files, and pixel-lossless EXIF writing:
+
+```bash
+# Plain text output (clean for command substitution in bash)
+desc=$(rkllm describe photo.jpg)
+
+# Target a remote Mind2 server over Tailscale
+export RKLLM_URL="https://mind2.<your-tailnet>.ts.net"
+export RKLLM_API_KEY="your-secret-token"  # if --api-key is enabled
+
+# Batch describe photos and write results losslessly into EXIF (resumable)
+rkllm describe photos/*.jpg --write-exif --skip-existing-exif --continue-on-error
+
+# Request structured metadata (title, description, keywords), write EXIF + JSONL log
+rkllm describe photos/*.jpg --structured --write-exif --format jsonl -o catalog.jsonl
+
+# Write XMP sidecars (photo.jpg.xmp) without touching the original image files
+rkllm describe photos/*.jpg --structured --format xmp --sidecar --quiet
+
+# Pipe paths from find into stdin ('-') and extract fields with jq
+find ~/Photos -name '*.jpg' | rkllm describe - --structured -f jsonl | jq -r '[.file, .title, .description] | @tsv'
+```
+
+Key options:
+- `-u, --url` (`RKLLM_URL`, default `http://127.0.0.1:8080`), `--api-key` (`RKLLM_API_KEY`), `-m, --model` (`RKLLM_MODEL`), `--timeout` (default `300s`).
+- `-p, --prompt`, `--prompt-file`, `--system`, `--structured` (requests JSON `title`, `description`, `keywords`).
+- `-f, --format text|json|jsonl|csv|tsv|markdown|xmp`, `-o, --output <file>`, `--sidecar` (writes `<image>.<ext>` next to each file), `-q, --quiet`.
+- `--write-exif`, `--exif-tag` (repeatable or comma-separated; defaults to `ImageDescription,UserComment` plus title/keywords when `--structured`), `--exif-backend auto|exiftool|builtin` (`auto` uses `exiftool` when installed and falls back to a pixel-lossless built-in writer for JPEG, PNG, and WebP), `--skip-existing-exif`, `--backup` (saves `<image>_original`).
+- `--max-size` (default `896` px resize before upload; `0` sends original bytes when supported), `--jpeg-quality` (default `85`), `--max-tokens`, `--temperature`, `--top-p`, `--thinking / --no-thinking`, `--continue-on-error`.
+
 ### Live Monitor Dashboard (`rkllm top`)
 
 Auto-refreshing terminal dashboard for RK3588 / Mind2 RAM, Swap, CPU, 3-core NPU load, NPU clock/governor, SoC/NPU thermals, active `rkllm` process RSS/peak/swap, and live `rkllm serve` `/health` status:
