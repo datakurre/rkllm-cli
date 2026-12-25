@@ -1,10 +1,12 @@
 # rkllm-cli
 
-CLI and OpenAI-compatible HTTP server for Rockchip RKLLM Runtime v2.0.0 (`aarch64-linux`, e.g. RK3588 / Jolla Mind2).
+CLI, OpenAI-compatible HTTP server, and local-first Elm PWA for Rockchip RKLLM Runtime v2.0.0 (`aarch64-linux`, e.g. RK3588 / Jolla Mind2).
 
 ## Commands
 
-### Interactive REPL
+Both `rkllm repl` and `rkllm serve` accept either a local `.rkllm` file path or a Hugging Face repository ID (optionally narrowed with `--model-file`).
+
+### Interactive REPL (`rkllm repl`)
 
 ```bash
 rkllm repl ./Qwen3.5-9B-w4a8.rkllm \
@@ -13,15 +15,23 @@ rkllm repl ./Qwen3.5-9B-w4a8.rkllm \
   --perf
 ```
 
-Or directly via Nix on `aarch64-linux`:
+Or run directly via Nix on `aarch64-linux` (automatically wraps `LIBRKLLMRT_PATH` and `RKLLM_WEBUI_DIR`):
 
 ```bash
 nix run github:datakurre/rkllm-cli -- repl ./Qwen3.5-9B-w4a8.rkllm --max-context-len 8192
 ```
 
+Useful REPL options and commands:
+- `--max-context-len` (default `4096`) and `--max-new-tokens` (default `-1`, resolved to `max_context_len`).
+- `--cpu-order 4,5,6,7` — pin worker threads to RK3588 big cores.
+- `--thinking / --no-thinking` — toggle thinking mode on models such as Qwen3 / Qwen3.5.
+- `--keep-history / --no-keep-history` and `--checkpoint / --no-checkpoint` — control KV-cache history vs v2.0.0 prefix checkpointing.
+- `--use-hf-tokenizer` — tokenize with Hugging Face `AutoTokenizer` (when passing a Hugging Face repo ID).
+- Interactive commands: `clear` / `/clear` (reset KV cache), `exit` / `quit`.
+
 ### OpenAI-Compatible Server (`rkllm serve`)
 
-Serves `/v1/models`, `/v1/chat/completions` (streaming SSE, reasoning, tool calling), `/v1/completions`, `/v1/kv_cache/clear`, and `/health` behind a strict single-worker FIFO queue so concurrent client requests never collide on the RK3588 NPU.
+Serves `/v1/models`, `/v1/chat/completions` (streaming SSE, reasoning, tool calling), `/v1/completions`, `/v1/kv_cache/clear`, `/health`, and the built-in Elm PWA at `/` behind a strict single-worker FIFO queue so concurrent client requests never collide on the RK3588 NPU.
 
 ```bash
 rkllm serve ./Qwen3.5-9B-w4a8.rkllm \
@@ -34,29 +44,41 @@ rkllm serve ./Qwen3.5-9B-w4a8.rkllm \
   --perf
 ```
 
+Or via Nix on `aarch64-linux`:
+
+```bash
+nix run github:datakurre/rkllm-cli -- serve ./Qwen3.5-9B-w4a8.rkllm \
+  --model-name Qwen/Qwen3.5-9B \
+  --max-context-len 16384 \
+  --cpu-order 4,5,6,7 \
+  --checkpoint \
+  --perf
+```
+
 Key options:
+- `--max-context-len` (default `8192`) and `--max-new-tokens` (default `-1`, resolved to `max_context_len`).
 - `--chat-template auto|chatml|gemma4|hf|runtime` — auto-detects ChatML (Qwen2.5/3/3.5), Gemma 4, Hugging Face (`--tokenizer`), or RKLLM runtime default.
 - `--checkpoint / --no-checkpoint` — enables RKLLM v2.0.0 in-memory prefix checkpointing (recommended for Qwen3.5 / linear-attention models). When disabled, the KV cache is cleared between independent requests.
-- `--thinking / --no-thinking` — default thinking mode (can be overridden per request via `enable_thinking` or `chat_template_kwargs.enable_thinking`).
+- `--thinking / --no-thinking` — default thinking mode (can be overridden per request via `enable_thinking`, `chat_template_kwargs.enable_thinking`, or `reasoning_effort`).
 - `--api-key` (or `RKLLM_API_KEY`) — optional Bearer token required on `/v1/*`.
 - `--webui / --no-webui` & `--webui-dir` (or `RKLLM_WEBUI_DIR`) — serves the built-in Elm PWA at `/` (pre-wired automatically in the Nix `rkllm-cli` package).
 
 ### Built-in Elm PWA Web UI (`webui/`)
 
-`rkllm-cli` includes a local-first Progressive Web App written in Elm (`webui/src/Main.elm`) and packaged reproducibly with Nix (`pkgs/webui.nix`):
+`rkllm-cli` includes a local-first Progressive Web App written in Elm 0.19.2 (`webui/src/Main.elm`) and packaged reproducibly with Nix (`pkgs/webui.nix`):
 
-- **Zero backend state or telemetry:** chat history and settings stay in browser `localStorage`.
+- **Zero backend state or telemetry:** conversations, system prompt, and settings stay in browser `localStorage`.
 - **Full streaming & reasoning support:** streams SSE tokens from `/v1/chat/completions`, renders collapsible thinking/reasoning blocks and fenced code blocks with copy buttons, supports aborting generation mid-stream, and shows token/speed stats.
 - **Mobile PWA ready:** includes `manifest.webmanifest`, `icon.svg`, and an offline-shell service worker (`sw.js`) that bypasses `/v1/*` and `/health` so SSE streams are never buffered.
 
-Build the Elm PWA standalone with Nix (works on `x86_64-linux` and `aarch64-linux`):
+Build the Elm PWA standalone with Nix (works on both `x86_64-linux` and `aarch64-linux`):
 
 ```bash
 nix build .#webui
 rkllm serve ./Qwen3.5-9B-w4a8.rkllm --webui-dir ./result
 ```
 
-When running the packaged `aarch64-linux` flake output (`nix run github:datakurre/rkllm-cli -- serve ...`), `RKLLM_WEBUI_DIR` is wrapped automatically—open `https://mind2.<your-tailnet>.ts.net/` on your phone and tap **Add to Home Screen**.
+When running the packaged `aarch64-linux` flake output (`nix run github:datakurre/rkllm-cli -- serve ...`), `RKLLM_WEBUI_DIR` is wrapped automatically.
 
 To regenerate Nix Elm dependency metadata after editing `webui/elm.json`:
 
@@ -144,11 +166,11 @@ rkllm serve ./Qwen3.5-9B-w4a8.rkllm \
   --checkpoint
 ```
 
-Clients then connect to `http://<MIND2_TAILSCALE_IP>:8080/v1`.
+Clients then connect to `http://<MIND2_TAILSCALE_IP>:8080/v1` (note: browser PWA installation and service workers require HTTPS via Tailscale Serve).
 
 ### 3. Optional: Run as a systemd service
 
-To keep `rkllm serve` running in the background across reboots (adjust paths and `User` as needed):
+To keep `rkllm serve` running in the background across reboots (adjust paths and `User` as needed; the Nix-built `rkllm` binary already sets default `LIBRKLLMRT_PATH` and `RKLLM_WEBUI_DIR`):
 
 ```ini
 # /etc/systemd/system/rkllm-serve.service
@@ -164,6 +186,8 @@ WorkingDirectory=/home/defaultuser/models
 Environment=RKLLM_LOG_LEVEL=1
 # Optional: require Bearer authentication on /v1/*
 # Environment=RKLLM_API_KEY=your-secret-token
+# Optional (if not using the Nix-wrapped binary):
+# Environment=RKLLM_WEBUI_DIR=/path/to/webui-dist
 ExecStart=/usr/local/bin/rkllm serve /home/defaultuser/models/Qwen3.5-9B-w4a8.rkllm \
   --model-name Qwen/Qwen3.5-9B \
   --host 127.0.0.1 \
@@ -190,6 +214,13 @@ sudo journalctl -u rkllm-serve -f
 ### 4. Connecting Clients over Tailscale
 
 If you did not pass `--api-key` / `RKLLM_API_KEY`, use a placeholder API key such as `-` in clients that require a non-empty key field.
+
+#### Built-in Elm PWA (Mobile & Desktop Browser)
+
+1. Connect your phone or laptop to the same Tailscale tailnet.
+2. Open `https://mind2.<your-tailnet>.ts.net/` in Safari, Chrome, or Firefox.
+3. On mobile, tap **Share → Add to Home Screen** (iOS) or **Install app** (Android) to use it as a standalone PWA.
+4. If you configured `--api-key` / `RKLLM_API_KEY`, enter it in **Settings** inside the web UI (stored only in your browser's `localStorage`).
 
 #### Pi Coding Agent (`~/.pi/agent/models.json`)
 
@@ -274,7 +305,7 @@ Or switch interactively inside a running Pi session with `/model`, or set it as 
 }
 ```
 
-#### Mobile & Web Clients (Maid, ChatterUI, Chatbox, Open WebUI)
+#### Other Mobile & Web Clients (Maid, ChatterUI, Chatbox, Hollama, Open WebUI)
 
 1. Connect your phone/device to the same Tailscale tailnet.
 2. Add a custom **OpenAI-Compatible** provider:
@@ -282,3 +313,19 @@ Or switch interactively inside a running Pi session with `/model`, or set it as 
    - **API Key:** `-` (or your `RKLLM_API_KEY`)
    - **Model ID:** `Qwen/Qwen3.5-9B` (must match `/v1/models`)
 3. Because RK3588 prompt prefill on long contexts can take several seconds and concurrent requests are queued FIFO on the NPU, configure a generous HTTP timeout (180–300s) if your client exposes one.
+
+---
+
+## Development & Testing
+
+Run the Python unit/integration test suite (uses an in-memory mock `librkllmrt.so`, so it runs on `x86_64-linux` without RK3588 hardware):
+
+```bash
+pytest -v
+```
+
+Build the Elm PWA with Nix:
+
+```bash
+nix build .#webui -L
+```
