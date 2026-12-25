@@ -24,49 +24,63 @@
       gitignore,
     }:
     let
-      pkgs = import nixpkgs {
-        config = {
-          allowUnfree = true;
+      pkgsFor =
+        system:
+        import nixpkgs {
+          config = {
+            allowUnfree = true;
+          };
+          inherit system;
         };
-        system = "aarch64-linux";
-      };
+      pkgsAarch64 = pkgsFor "aarch64-linux";
+      pkgsX86_64 = pkgsFor "x86_64-linux";
+      webuiAarch64 = pkgsAarch64.callPackage ./pkgs/webui.nix { };
+      webuiX86_64 = pkgsX86_64.callPackage ./pkgs/webui.nix { };
     in
     {
-      packages.aarch64-linux.rkllm-cli =
-        let
-          workspace = uv2nix.lib.workspace.loadWorkspace {
-            workspaceRoot = ./.;
-          };
-          overlay = workspace.mkPyprojectOverlay {
-            sourcePreference = "wheel";
-          };
-          pythonSet =
-            (pkgs.callPackage pyproject-nix.build.packages {
-              python = pkgs.python312;
-            }).overrideScope
-              (
-                pkgs.lib.composeManyExtensions [
-                  pyproject-build-systems.overlays.wheel
-                  overlay
-                  (import ./overrides.nix { pkgs = pkgs; })
-                ]
-              );
-          librkllmrt = pkgs.callPackage ./pkgs/librkllmrt.nix { };
-          inherit (pkgs.callPackages pyproject-nix.build.util { }) mkApplication;
-        in
-        (mkApplication {
-          venv = pythonSet.mkVirtualEnv "rkllm-cli" workspace.deps.default;
-          package = pythonSet.rkllm-cli;
-        }).overrideAttrs
-          (old: {
-            nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.makeWrapper ];
-            postInstall = (old.postInstall or "") + ''
-              wrapProgram $out/bin/rkllm --set-default LIBRKLLMRT_PATH ${librkllmrt}/lib/librkllmrt.so
-            '';
-            meta = (old.meta or { }) // {
-              mainProgram = "rkllm";
+      packages.x86_64-linux = {
+        webui = webuiX86_64;
+      };
+      packages.aarch64-linux = {
+        webui = webuiAarch64;
+        rkllm-cli =
+          let
+            workspace = uv2nix.lib.workspace.loadWorkspace {
+              workspaceRoot = ./.;
             };
-          });
-      packages.aarch64-linux.default = self.packages.aarch64-linux.rkllm-cli;
+            overlay = workspace.mkPyprojectOverlay {
+              sourcePreference = "wheel";
+            };
+            pythonSet =
+              (pkgsAarch64.callPackage pyproject-nix.build.packages {
+                python = pkgsAarch64.python312;
+              }).overrideScope
+                (
+                  pkgsAarch64.lib.composeManyExtensions [
+                    pyproject-build-systems.overlays.wheel
+                    overlay
+                    (import ./overrides.nix { pkgs = pkgsAarch64; })
+                  ]
+                );
+            librkllmrt = pkgsAarch64.callPackage ./pkgs/librkllmrt.nix { };
+            inherit (pkgsAarch64.callPackages pyproject-nix.build.util { }) mkApplication;
+          in
+          (mkApplication {
+            venv = pythonSet.mkVirtualEnv "rkllm-cli" workspace.deps.default;
+            package = pythonSet.rkllm-cli;
+          }).overrideAttrs
+            (old: {
+              nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgsAarch64.makeWrapper ];
+              postInstall = (old.postInstall or "") + ''
+                wrapProgram $out/bin/rkllm \
+                  --set-default LIBRKLLMRT_PATH ${librkllmrt}/lib/librkllmrt.so \
+                  --set-default RKLLM_WEBUI_DIR ${webuiAarch64}
+              '';
+              meta = (old.meta or { }) // {
+                mainProgram = "rkllm";
+              };
+            });
+        default = self.packages.aarch64-linux.rkllm-cli;
+      };
     };
 }

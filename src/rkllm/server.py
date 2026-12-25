@@ -9,8 +9,10 @@ from fastapi import Header
 from fastapi import HTTPException
 from fastapi import Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.responses import JSONResponse
 from fastapi.responses import StreamingResponse
+from pathlib import Path
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
@@ -55,6 +57,7 @@ class ServerConfig:
     lora_model_path: str | None = None
     prompt_cache_path: str | None = None
     api_key: str | None = None
+    webui_dir: str | None = None
     show_perf: bool = False
     created: int = field(default_factory=lambda: int(time.time()))
 
@@ -542,6 +545,12 @@ def create_app(engine: RKLLMServerEngine) -> FastAPI:
         if token != expected:
             raise HTTPException(status_code=401, detail="Invalid API key")
 
+    webui_root: Path | None = None
+    if engine.config.webui_dir:
+        candidate = Path(engine.config.webui_dir)
+        if candidate.is_dir() and (candidate / "index.html").is_file():
+            webui_root = candidate.resolve()
+
     @app.get("/health")
     async def health():
         return {
@@ -552,6 +561,7 @@ def create_app(engine: RKLLMServerEngine) -> FastAPI:
             "max_context_len": engine.config.max_context_len,
             "chat_template": engine.chat_template,
             "checkpoint": engine.config.checkpoint,
+            "webui": webui_root is not None,
         }
 
     @app.get("/v1/models", dependencies=[Depends(verify_auth)])
@@ -1079,5 +1089,59 @@ def create_app(engine: RKLLMServerEngine) -> FastAPI:
                     "total_tokens": stats.prompt_tokens + stats.completion_tokens,
                 },
             }
+
+    if webui_root is not None:
+        _static_assets: dict[str, tuple[str, dict[str, str]]] = {
+            "index.html": ("text/html; charset=utf-8", {"Cache-Control": "no-cache"}),
+            "elm.js": (
+                "application/javascript; charset=utf-8",
+                {"Cache-Control": "no-cache"},
+            ),
+            "manifest.webmanifest": (
+                "application/manifest+json; charset=utf-8",
+                {"Cache-Control": "no-cache"},
+            ),
+            "sw.js": (
+                "application/javascript; charset=utf-8",
+                {"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"},
+            ),
+            "icon.svg": (
+                "image/svg+xml",
+                {"Cache-Control": "public, max-age=86400"},
+            ),
+        }
+
+        def _serve_asset(filename: str) -> FileResponse:
+            media_type, headers = _static_assets[filename]
+            asset_path = webui_root / filename
+            if not asset_path.is_file():
+                raise HTTPException(
+                    status_code=404, detail=f"WebUI asset '{filename}' not found"
+                )
+            return FileResponse(asset_path, media_type=media_type, headers=headers)
+
+        @app.get("/", include_in_schema=False)
+        async def webui_index():
+            return _serve_asset("index.html")
+
+        @app.get("/index.html", include_in_schema=False)
+        async def webui_index_html():
+            return _serve_asset("index.html")
+
+        @app.get("/elm.js", include_in_schema=False)
+        async def webui_elm_js():
+            return _serve_asset("elm.js")
+
+        @app.get("/manifest.webmanifest", include_in_schema=False)
+        async def webui_manifest():
+            return _serve_asset("manifest.webmanifest")
+
+        @app.get("/sw.js", include_in_schema=False)
+        async def webui_sw():
+            return _serve_asset("sw.js")
+
+        @app.get("/icon.svg", include_in_schema=False)
+        async def webui_icon():
+            return _serve_asset("icon.svg")
 
     return app

@@ -428,6 +428,20 @@ def serve(
             help="Optional Bearer API key required on /v1/* endpoints.",
         ),
     ] = None,
+    webui: Annotated[
+        bool,
+        typer.Option(
+            "--webui/--no-webui",
+            help="Serve the built-in Elm PWA web UI at / when --webui-dir (or RKLLM_WEBUI_DIR) is available.",
+        ),
+    ] = True,
+    webui_dir: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_WEBUI_DIR",
+            help="Directory containing compiled Elm PWA assets (index.html, elm.js, etc.).",
+        ),
+    ] = None,
     perf: Annotated[
         bool,
         typer.Option(
@@ -479,6 +493,7 @@ def serve(
         lora_model_path=lora_model_path,
         prompt_cache_path=prompt_cache_path,
         api_key=api_key,
+        webui_dir=webui_dir if webui else None,
         show_perf=perf,
     )
     engine = RKLLMServerEngine(config)

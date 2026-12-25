@@ -189,6 +189,18 @@ def test_rkllm_init_and_cpu_order():
     assert len(fake.destroyed_handles) == 1
 
 
+def test_rkllm_init_default_max_new_tokens_resolves_to_max_context_len():
+    fake = FakeRKLLMLib()
+    with RKLLM(
+        "/models/qwen3.5-9b.rkllm",
+        callback=lambda res, ud, state: 0,
+        max_context_len=8192,
+        max_new_tokens=-1,
+        rkllm_lib=fake,
+    ):
+        assert fake.init_param.max_new_tokens == 8192
+
+
 def test_rkllm_run_prompt_and_tokens():
     fake = FakeRKLLMLib()
     with RKLLM(

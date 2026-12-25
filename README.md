@@ -39,6 +39,33 @@ Key options:
 - `--checkpoint / --no-checkpoint` — enables RKLLM v2.0.0 in-memory prefix checkpointing (recommended for Qwen3.5 / linear-attention models). When disabled, the KV cache is cleared between independent requests.
 - `--thinking / --no-thinking` — default thinking mode (can be overridden per request via `enable_thinking` or `chat_template_kwargs.enable_thinking`).
 - `--api-key` (or `RKLLM_API_KEY`) — optional Bearer token required on `/v1/*`.
+- `--webui / --no-webui` & `--webui-dir` (or `RKLLM_WEBUI_DIR`) — serves the built-in Elm PWA at `/` (pre-wired automatically in the Nix `rkllm-cli` package).
+
+### Built-in Elm PWA Web UI (`webui/`)
+
+`rkllm-cli` includes a local-first Progressive Web App written in Elm (`webui/src/Main.elm`) and packaged reproducibly with Nix (`pkgs/webui.nix`):
+
+- **Zero backend state or telemetry:** chat history and settings stay in browser `localStorage`.
+- **Full streaming & reasoning support:** streams SSE tokens from `/v1/chat/completions`, renders collapsible thinking/reasoning blocks and fenced code blocks with copy buttons, supports aborting generation mid-stream, and shows token/speed stats.
+- **Mobile PWA ready:** includes `manifest.webmanifest`, `icon.svg`, and an offline-shell service worker (`sw.js`) that bypasses `/v1/*` and `/health` so SSE streams are never buffered.
+
+Build the Elm PWA standalone with Nix (works on `x86_64-linux` and `aarch64-linux`):
+
+```bash
+nix build .#webui
+rkllm serve ./Qwen3.5-9B-w4a8.rkllm --webui-dir ./result
+```
+
+When running the packaged `aarch64-linux` flake output (`nix run github:datakurre/rkllm-cli -- serve ...`), `RKLLM_WEBUI_DIR` is wrapped automatically—open `https://mind2.<your-tailnet>.ts.net/` on your phone and tap **Add to Home Screen**.
+
+To regenerate Nix Elm dependency metadata after editing `webui/elm.json`:
+
+```bash
+cd webui
+elm2nix convert > elm-srcs.nix
+nixfmt elm-srcs.nix
+elm2nix snapshot
+```
 
 ---
 

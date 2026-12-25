@@ -879,6 +879,47 @@ def test_stream_cancellation_aborts_npu_before_releasing_lock():
     assert fake.max_concurrent_runs == 1
 
 
+def test_webui_static_serving(tmp_path):
+    (tmp_path / "index.html").write_text("<html>RKLLM PWA</html>", encoding="utf-8")
+    (tmp_path / "elm.js").write_text("console.log('elm');", encoding="utf-8")
+    (tmp_path / "manifest.webmanifest").write_text('{"name":"RKLLM"}', encoding="utf-8")
+    (tmp_path / "sw.js").write_text("// sw", encoding="utf-8")
+    (tmp_path / "icon.svg").write_text("<svg></svg>", encoding="utf-8")
+
+    fake = MockStreamingRKLLMLib()
+    cfg = ServerConfig(
+        model_path="/models/Qwen3.5-9B.rkllm",
+        model_name="Qwen/Qwen3.5-9B",
+        webui_dir=str(tmp_path),
+    )
+    engine = RKLLMServerEngine(cfg, rkllm_lib=fake)
+
+    async def scenario(app):
+        s_h, _, b_h = await asgi_request(app, "GET", "/health")
+        assert s_h == 200
+        assert json.loads(b_h)["webui"] is True
+
+        for path, expected_ct, snippet in [
+            ("/", "text/html", b"RKLLM PWA"),
+            ("/index.html", "text/html", b"RKLLM PWA"),
+            ("/elm.js", "application/javascript", b"elm"),
+            ("/manifest.webmanifest", "application/manifest+json", b"RKLLM"),
+            ("/sw.js", "application/javascript", b"// sw"),
+            ("/icon.svg", "image/svg+xml", b"<svg>"),
+        ]:
+            status, headers, body = await asgi_request(app, "GET", path)
+            assert status == 200, path
+            assert expected_ct in headers["content-type"]
+            assert snippet in body
+
+        # API routes still work alongside WebUI
+        s_m, _, b_m = await asgi_request(app, "GET", "/v1/models")
+        assert s_m == 200
+        assert json.loads(b_m)["data"][0]["id"] == "Qwen/Qwen3.5-9B"
+
+    run_with_engine(engine, scenario)
+
+
 def test_serve_cli_help_does_not_require_librkllmrt():
     runner = CliRunner()
     res = runner.invoke(cli, ["serve", "--help"])
@@ -889,3 +930,5 @@ def test_serve_cli_help_does_not_require_librkllmrt():
     assert "--checkpoint" in res.output
     assert "--max-context-len" in res.output
     assert "--api-key" in res.output
+    assert "--webui-dir" in res.output
+    assert "--no-webui" in res.output

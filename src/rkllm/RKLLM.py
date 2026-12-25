@@ -152,7 +152,9 @@ class RKLLM:
         rkllm_param.model_path = self._model_path_bytes
 
         rkllm_param.max_context_len = max_context_len
-        rkllm_param.max_new_tokens = max_new_tokens
+        rkllm_param.max_new_tokens = (
+            max_context_len if max_new_tokens <= 0 else max_new_tokens
+        )
         rkllm_param.n_keep = n_keep
         rkllm_param.skip_special_token = skip_special_token
         rkllm_param.ignore_eos_token = ignore_eos_token

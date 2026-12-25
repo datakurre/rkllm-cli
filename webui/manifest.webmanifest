@@ -1,0 +1,18 @@
+{
+  "name": "RKLLM Chat",
+  "short_name": "RKLLM",
+  "description": "Private local LLM chat PWA for RKLLM Runtime v2.0.0",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0d1117",
+  "theme_color": "#0d1117",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
