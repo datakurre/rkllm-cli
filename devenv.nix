@@ -1,11 +1,11 @@
 { pkgs, config, ... }:
 {
   imports = [
-    ./devenv/modules/airockchip.nix
-    ./devenv/modules/python.nix
+    ./devenv-airockchip.nix
+    ./devenv-uv2nix.nix
   ];
 
-  languages.python.interpreter = pkgs.python310;
+  languages.python.interpreter = pkgs.python312;
   languages.python.pyprojectOverrides = import ./overrides.nix { inherit pkgs; };
 
   packages = [
@@ -44,7 +44,7 @@
   git-hooks.hooks.treefmt = {
     enable = true;
     settings.formatters = [
-      pkgs.nixfmt-rfc-style
+      pkgs.nixfmt
     ];
   };
 }

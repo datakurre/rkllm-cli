@@ -5,7 +5,7 @@ readme = "README.md"
 authors = [
     {name = "Asko Soukka", email = "asko.soukka@iki.fi"},
 ]
-requires-python = ">= 3.10, <3.11"
+requires-python = ">=3.12, <3.13"
 dependencies = [
     "fastapi>=0.115.11",
     "huggingface-hub>=0.29.1",
@@ -40,4 +40,5 @@ no_sections = true
 dev = [
     "black>=25.1.0",
     "isort>=5.13.2",
+    "pytest>=8.0.0",
 ]

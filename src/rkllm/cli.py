@@ -1,89 +1,315 @@
-from huggingface_hub import hf_hub_download
-from huggingface_hub import list_repo_files
+from pathlib import Path
 from rkllm.RKLLM import RKLLM
 from rkllm.types import LLMCallState
-from rkllm.types import RKLLMResult
-from transformers import AutoTokenizer
+from rkllm.types import LLMResultCallback
+from rkllm.types import RKLLMCheckpointParam
+from typing import Annotated
 import ctypes
 import os
 import sys
-import time
 import typer
 
-
-global_state = -1
-split_byte_data = bytes(b"")
+cli = typer.Typer(help="RKLLM Runtime v2.0.0 CLI")
 
 
-# Currently heavily based on
-# https://github.com/airockchip/rknn-llm/blob/main/examples/rkllm_server_demo/rkllm_server/flask_server.py
+def parse_cpu_order(value: str | None) -> list[int] | None:
+    if value is None or not value.strip():
+        return None
+    try:
+        cpus = [int(part.strip()) for part in value.split(",") if part.strip()]
+    except ValueError as exc:
+        raise typer.BadParameter(
+            "CPU order must be a comma-separated list of integers, e.g. '4,5,6,7'"
+        ) from exc
+    if not cpus or len(cpus) > 8:
+        raise typer.BadParameter("CPU order must contain between 1 and 8 CPU IDs")
+    if len(set(cpus)) != len(cpus):
+        raise typer.BadParameter("CPU order must not contain duplicate CPU IDs")
+    if any(cpu < 0 or cpu > 31 for cpu in cpus):
+        raise typer.BadParameter("CPU IDs must be between 0 and 31")
+    return cpus
 
 
-def callback_impl(result, userdata, state):
-    global global_text, global_state, split_byte_data
-    if state == LLMCallState.RKLLM_RUN_FINISH:
-        global_state = state
-        print("\n")
-        sys.stdout.flush()
-    elif state == LLMCallState.RKLLM_RUN_ERROR:
-        global_state = state
-        print("run error")
-        sys.stdout.flush()
-    elif state == LLMCallState.RKLLM_RUN_NORMAL:
-        global_state = state
-        print(result.contents.text.decode("utf-8"), end="")
-        sys.stdout.flush()
+def resolve_model_path(model: str, model_file: str | None = None) -> tuple[str, bool]:
+    local_path = Path(model)
+    if local_path.is_file():
+        return str(local_path), True
+
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub import list_repo_files
+
+    selected = model_file
+    if selected is None:
+        for file in list_repo_files(model):
+            if file.endswith(".rkllm"):
+                selected = file
+                if "opt-1" in file:
+                    break
+    if not selected:
+        raise typer.BadParameter(f"No .rkllm model found in repository '{model}'.")
+    return hf_hub_download(model, selected), False
 
 
-# Connect the callback function between the Python side and the C++ side
-callback_type = ctypes.CFUNCTYPE(
-    None, ctypes.POINTER(RKLLMResult), ctypes.c_void_p, ctypes.c_int
-)
-callback = callback_type(callback_impl)
+def make_stream_callback(show_perf: bool = False):
+    split_byte_data = bytearray()
+    chunks: list[str] = []
 
+    def callback_impl(result, userdata, state) -> int:
+        nonlocal split_byte_data
+        if state == LLMCallState.RKLLM_RUN_FINISH:
+            if split_byte_data:
+                tail = split_byte_data.decode("utf-8", errors="replace")
+                chunks.append(tail)
+                print(tail, end="")
+                split_byte_data.clear()
+            print()
+            if show_perf and bool(result):
+                perf = result.contents.perf
+                prefill_tps = (
+                    (perf.prefill_tokens / (perf.prefill_time_ms / 1000.0))
+                    if perf.prefill_time_ms > 0
+                    else 0.0
+                )
+                gen_tps = (
+                    (perf.generate_tokens / (perf.generate_time_ms / 1000.0))
+                    if perf.generate_time_ms > 0
+                    else 0.0
+                )
+                print(
+                    f"[perf] prefill: {perf.prefill_tokens} tok / {perf.prefill_time_ms:.1f} ms ({prefill_tps:.2f} tok/s) | "
+                    f"generate: {perf.generate_tokens} tok / {perf.generate_time_ms:.1f} ms ({gen_tps:.2f} tok/s) | "
+                    f"mem: {perf.memory_usage_mb:.1f} MB",
+                    file=sys.stderr,
+                )
+            sys.stdout.flush()
+            return 0
+        if state == LLMCallState.RKLLM_RUN_ERROR:
+            split_byte_data.clear()
+            print("\n[error] RKLLM inference failed", file=sys.stderr)
+            sys.stderr.flush()
+            return 0
+        if state == LLMCallState.RKLLM_RUN_NORMAL and bool(result):
+            res = result.contents
+            if (
+                res.last_hidden_layer.hidden_states
+                and res.last_hidden_layer.embd_size > 0
+                and res.last_hidden_layer.num_tokens > 0
+            ):
+                data_size = (
+                    res.last_hidden_layer.embd_size
+                    * res.last_hidden_layer.num_tokens
+                    * ctypes.sizeof(ctypes.c_float)
+                )
+                output_path = os.path.join(os.getcwd(), "last_hidden_layer.bin")
+                data = ctypes.cast(
+                    res.last_hidden_layer.hidden_states,
+                    ctypes.POINTER(ctypes.c_float),
+                )
+                float_array_type = ctypes.c_float * (
+                    data_size // ctypes.sizeof(ctypes.c_float)
+                )
+                float_array = float_array_type.from_address(
+                    ctypes.addressof(data.contents)
+                )
+                with open(output_path, "wb") as out_file:
+                    out_file.write(bytearray(float_array))
+                print(f"\nData saved to {output_path} ({data_size} bytes)")
+            if res.text:
+                split_byte_data.extend(res.text)
+                try:
+                    decoded = split_byte_data.decode("utf-8")
+                    split_byte_data.clear()
+                    chunks.append(decoded)
+                    print(decoded, end="")
+                except UnicodeDecodeError:
+                    pass
+            sys.stdout.flush()
+        return 0
 
-cli = typer.Typer()
+    return LLMResultCallback(callback_impl), chunks
 
 
 @cli.command(name="repl", no_args_is_help=True)
-def repl(model_id: str):
-    model_file = None
-    for file in list_repo_files(model_id):
-        if file.endswith(".rkllm"):
-            model_file = file
-            if "opt-1" in file:
-                break
-    assert model_file, "No .rkllm model found."
-    model = hf_hub_download(model_id, model_file)
-    rkllm_model = RKLLM(
-        model,
-        None,
-        None,
+def repl(
+    model: Annotated[
+        str,
+        typer.Argument(
+            help="Local path to a .rkllm file or a Hugging Face repository ID."
+        ),
+    ],
+    model_file: Annotated[
+        str | None,
+        typer.Option(
+            help="Specific .rkllm filename when loading from a Hugging Face repo."
+        ),
+    ] = None,
+    max_context_len: Annotated[
+        int,
+        typer.Option(
+            help="Runtime KV context length limit (RKLLM v2.0.0 dynamic setting)."
+        ),
+    ] = 4096,
+    max_new_tokens: Annotated[
+        int,
+        typer.Option(help="Max new tokens per turn (-1 uses up to max_context_len)."),
+    ] = -1,
+    top_k: Annotated[int, typer.Option(help="Top-K sampling parameter.")] = 1,
+    top_p: Annotated[
+        float, typer.Option(help="Top-P nucleus sampling parameter.")
+    ] = 0.9,
+    temperature: Annotated[float, typer.Option(help="Sampling temperature.")] = 0.8,
+    repeat_penalty: Annotated[float, typer.Option(help="Repetition penalty.")] = 1.1,
+    cpu_order: Annotated[
+        str | None,
+        typer.Option(
+            help="Comma-separated logical CPU IDs in worker order (e.g. '4,5,6,7' on RK3588)."
+        ),
+    ] = None,
+    embed_flash: Annotated[
+        bool,
+        typer.Option(
+            "--embed-flash/--no-embed-flash",
+            help="Query word embedding vectors from flash storage instead of RAM.",
+        ),
+    ] = True,
+    thinking: Annotated[
+        bool,
+        typer.Option(
+            "--thinking/--no-thinking",
+            help="Enable thinking mode for models that support it (e.g. Qwen3/Qwen3.5).",
+        ),
+    ] = False,
+    keep_history: Annotated[
+        bool,
+        typer.Option(
+            "--keep-history/--no-keep-history",
+            help="Retain multi-turn conversation history in KV cache.",
+        ),
+    ] = True,
+    checkpoint: Annotated[
+        bool,
+        typer.Option(
+            "--checkpoint/--no-checkpoint",
+            help="Enable in-memory prefix checkpointing (for linear-attention models with --no-keep-history).",
+        ),
+    ] = False,
+    checkpoint_interval: Annotated[
+        int,
+        typer.Option(help="Token interval for prefix checkpoints (multiple of 128)."),
+    ] = 128,
+    checkpoint_max_count: Annotated[
+        int,
+        typer.Option(help="Maximum number of in-memory prefix checkpoints to keep."),
+    ] = 2,
+    use_hf_tokenizer: Annotated[
+        bool,
+        typer.Option(
+            "--use-hf-tokenizer/--no-use-hf-tokenizer",
+            help="Tokenize with Hugging Face AutoTokenizer instead of RKLLM's built-in tokenizer.",
+        ),
+    ] = False,
+    perf: Annotated[
+        bool,
+        typer.Option(
+            "--perf/--no-perf",
+            help="Print prefill/generation speed and memory stats after each response.",
+        ),
+    ] = False,
+    lora_model_path: Annotated[
+        str | None,
+        typer.Option(help="Optional path to a LoRA adapter file."),
+    ] = None,
+    prompt_cache_path: Annotated[
+        str | None,
+        typer.Option(help="Optional path to a saved prompt cache file to load."),
+    ] = None,
+):
+    enabled_cpus_order = parse_cpu_order(cpu_order)
+    model_path, is_local = resolve_model_path(model, model_file=model_file)
+
+    tokenizer = None
+    if use_hf_tokenizer:
+        if is_local:
+            raise typer.BadParameter(
+                "--use-hf-tokenizer requires a Hugging Face repository ID or directory."
+            )
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
+
+    checkpoint_params = None
+    if checkpoint:
+        checkpoint_params = RKLLMCheckpointParam(
+            checkpoint_start_pos=0,
+            checkpoint_interval=checkpoint_interval,
+            max_checkpoint_count=checkpoint_max_count,
+            checkpoint_tail_overwrite=True,
+        )
+
+    callback, response_chunks = make_stream_callback(show_perf=perf)
+    with RKLLM(
+        model_path,
+        lora_model_path=lora_model_path,
+        prompt_cache_path=prompt_cache_path,
         callback=callback,
-        callback_type=callback_type,
-    )
-    tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
-    messages = [
-        {"role": "assistant", "content": "You are a helpful assistant."},
-    ]
-    while True:
-        try:
-            messages = messages[:1]
-            user_input = input(">>> ")
-            if user_input.lower() in ["exit", "quit"]:
+        max_context_len=max_context_len,
+        max_new_tokens=max_new_tokens,
+        top_k=top_k,
+        top_p=top_p,
+        temperature=temperature,
+        repeat_penalty=repeat_penalty,
+        embed_flash=1 if embed_flash else 0,
+        enabled_cpus_order=enabled_cpus_order,
+    ) as rkllm_model:
+        messages = [
+            {"role": "system", "content": "You are a helpful assistant."},
+        ]
+        while True:
+            try:
+                user_input = input(">>> ")
+            except (EOFError, KeyboardInterrupt):
                 break
-            messages.append(
-                {"role": "user", "content": user_input},
-            )
-            tokens = tokenizer.apply_chat_template(
-                messages, tokenize=True, add_generation_prompt=True
-            )
-            rkllm_model.run(tokens)
-        except (EOFError, KeyboardInterrupt):
-            break
+            if user_input.strip().lower() in {"exit", "quit"}:
+                break
+            if user_input.strip().lower() in {"clear", "/clear"}:
+                rkllm_model.clear_kv_cache(keep_system_prompt=True)
+                messages = messages[:1]
+                print("KV cache cleared.")
+                continue
+            if not user_input.strip():
+                continue
+
+            response_chunks.clear()
+            if tokenizer is not None:
+                turn_messages = (
+                    messages + [{"role": "user", "content": user_input}]
+                    if keep_history
+                    else [messages[0], {"role": "user", "content": user_input}]
+                )
+                tokens = tokenizer.apply_chat_template(
+                    turn_messages, tokenize=True, add_generation_prompt=True
+                )
+                rkllm_model.run(
+                    tokens,
+                    enable_thinking=thinking,
+                    keep_history=False,
+                    checkpoint_params=checkpoint_params,
+                )
+                if keep_history:
+                    messages.append({"role": "user", "content": user_input})
+                    messages.append(
+                        {"role": "assistant", "content": "".join(response_chunks)}
+                    )
+            else:
+                rkllm_model.run(
+                    user_input,
+                    role="user",
+                    enable_thinking=thinking,
+                    keep_history=keep_history,
+                    checkpoint_params=checkpoint_params,
+                )
     sys.stdout.flush()
     print("Done.")
-    rkllm_model.release()
 
 
 def main():

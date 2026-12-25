@@ -21,7 +21,7 @@ let
     }).overrideScope
       (
         pkgs.lib.composeManyExtensions [
-          inputs.pyproject-build-systems.overlays.default
+          inputs.pyproject-build-systems.overlays.wheel
           overlay
           cfg.pyprojectOverrides
         ]
@@ -38,7 +38,7 @@ in
     };
     workspaceRoot = mkOption {
       type = types.path;
-      default = ../../.;
+      default = ./.;
     };
     pyprojectOverrides = mkOption {
       default = final: prev: {

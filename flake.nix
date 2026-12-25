@@ -1,7 +1,7 @@
 {
   description = "rkllm-cli";
   inputs = {
-    nixpkgs.url = "github:nixos/nixpkgs/nixos-24.11";
+    nixpkgs.url = "github:nixos/nixpkgs/nixos-26.11";
     pyproject-nix.url = "github:pyproject-nix/pyproject.nix";
     pyproject-nix.inputs.nixpkgs.follows = "nixpkgs";
     uv2nix.url = "github:pyproject-nix/uv2nix";
@@ -35,34 +35,38 @@
       packages.aarch64-linux.rkllm-cli =
         let
           workspace = uv2nix.lib.workspace.loadWorkspace {
-            workspaceRoot = (gitignore.lib.gitignoreSource ./.).outPath;
+            workspaceRoot = ./.;
           };
           overlay = workspace.mkPyprojectOverlay {
             sourcePreference = "wheel";
           };
           pythonSet =
             (pkgs.callPackage pyproject-nix.build.packages {
-              python = pkgs.python310;
+              python = pkgs.python312;
             }).overrideScope
               (
                 pkgs.lib.composeManyExtensions [
-                  pyproject-build-systems.overlays.default
+                  pyproject-build-systems.overlays.wheel
                   overlay
                   (import ./overrides.nix { pkgs = pkgs; })
                 ]
               );
-          librkllmrt = pkgs.callPackage ./devenv/modules/librkllmrt.nix { };
+          librkllmrt = pkgs.callPackage ./pkgs/librkllmrt.nix { };
           inherit (pkgs.callPackages pyproject-nix.build.util { }) mkApplication;
         in
         (mkApplication {
-          venv = (pythonSet.mkVirtualEnv "rkllm-cli" workspace.deps.default).overrideAttrs (old: {
-            nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.makeWrapper ];
-            postInstall = ''
-              wrapProgram $out/bin/python3.10 --set LIBRKLLMRT_PATH ${librkllmrt}/lib/librkllmrt.so
-            '';
-          });
+          venv = pythonSet.mkVirtualEnv "rkllm-cli" workspace.deps.default;
           package = pythonSet.rkllm-cli;
-        });
+        }).overrideAttrs
+          (old: {
+            nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.makeWrapper ];
+            postInstall = (old.postInstall or "") + ''
+              wrapProgram $out/bin/rkllm --set-default LIBRKLLMRT_PATH ${librkllmrt}/lib/librkllmrt.so
+            '';
+            meta = (old.meta or { }) // {
+              mainProgram = "rkllm";
+            };
+          });
       packages.aarch64-linux.default = self.packages.aarch64-linux.rkllm-cli;
     };
 }
