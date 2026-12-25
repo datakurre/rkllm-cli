@@ -630,8 +630,15 @@ def render_dashboard(
                 cache_tag = f"  cache={pc_entries}"
             elif h.get("prefix_cache"):
                 cache_tag = "  cache=mem"
+        q_obj = h.get("queue") if isinstance(h.get("queue"), dict) else None
+        q_depth = int(h.get("queued") or 0)
+        q_detail = f"queued={q_depth}"
+        if q_obj and q_depth > 0:
+            oldest_ms = float(q_obj.get("oldest_wait_ms") or 0.0)
+            if oldest_ms >= 1000.0:
+                q_detail += f" (wait {_fmt_ms(oldest_ms)})"
         lines.append(
-            f"  Server  {h.get('model', '?')}  [{state}, queued={h.get('queued', 0)}]  "
+            f"  Server  {h.get('model', '?')}  [{state}, {q_detail}]  "
             f"ctx={h.get('max_context_len', '?')}  tpl={h.get('chat_template', '?')}  "
             f"ckpt={'on' if h.get('checkpoint') else 'off'}{cache_tag}  "
             f"webui={'on' if h.get('webui') else 'off'}"

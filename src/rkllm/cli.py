@@ -590,6 +590,31 @@ def serve(
             help="Maximum disk quota (MiB) for the Pyodide pull-through cache.",
         ),
     ] = 500,
+    jobs_dir: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_JOBS_DIR",
+            help="Disk directory for persisted async chat job results (defaults to ~/.cache/rkllm/jobs).",
+        ),
+    ] = None,
+    jobs_max_count: Annotated[
+        int,
+        typer.Option(
+            help="Maximum number of retained async chat job records on disk/memory.",
+        ),
+    ] = 100,
+    jobs_ttl_seconds: Annotated[
+        int,
+        typer.Option(
+            help="Retention TTL in seconds for completed async chat jobs (default 86400 = 24h).",
+        ),
+    ] = 86400,
+    max_queued_jobs: Annotated[
+        int,
+        typer.Option(
+            help="Maximum number of concurrent queued/active async chat jobs.",
+        ),
+    ] = 16,
     perf: Annotated[
         bool,
         typer.Option(
@@ -727,6 +752,26 @@ def serve(
             )
             else file_cfg.prompt_cache_min_chars
         )
+        eff_jobs_dir = (
+            jobs_dir
+            if (_from_cli("jobs_dir") or file_cfg.jobs_dir is None)
+            else file_cfg.jobs_dir
+        )
+        eff_jobs_max_count = (
+            jobs_max_count
+            if (_from_cli("jobs_max_count") or file_cfg.jobs_max_count is None)
+            else file_cfg.jobs_max_count
+        )
+        eff_jobs_ttl_seconds = (
+            jobs_ttl_seconds
+            if (_from_cli("jobs_ttl_seconds") or file_cfg.jobs_ttl_seconds is None)
+            else file_cfg.jobs_ttl_seconds
+        )
+        eff_max_queued_jobs = (
+            max_queued_jobs
+            if (_from_cli("max_queued_jobs") or file_cfg.max_queued_jobs is None)
+            else file_cfg.max_queued_jobs
+        )
         eff_perf = (
             perf if (_from_cli("perf") or file_cfg.perf is None) else file_cfg.perf
         )
@@ -791,6 +836,10 @@ def serve(
             enable_pyodide_cache=eff_pyodide_cache,
             pyodide_cache_dir=eff_pyodide_cache_dir,
             pyodide_max_cache_mb=eff_pyodide_max_cache_mb,
+            jobs_dir=eff_jobs_dir,
+            jobs_max_count=eff_jobs_max_count,
+            jobs_ttl_seconds=eff_jobs_ttl_seconds,
+            max_queued_jobs=eff_max_queued_jobs,
             show_perf=eff_perf,
             trace_file=eff_trace_file,
             models=file_cfg.models,
@@ -858,6 +907,10 @@ def serve(
         enable_pyodide_cache=pyodide_cache,
         pyodide_cache_dir=pyodide_cache_dir,
         pyodide_max_cache_mb=pyodide_max_cache_mb,
+        jobs_dir=jobs_dir,
+        jobs_max_count=jobs_max_count,
+        jobs_ttl_seconds=jobs_ttl_seconds,
+        max_queued_jobs=max_queued_jobs,
         show_perf=perf,
         trace_file=trace_file,
     )

@@ -24,6 +24,15 @@ port startStream : Encode.Value -> Cmd msg
 port abortStream : () -> Cmd msg
 
 
+port submitAsyncJob : Encode.Value -> Cmd msg
+
+
+port attachJob : Encode.Value -> Cmd msg
+
+
+port cancelJob : Encode.Value -> Cmd msg
+
+
 port abortTool : () -> Cmd msg
 
 
@@ -52,6 +61,15 @@ port scrollBottom : () -> Cmd msg
 
 
 port onStreamEvent : (Encode.Value -> msg) -> Sub msg
+
+
+port onJobEvent : (Encode.Value -> msg) -> Sub msg
+
+
+port onHealthUpdate : (Encode.Value -> msg) -> Sub msg
+
+
+port onReconnect : (() -> msg) -> Sub msg
 
 
 port onToolResult : (Encode.Value -> msg) -> Sub msg
@@ -172,10 +190,66 @@ type alias ChatMessage =
     }
 
 
+type alias PendingJob =
+    { jobId : String
+    , messageId : Int
+    , status : String
+    , queuePosition : Maybe Int
+    , queueDepth : Int
+    , seq : Int
+    , clientRequestId : String
+    , offline : Bool
+    }
+
+
 type alias Conversation =
     { id : String
     , title : String
     , messages : List ChatMessage
+    , pendingJob : Maybe PendingJob
+    }
+
+
+type alias QueueActive =
+    { kind : String
+    , model : String
+    , isAsync : Bool
+    , phase : String
+    , elapsedMs : Float
+    , completionTokens : Int
+    , generateTokensPerSec : Maybe Float
+    }
+
+
+type alias QueueItem =
+    { position : Int
+    , kind : String
+    , model : String
+    , waitMs : Float
+    , isAsync : Bool
+    }
+
+
+type alias QueueInfo =
+    { busy : Bool
+    , depth : Int
+    , oldestWaitMs : Float
+    , asyncActive : Int
+    , asyncQueued : Int
+    , active : Maybe QueueActive
+    , items : List QueueItem
+    }
+
+
+emptyQueueInfo : QueueInfo
+emptyQueueInfo =
+    { busy = False
+    , depth = 0
+    , oldestWaitMs = 0
+    , asyncActive = 0
+    , asyncQueued = 0
+    , active = Nothing
+    , items = []
     }
 
 
@@ -186,6 +260,8 @@ type alias HealthInfo =
     , switchingTo : Maybe String
     , busy : Bool
     , queued : Int
+    , queue : QueueInfo
+    , asyncJobs : Bool
     , maxContextLen : Int
     , chatTemplate : String
     , checkpoint : Bool
@@ -243,6 +319,7 @@ type alias Model =
     , statusNotice : Maybe String
     , lastDeletedChat : Maybe DeletedChatUndo
     , sidebarOpen : Bool
+    , queuePanelOpen : Bool
     , drawerTab : DrawerTab
     , copiedBlockId : Maybe String
     }
@@ -267,6 +344,7 @@ newConversation convId =
     { id = convId
     , title = "New chat"
     , messages = []
+    , pendingJob = Nothing
     }
 
 
@@ -336,11 +414,15 @@ init rawFlags =
             , statusNotice = Nothing
             , lastDeletedChat = Nothing
             , sidebarOpen = False
+            , queuePanelOpen = False
             , drawerTab = ChatsTab
             , copiedBlockId = Nothing
             }
+
+        reattachCmds =
+            attachPendingJobsCmd model
     in
-    ( model, fetchHealth )
+    ( model, Cmd.batch (fetchHealth :: reattachCmds) )
 
 
 
@@ -349,7 +431,11 @@ init rawFlags =
 
 type Msg
     = GotHealth (Result Http.Error HealthInfo)
+    | HealthPolled Decode.Value
+    | BrowserReconnected
     | RefreshHealth
+    | ToggleQueuePanel
+    | CloseQueuePanel
     | SelectModel String
     | GotSwitchModel (Result Http.Error HealthInfo)
     | UpdateDraft String
@@ -357,6 +443,7 @@ type Msg
     | SendStarter String
     | AbortGeneration
     | StreamEventReceived Decode.Value
+    | JobEventReceived Decode.Value
     | ToolResultReceived Decode.Value
     | ApprovePendingTool
     | DenyPendingTool
@@ -398,12 +485,59 @@ type Msg
 -- UPDATE
 
 
+activePendingJob : Model -> Maybe PendingJob
+activePendingJob model =
+    (activeConversation model).pendingJob
+
+
 isBusy : Model -> Bool
 isBusy model =
     model.streaming
+        || activePendingJob model /= Nothing
         || model.runningTool /= Nothing
         || model.pendingApproval /= Nothing
         || model.switchingModel /= Nothing
+
+
+canSwitchChat : Model -> Bool
+canSwitchChat model =
+    not model.streaming
+        && model.runningTool == Nothing
+        && model.pendingApproval == Nothing
+        && model.switchingModel == Nothing
+
+
+isAnyConvPending : Model -> Bool
+isAnyConvPending model =
+    List.any (\c -> c.pendingJob /= Nothing) model.conversations
+
+
+attachPendingJobsCmd : Model -> List (Cmd Msg)
+attachPendingJobsCmd model =
+    model.conversations
+        |> List.filterMap
+            (\conv ->
+                case conv.pendingJob of
+                    Just pj ->
+                        if String.isEmpty pj.jobId then
+                            Nothing
+
+                        else
+                            Just
+                                (attachJob
+                                    (Encode.object
+                                        [ ( "convId", Encode.string conv.id )
+                                        , ( "messageId", Encode.int pj.messageId )
+                                        , ( "jobId", Encode.string pj.jobId )
+                                        , ( "afterSeq", Encode.int pj.seq )
+                                        , ( "apiKey", Encode.string model.settings.apiKey )
+                                        ]
+                                    )
+                                )
+
+                    Nothing ->
+                        Nothing
+            )
 
 
 update : Msg -> Model -> ( Model, Cmd Msg )
@@ -415,8 +549,28 @@ update msg model =
         GotHealth (Err _) ->
             ( { model | health = HealthError "Disconnected" }, Cmd.none )
 
+        HealthPolled rawVal ->
+            case Decode.decodeValue healthPollDecoder rawVal of
+                Ok (Just info) ->
+                    ( { model | health = HealthOk info }, Cmd.none )
+
+                Ok Nothing ->
+                    ( { model | health = HealthError "Offline" }, Cmd.none )
+
+                Err _ ->
+                    ( model, Cmd.none )
+
+        BrowserReconnected ->
+            ( model, Cmd.batch (fetchHealth :: attachPendingJobsCmd model) )
+
         RefreshHealth ->
-            ( model, fetchHealth )
+            ( model, Cmd.batch (fetchHealth :: attachPendingJobsCmd model) )
+
+        ToggleQueuePanel ->
+            ( { model | queuePanelOpen = not model.queuePanelOpen }, fetchHealth )
+
+        CloseQueuePanel ->
+            ( { model | queuePanelOpen = False }, Cmd.none )
 
         SelectModel targetModel ->
             let
@@ -478,33 +632,69 @@ update msg model =
             sendUserMessage model.draft model
 
         AbortGeneration ->
-            if model.streaming then
-                ( { model
-                    | toolQueue = []
-                    , pendingApproval = Nothing
-                  }
-                , abortStream ()
-                )
+            case activePendingJob model of
+                Just pj ->
+                    if String.isEmpty pj.jobId then
+                        let
+                            cleared =
+                                setConvPendingJob model.activeId Nothing model
+                                    |> (\m ->
+                                            { m
+                                                | toolQueue = []
+                                                , pendingApproval = Nothing
+                                                , statusNotice = Just "Cancelled."
+                                            }
+                                       )
+                        in
+                        ( cleared, persist cleared )
 
-            else if model.runningTool /= Nothing then
-                ( { model
-                    | runningTool = Nothing
-                    , toolQueue = []
-                    , pendingApproval = Nothing
-                    , statusNotice = Just "Tool execution stopped."
-                  }
-                , abortTool ()
-                )
+                    else
+                        ( { model
+                            | toolQueue = []
+                            , pendingApproval = Nothing
+                            , statusNotice = Just "Cancelling job…"
+                          }
+                        , cancelJob
+                            (Encode.object
+                                [ ( "convId", Encode.string model.activeId )
+                                , ( "messageId", Encode.int pj.messageId )
+                                , ( "jobId", Encode.string pj.jobId )
+                                , ( "apiKey", Encode.string model.settings.apiKey )
+                                ]
+                            )
+                        )
 
-            else
-                ( { model
-                    | runningTool = Nothing
-                    , toolQueue = []
-                    , pendingApproval = Nothing
-                    , statusNotice = Just "Cancelled."
-                  }
-                , Cmd.none
-                )
+                Nothing ->
+                    if model.streaming then
+                        ( { model
+                            | toolQueue = []
+                            , pendingApproval = Nothing
+                          }
+                        , abortStream ()
+                        )
+
+                    else if model.runningTool /= Nothing then
+                        ( { model
+                            | runningTool = Nothing
+                            , toolQueue = []
+                            , pendingApproval = Nothing
+                            , statusNotice = Just "Tool execution stopped."
+                          }
+                        , abortTool ()
+                        )
+
+                    else
+                        ( { model
+                            | runningTool = Nothing
+                            , toolQueue = []
+                            , pendingApproval = Nothing
+                            , statusNotice = Just "Cancelled."
+                          }
+                        , Cmd.none
+                        )
+
+        JobEventReceived rawVal ->
+            handleJobEvent rawVal model
 
         StreamEventReceived rawVal ->
             case Decode.decodeValue streamEventDecoder rawVal of
@@ -775,7 +965,7 @@ update msg model =
             ( { model | pendingPhotos = remaining }, Cmd.none )
 
         NewChat ->
-            if isBusy model then
+            if not (canSwitchChat model) then
                 ( model, Cmd.none )
 
             else
@@ -802,7 +992,7 @@ update msg model =
                 ( updated, Cmd.batch [ persist updated, resetPythonSandbox () ] )
 
         SelectChat cid ->
-            if isBusy model then
+            if not (canSwitchChat model) then
                 ( model, Cmd.none )
 
             else
@@ -816,11 +1006,39 @@ update msg model =
                             , sidebarOpen = False
                             , toolRound = 0
                         }
+
+                    attachCmd =
+                        case (activeConversation updated).pendingJob of
+                            Just pj ->
+                                if String.isEmpty pj.jobId then
+                                    Cmd.none
+
+                                else
+                                    attachJob
+                                        (Encode.object
+                                            [ ( "convId", Encode.string cid )
+                                            , ( "messageId", Encode.int pj.messageId )
+                                            , ( "jobId", Encode.string pj.jobId )
+                                            , ( "afterSeq", Encode.int pj.seq )
+                                            , ( "apiKey", Encode.string updated.settings.apiKey )
+                                            ]
+                                        )
+
+                            Nothing ->
+                                Cmd.none
                 in
-                ( updated, Cmd.batch [ persist updated, resetPythonSandbox (), scrollBottom () ] )
+                ( updated, Cmd.batch [ persist updated, resetPythonSandbox (), attachCmd, scrollBottom () ] )
 
         DeleteChat cid ->
-            if isBusy model then
+            let
+                convPending =
+                    model.conversations
+                        |> List.filter (\c -> c.id == cid)
+                        |> List.head
+                        |> Maybe.andThen .pendingJob
+                        |> (\p -> p /= Nothing)
+            in
+            if not (canSwitchChat model) || convPending then
                 ( model, Cmd.none )
 
             else
@@ -884,7 +1102,7 @@ update msg model =
                 ( updated, persist updated )
 
         UndoDeleteChat ->
-            if isBusy model then
+            if not (canSwitchChat model) then
                 ( model, Cmd.none )
 
             else
@@ -1155,34 +1373,402 @@ emptyAssistantMessage msgId =
 launchAssistantStream : Int -> Model -> ( Model, Cmd Msg )
 launchAssistantStream placeholderId model =
     let
+        conv =
+            activeConversation model
+
         activeMessages =
-            (activeConversation model).messages
+            conv.messages
                 |> List.filter (\m -> m.id /= placeholderId)
 
-        modelName =
+        ( modelName, useAsyncJobs, currentQDepth ) =
             case model.health of
                 HealthOk h ->
-                    h.model
+                    ( h.model, h.asyncJobs, h.queue.depth )
 
                 _ ->
-                    "rkllm"
+                    ( "rkllm", False, 0 )
 
         enabledTools =
             buildEnabledTools model
 
-        payload =
+        streamReq =
             encodeStreamRequest
                 { model = modelName
-                , promptCacheKey = (activeConversation model).id
+                , promptCacheKey = conv.id
                 , settings = model.settings
                 , messages = activeMessages
                 , tools = enabledTools
                 , attachedFiles = model.attachedFiles
                 }
     in
-    ( model
-    , Cmd.batch [ persist model, startStream payload, scrollBottom () ]
-    )
+    if useAsyncJobs then
+        let
+            clientReqId =
+                conv.id ++ "-" ++ String.fromInt placeholderId ++ "-" ++ String.fromInt model.nextConvSeq
+
+            pending =
+                { jobId = ""
+                , messageId = placeholderId
+                , status = "submitting"
+                , queuePosition = Nothing
+                , queueDepth = currentQDepth
+                , seq = 0
+                , clientRequestId = clientReqId
+                , offline = False
+                }
+
+            updatedModel =
+                { model
+                    | streaming = False
+                    , nextConvSeq = model.nextConvSeq + 1
+                }
+                    |> setConvPendingJob conv.id (Just pending)
+
+            jobPayload =
+                Encode.object
+                    [ ( "convId", Encode.string conv.id )
+                    , ( "messageId", Encode.int placeholderId )
+                    , ( "clientRequestId", Encode.string clientReqId )
+                    , ( "request", streamReq )
+                    ]
+        in
+        ( updatedModel
+        , Cmd.batch [ persist updatedModel, submitAsyncJob jobPayload, scrollBottom () ]
+        )
+
+    else
+        ( { model | streaming = True }
+        , Cmd.batch [ persist { model | streaming = True }, startStream streamReq, scrollBottom () ]
+        )
+
+
+setConvPendingJob : String -> Maybe PendingJob -> Model -> Model
+setConvPendingJob convId maybeJob model =
+    { model
+        | conversations =
+            List.map
+                (\c ->
+                    if c.id == convId then
+                        { c | pendingJob = maybeJob }
+
+                    else
+                        c
+                )
+                model.conversations
+    }
+
+
+updateConvPendingJob : String -> (PendingJob -> PendingJob) -> Model -> Model
+updateConvPendingJob convId fn model =
+    { model
+        | conversations =
+            List.map
+                (\c ->
+                    if c.id == convId then
+                        { c | pendingJob = Maybe.map fn c.pendingJob }
+
+                    else
+                        c
+                )
+                model.conversations
+    }
+
+
+updateConvMessage : String -> Int -> (ChatMessage -> ChatMessage) -> Model -> Model
+updateConvMessage convId msgId fn model =
+    { model
+        | conversations =
+            List.map
+                (\c ->
+                    if c.id == convId then
+                        { c
+                            | messages =
+                                List.map
+                                    (\m ->
+                                        if m.id == msgId then
+                                            fn m
+
+                                        else
+                                            m
+                                    )
+                                    c.messages
+                        }
+
+                    else
+                        c
+                )
+                model.conversations
+    }
+
+
+conversationById : String -> Model -> Maybe Conversation
+conversationById convId model =
+    model.conversations
+        |> List.filter (\c -> c.id == convId)
+        |> List.head
+
+
+finishAsyncConversationTurn : String -> Int -> MessageStats -> Model -> ( Model, Cmd Msg )
+finishAsyncConversationTurn convId msgId stats model =
+    let
+        updated =
+            model
+                |> updateConvMessage convId msgId (\m -> { m | stats = Just stats })
+                |> setConvPendingJob convId Nothing
+
+        isActive =
+            convId == updated.activeId
+    in
+    if isActive then
+        let
+            pendingCalls =
+                lastAssistantToolCalls updated
+        in
+        if not (List.isEmpty pendingCalls) && updated.toolRound < maxToolRounds then
+            processNextToolCall { updated | toolQueue = pendingCalls }
+
+        else
+            let
+                finalModel =
+                    if not (List.isEmpty pendingCalls) then
+                        { updated | statusNotice = Just "Reached max tool rounds (5)." }
+
+                    else
+                        { updated | statusNotice = Nothing }
+            in
+            ( finalModel
+            , Cmd.batch [ persist finalModel, fetchHealth, scrollBottom () ]
+            )
+
+    else
+        let
+            title =
+                conversationById convId updated
+                    |> Maybe.map .title
+                    |> Maybe.withDefault "background chat"
+
+            finalModel =
+                { updated | statusNotice = Just ("Reply ready in \"" ++ title ++ "\".") }
+        in
+        ( finalModel
+        , Cmd.batch [ persist finalModel, fetchHealth ]
+        )
+
+
+handleJobEvent : Decode.Value -> Model -> ( Model, Cmd Msg )
+handleJobEvent rawVal model =
+    case Decode.decodeValue jobEventDecoder rawVal of
+        Ok (JobCreated ev) ->
+            let
+                nextPending =
+                    { jobId = ev.jobId
+                    , messageId = ev.messageId
+                    , status = ev.status
+                    , queuePosition = ev.queuePosition
+                    , queueDepth = ev.queueDepth
+                    , seq = ev.seq
+                    , clientRequestId = ev.clientRequestId
+                    , offline = False
+                    }
+
+                updated =
+                    setConvPendingJob ev.convId (Just nextPending) model
+            in
+            ( updated, Cmd.batch [ persist updated, fetchHealth ] )
+
+        Ok (JobSnapshot ev) ->
+            let
+                withMsg =
+                    updateConvMessage ev.convId
+                        ev.messageId
+                        (\m ->
+                            { m
+                                | content = ev.content
+                                , reasoning = ev.reasoning
+                                , toolCalls = ev.toolCalls
+                            }
+                        )
+                        model
+            in
+            if ev.status == "completed" then
+                finishAsyncConversationTurn ev.convId ev.messageId ev.stats withMsg
+
+            else if ev.status == "failed" then
+                let
+                    updated =
+                        setConvPendingJob ev.convId Nothing withMsg
+                            |> (\m ->
+                                    { m
+                                        | errorBanner = Just (Maybe.withDefault "Background job failed." ev.errorMessage)
+                                        , statusNotice = Nothing
+                                    }
+                               )
+                in
+                ( updated, Cmd.batch [ persist updated, fetchHealth ] )
+
+            else if ev.status == "cancelled" then
+                let
+                    updated =
+                        withMsg
+                            |> updateConvMessage ev.convId ev.messageId (\m -> { m | stats = Just ev.stats })
+                            |> setConvPendingJob ev.convId Nothing
+                            |> (\m ->
+                                    { m
+                                        | toolQueue = []
+                                        , pendingApproval = Nothing
+                                        , statusNotice = Just "Generation stopped."
+                                    }
+                               )
+                in
+                ( updated, Cmd.batch [ persist updated, fetchHealth ] )
+
+            else
+                let
+                    updated =
+                        updateConvPendingJob ev.convId
+                            (\pj ->
+                                { pj
+                                    | jobId = ev.jobId
+                                    , status = ev.status
+                                    , queuePosition = ev.queuePosition
+                                    , queueDepth = ev.queueDepth
+                                    , seq = max pj.seq ev.seq
+                                    , offline = False
+                                }
+                            )
+                            withMsg
+                in
+                ( updated
+                , Cmd.batch
+                    [ persist updated
+                    , if ev.convId == updated.activeId then
+                        scrollBottom ()
+
+                      else
+                        Cmd.none
+                    ]
+                )
+
+        Ok (JobStatus ev) ->
+            let
+                updated =
+                    updateConvPendingJob ev.convId
+                        (\pj ->
+                            { pj
+                                | status = ev.status
+                                , queuePosition = ev.queuePosition
+                                , queueDepth = ev.queueDepth
+                                , seq = max pj.seq ev.seq
+                                , offline = False
+                            }
+                        )
+                        model
+            in
+            ( updated, Cmd.none )
+
+        Ok (JobDelta ev) ->
+            let
+                updated =
+                    model
+                        |> updateConvMessage ev.convId
+                            ev.messageId
+                            (\m ->
+                                { m
+                                    | content = m.content ++ ev.content
+                                    , reasoning = m.reasoning ++ ev.reasoning
+                                    , toolCalls = m.toolCalls ++ ev.toolCalls
+                                }
+                            )
+                        |> updateConvPendingJob ev.convId
+                            (\pj ->
+                                { pj
+                                    | status = "generating"
+                                    , queuePosition = Just 0
+                                    , seq = max pj.seq ev.seq
+                                    , offline = False
+                                }
+                            )
+            in
+            ( updated
+            , if ev.convId == updated.activeId then
+                scrollBottom ()
+
+              else
+                Cmd.none
+            )
+
+        Ok (JobDone ev) ->
+            finishAsyncConversationTurn ev.convId ev.messageId ev.stats model
+
+        Ok (JobCancelled ev) ->
+            let
+                updated =
+                    model
+                        |> updateConvMessage ev.convId
+                            ev.messageId
+                            (\m ->
+                                let
+                                    existing =
+                                        m.stats
+                                            |> Maybe.withDefault
+                                                { promptTokens = 0
+                                                , cachedTokens = 0
+                                                , completionTokens = 0
+                                                , elapsedMs = ev.elapsedMs
+                                                }
+                                in
+                                { m | stats = Just { existing | elapsedMs = ev.elapsedMs } }
+                            )
+                        |> setConvPendingJob ev.convId Nothing
+                        |> (\m ->
+                                { m
+                                    | toolQueue = []
+                                    , pendingApproval = Nothing
+                                    , statusNotice = Just "Generation stopped."
+                                }
+                           )
+            in
+            ( updated, Cmd.batch [ persist updated, fetchHealth ] )
+
+        Ok (JobError ev) ->
+            let
+                updated =
+                    setConvPendingJob ev.convId Nothing model
+                        |> (\m ->
+                                { m
+                                    | toolQueue = []
+                                    , pendingApproval = Nothing
+                                    , errorBanner = Just ev.message
+                                    , statusNotice = Nothing
+                                }
+                           )
+            in
+            ( updated, Cmd.batch [ persist updated, fetchHealth ] )
+
+        Ok (JobDisconnected ev) ->
+            let
+                updated =
+                    updateConvPendingJob ev.convId
+                        (\pj -> { pj | offline = True })
+                        model
+            in
+            ( updated, Cmd.none )
+
+        Ok (JobMissing ev) ->
+            let
+                updated =
+                    setConvPendingJob ev.convId Nothing model
+                        |> (\m ->
+                                { m
+                                    | errorBanner = Just "Background job expired or server restarted before completion."
+                                    , statusNotice = Nothing
+                                }
+                           )
+            in
+            ( updated, Cmd.batch [ persist updated, fetchHealth ] )
+
+        Err _ ->
+            ( model, Cmd.none )
 
 
 lastAssistantToolCalls : Model -> List ToolCall
@@ -1766,6 +2352,9 @@ subscriptions : Model -> Sub Msg
 subscriptions _ =
     Sub.batch
         [ onStreamEvent StreamEventReceived
+        , onJobEvent JobEventReceived
+        , onHealthUpdate HealthPolled
+        , onReconnect (\() -> BrowserReconnected)
         , onToolResult ToolResultReceived
         , onFilesAttached FilesAttached
         , onPhotosAttached PhotosAttached
@@ -1801,6 +2390,7 @@ view model =
         , viewSidebar model
         , main_ [ Attr.class "main" ]
             [ viewTopbar model
+            , viewQueuePanel model
             , viewMessages model conv
             , viewComposer model
             ]
@@ -2191,11 +2781,18 @@ viewDrawerSettings model caps =
 
 viewChatItem : Model -> Conversation -> Html Msg
 viewChatItem model conv =
+    let
+        deleteDisabled =
+            not (canSwitchChat model) || conv.pendingJob /= Nothing
+
+        selectDisabled =
+            not (canSwitchChat model)
+    in
     div
         [ Attr.class "chat-item-swipe"
         , Attr.attribute "data-chat-id" conv.id
         , Attr.attribute "data-swipe-disabled"
-            (if isBusy model then
+            (if deleteDisabled then
                 "true"
 
              else
@@ -2209,7 +2806,7 @@ viewChatItem model conv =
                 , Attr.title "Delete chat"
                 , Attr.attribute "aria-label" ("Delete " ++ conv.title)
                 , Attr.tabindex -1
-                , Attr.disabled (isBusy model)
+                , Attr.disabled deleteDisabled
                 , Events.onClick (DeleteChat conv.id)
                 ]
                 [ Icons.trash 15
@@ -2225,18 +2822,28 @@ viewChatItem model conv =
             [ button
                 [ Attr.type_ "button"
                 , Attr.class "chat-item-title"
-                , Attr.disabled (isBusy model)
+                , Attr.disabled selectDisabled
                 , Events.onClick (SelectChat conv.id)
                 ]
                 [ Icons.messageSquare 14
                 , span [ Attr.class "chat-item-text" ] [ text conv.title ]
+                , case conv.pendingJob of
+                    Just _ ->
+                        span
+                            [ Attr.class "chat-pending-dot"
+                            , Attr.title "Background generation in progress"
+                            ]
+                            []
+
+                    Nothing ->
+                        text ""
                 ]
             , button
                 [ Attr.type_ "button"
                 , Attr.class "chat-item-del"
                 , Attr.title "Delete chat"
                 , Attr.attribute "aria-label" "Delete chat"
-                , Attr.disabled (isBusy model)
+                , Attr.disabled deleteDisabled
                 , Events.onClick (DeleteChat conv.id)
                 ]
                 [ Icons.trash 14 ]
@@ -2323,14 +2930,6 @@ viewTopbar model =
                         )
 
                     else
-                        let
-                            busySuffix =
-                                if h.queued > 0 then
-                                    " (" ++ String.fromInt h.queued ++ ")"
-
-                                else
-                                    ""
-                        in
                         ( dot
                         , [ span
                                 [ Attr.class "model-pill-name"
@@ -2338,9 +2937,80 @@ viewTopbar model =
                                 , Attr.style "cursor" "pointer"
                                 , Attr.title "Click to refresh server status"
                                 ]
-                                [ text (h.model ++ busySuffix) ]
+                                [ text h.model ]
                           ]
                         )
+
+        queueBadge =
+            case model.health of
+                HealthOk h ->
+                    let
+                        qDepth =
+                            max h.queued h.queue.depth
+
+                        showPill =
+                            qDepth > 0 || h.busy || h.queue.busy || model.queuePanelOpen
+
+                        activeShort =
+                            case h.queue.active of
+                                Just act ->
+                                    if act.phase == "generate" && act.completionTokens > 0 then
+                                        String.fromInt act.completionTokens ++ " tok"
+
+                                    else if act.phase == "prefill" then
+                                        "Prefill " ++ formatDurationShort act.elapsedMs
+
+                                    else if act.phase == "vision" then
+                                        "Vision"
+
+                                    else if act.phase == "switching_model" then
+                                        "Loading…"
+
+                                    else
+                                        "Busy " ++ formatDurationShort act.elapsedMs
+
+                                Nothing ->
+                                    if h.switchingTo /= Nothing then
+                                        "Loading…"
+
+                                    else
+                                        "Busy"
+
+                        pillLabel =
+                            if qDepth > 0 then
+                                "Q:" ++ String.fromInt qDepth ++ " · " ++ activeShort
+
+                            else if h.busy || h.queue.busy then
+                                activeShort
+
+                            else
+                                "Queue: 0"
+                    in
+                    if showPill then
+                        button
+                            [ Attr.type_ "button"
+                            , Attr.classList
+                                [ ( "queue-pill", True )
+                                , ( "has-queue", qDepth > 0 )
+                                , ( "open", model.queuePanelOpen )
+                                ]
+                            , Attr.title "Show live NPU queue details"
+                            , Attr.attribute "aria-expanded"
+                                (if model.queuePanelOpen then
+                                    "true"
+
+                                 else
+                                    "false"
+                                )
+                            , Events.onClick ToggleQueuePanel
+                            ]
+                            [ span [ Attr.class "queue-pill-text" ] [ text pillLabel ] ]
+
+                    else
+                        text ""
+
+                _ ->
+                    text ""
     in
     header [ Attr.class "topbar" ]
         [ div [ Attr.class "topbar-left" ]
@@ -2374,18 +3044,198 @@ viewTopbar model =
                     []
                     :: pillContent
                 )
+            , queueBadge
             ]
         , div [ Attr.class "topbar-right" ]
             [ button
                 [ Attr.class "btn-icon"
                 , Attr.title "New chat"
                 , Attr.attribute "aria-label" "New chat"
-                , Attr.disabled (isBusy model)
+                , Attr.disabled (not (canSwitchChat model))
                 , Events.onClick NewChat
                 ]
                 [ Icons.squarePen 18 ]
             ]
         ]
+
+
+formatDurationShort : Float -> String
+formatDurationShort ms =
+    let
+        totalSecs =
+            round (ms / 1000.0)
+    in
+    if totalSecs < 60 then
+        String.fromInt (max 0 totalSecs) ++ "s"
+
+    else
+        let
+            mins =
+                totalSecs // 60
+
+            remSecs =
+                modBy 60 totalSecs
+        in
+        String.fromInt mins ++ "m" ++ String.fromInt remSecs ++ "s"
+
+
+formatPhaseLabel : String -> String
+formatPhaseLabel phase =
+    case phase of
+        "prefill" ->
+            "Prefill"
+
+        "generate" ->
+            "Generating"
+
+        "vision" ->
+            "Vision"
+
+        "switching_model" ->
+            "Loading model"
+
+        "model_switch" ->
+            "Model switch"
+
+        "prompt_cache_save" ->
+            "Cache save"
+
+        "kv_cache_clear" ->
+            "KV clear"
+
+        _ ->
+            phase
+
+
+viewQueuePanel : Model -> Html Msg
+viewQueuePanel model =
+    if not model.queuePanelOpen then
+        text ""
+
+    else
+        case model.health of
+            HealthOk h ->
+                let
+                    q =
+                        h.queue
+
+                    activeRow =
+                        case q.active of
+                            Just act ->
+                                let
+                                    tpsPart =
+                                        case act.generateTokensPerSec of
+                                            Just tps ->
+                                                if tps > 0 then
+                                                    " · " ++ formatOneDecimal tps ++ " tok/s"
+
+                                                else
+                                                    ""
+
+                                            Nothing ->
+                                                ""
+
+                                    tokPart =
+                                        if act.completionTokens > 0 then
+                                            " · " ++ String.fromInt act.completionTokens ++ " tok"
+
+                                        else
+                                            ""
+
+                                    srcTag =
+                                        if act.isAsync then
+                                            "async"
+
+                                        else
+                                            "client"
+                                in
+                                div [ Attr.class "queue-panel-row active" ]
+                                    [ span [ Attr.class "queue-tag active" ] [ text "NPU" ]
+                                    , span [ Attr.class "queue-row-main" ]
+                                        [ text
+                                            (formatPhaseLabel act.phase
+                                                ++ " · "
+                                                ++ act.model
+                                                ++ tokPart
+                                                ++ tpsPart
+                                                ++ " · "
+                                                ++ formatDurationShort act.elapsedMs
+                                            )
+                                        ]
+                                    , span [ Attr.class "queue-src-tag" ] [ text srcTag ]
+                                    ]
+
+                            Nothing ->
+                                div [ Attr.class "queue-panel-empty" ]
+                                    [ text "NPU is currently idle." ]
+
+                    waitingRows =
+                        if List.isEmpty q.items then
+                            [ div [ Attr.class "queue-panel-empty" ]
+                                [ text "No requests waiting in queue." ]
+                            ]
+
+                        else
+                            List.map
+                                (\item ->
+                                    div [ Attr.class "queue-panel-row" ]
+                                        [ span [ Attr.class "queue-tag" ] [ text ("#" ++ String.fromInt item.position) ]
+                                        , span [ Attr.class "queue-row-main" ]
+                                            [ text
+                                                (item.kind
+                                                    ++ " · "
+                                                    ++ item.model
+                                                    ++ " · waiting "
+                                                    ++ formatDurationShort item.waitMs
+                                                )
+                                            ]
+                                        , span [ Attr.class "queue-src-tag" ]
+                                            [ text
+                                                (if item.isAsync then
+                                                    "async"
+
+                                                 else
+                                                    "client"
+                                                )
+                                            ]
+                                        ]
+                                )
+                                q.items
+                in
+                div [ Attr.class "queue-panel" ]
+                    [ div [ Attr.class "queue-panel-inner" ]
+                        [ div [ Attr.class "queue-panel-header" ]
+                            [ span [ Attr.class "queue-panel-title" ]
+                                [ text
+                                    ("NPU Queue ("
+                                        ++ String.fromInt (max h.queued q.depth)
+                                        ++ " waiting)"
+                                    )
+                                ]
+                            , div [ Attr.class "queue-panel-actions" ]
+                                [ button
+                                    [ Attr.type_ "button"
+                                    , Attr.class "btn-icon btn-icon-xs"
+                                    , Attr.title "Refresh queue"
+                                    , Events.onClick RefreshHealth
+                                    ]
+                                    [ Icons.refresh 13 ]
+                                , button
+                                    [ Attr.type_ "button"
+                                    , Attr.class "btn-icon btn-icon-xs"
+                                    , Attr.title "Close queue panel"
+                                    , Events.onClick CloseQueuePanel
+                                    ]
+                                    [ Icons.close 13 ]
+                                ]
+                            ]
+                        , activeRow
+                        , div [ Attr.class "queue-panel-list" ] waitingRows
+                        ]
+                    ]
+
+            _ ->
+                text ""
 
 
 viewMessages : Model -> Conversation -> Html Msg
@@ -2418,9 +3268,26 @@ viewMessages model conv =
             div [ Attr.class "messages-inner" ]
                 (List.indexedMap
                     (\idx m ->
+                        let
+                            msgPendingJob =
+                                case conv.pendingJob of
+                                    Just pj ->
+                                        if pj.messageId == m.id then
+                                            Just pj
+
+                                        else
+                                            Nothing
+
+                                    Nothing ->
+                                        Nothing
+
+                            isActiveStream =
+                                (model.streaming && idx == total - 1) || (msgPendingJob /= Nothing)
+                        in
                         viewMessage
                             model.copiedBlockId
-                            (model.streaming && idx == total - 1)
+                            isActiveStream
+                            msgPendingJob
                             m
                     )
                     conv.messages
@@ -2544,8 +3411,8 @@ starterButton promptText =
         [ text promptText ]
 
 
-viewMessage : Maybe String -> Bool -> ChatMessage -> Html Msg
-viewMessage copiedBlockId isActiveStream message =
+viewMessage : Maybe String -> Bool -> Maybe PendingJob -> ChatMessage -> Html Msg
+viewMessage copiedBlockId isActiveStream maybePendingJob message =
     case message.role of
         UserRole ->
             let
@@ -2615,9 +3482,77 @@ viewMessage copiedBlockId isActiveStream message =
                 ]
 
         AssistantRole ->
+            let
+                pendingBanner =
+                    case maybePendingJob of
+                        Just pj ->
+                            let
+                                bannerText =
+                                    if pj.offline then
+                                        "Offline — continuing on server (auto-reconnecting…)"
+
+                                    else if pj.status == "submitting" then
+                                        "Submitting to server…"
+
+                                    else if pj.status == "queued" then
+                                        let
+                                            posText =
+                                                case pj.queuePosition of
+                                                    Just pos ->
+                                                        if pos > 0 then
+                                                            "#" ++ String.fromInt pos
+                                                                ++ (if pj.queueDepth > 0 then
+                                                                        " of " ++ String.fromInt (max pos pj.queueDepth)
+
+                                                                    else
+                                                                        ""
+                                                                   )
+
+                                                        else
+                                                            "next"
+
+                                                    Nothing ->
+                                                        if pj.queueDepth > 0 then
+                                                            String.fromInt pj.queueDepth ++ " in queue"
+
+                                                        else
+                                                            "waiting"
+                                        in
+                                        "Queued (" ++ posText ++ ") · Safe to go offline or close tab"
+
+                                    else if pj.status == "switching_model" then
+                                        "Loading model on NPU · Safe to go offline"
+
+                                    else if pj.status == "vision" then
+                                        "Encoding image(s) on NPU · Safe to go offline"
+
+                                    else if pj.status == "prefill" then
+                                        "Prefilling prompt on NPU · Safe to go offline"
+
+                                    else
+                                        ""
+                            in
+                            if String.isEmpty bannerText then
+                                text ""
+
+                            else
+                                div
+                                    [ Attr.classList
+                                        [ ( "job-status-banner", True )
+                                        , ( "offline", pj.offline )
+                                        ]
+                                    ]
+                                    [ span [ Attr.class "job-status-dot" ] []
+                                    , span [] [ text bannerText ]
+                                    ]
+
+                        Nothing ->
+                            text ""
+            in
             div [ Attr.class "msg assistant" ]
                 [ div [ Attr.class "bubble" ]
-                    [ if not (String.isEmpty message.reasoning) then
+                    [ pendingBanner
+                    , if not (String.isEmpty message.reasoning) then
                         let
                             thinkingOpen =
                                 isActiveStream && String.isEmpty message.content
@@ -3113,12 +4048,26 @@ andMap =
     Decode.map2 (|>)
 
 
+pendingJobDecoder : Decoder PendingJob
+pendingJobDecoder =
+    Decode.succeed PendingJob
+        |> andMap (optionalField "jobId" Decode.string "")
+        |> andMap (Decode.field "messageId" Decode.int)
+        |> andMap (optionalField "status" Decode.string "queued")
+        |> andMap (optionalField "queuePosition" (Decode.nullable Decode.int) Nothing)
+        |> andMap (optionalField "queueDepth" Decode.int 0)
+        |> andMap (optionalField "seq" Decode.int 0)
+        |> andMap (optionalField "clientRequestId" Decode.string "")
+        |> andMap (optionalField "offline" Decode.bool False)
+
+
 conversationDecoder : Decoder Conversation
 conversationDecoder =
-    Decode.map3 Conversation
-        (Decode.field "id" Decode.string)
-        (Decode.field "title" Decode.string)
-        (Decode.field "messages" (Decode.list messageDecoder))
+    Decode.succeed Conversation
+        |> andMap (Decode.field "id" Decode.string)
+        |> andMap (Decode.field "title" Decode.string)
+        |> andMap (Decode.field "messages" (Decode.list messageDecoder))
+        |> andMap (optionalField "pendingJob" (Decode.nullable pendingJobDecoder) Nothing)
 
 
 toolCallDecoder : Decoder ToolCall
@@ -3173,6 +4122,40 @@ statsDecoder =
         |> andMap (Decode.field "elapsedMs" Decode.int)
 
 
+queueActiveDecoder : Decoder QueueActive
+queueActiveDecoder =
+    Decode.succeed QueueActive
+        |> andMap (optionalField "kind" Decode.string "chat")
+        |> andMap (optionalField "model" Decode.string "")
+        |> andMap (optionalField "async" Decode.bool False)
+        |> andMap (optionalField "phase" Decode.string "prefill")
+        |> andMap (optionalField "elapsed_ms" Decode.float 0)
+        |> andMap (optionalField "completion_tokens" Decode.int 0)
+        |> andMap (optionalField "generate_tokens_per_sec" (Decode.nullable Decode.float) Nothing)
+
+
+queueItemDecoder : Decoder QueueItem
+queueItemDecoder =
+    Decode.succeed QueueItem
+        |> andMap (optionalField "position" Decode.int 0)
+        |> andMap (optionalField "kind" Decode.string "chat")
+        |> andMap (optionalField "model" Decode.string "")
+        |> andMap (optionalField "wait_ms" Decode.float 0)
+        |> andMap (optionalField "async" Decode.bool False)
+
+
+queueInfoDecoder : Decoder QueueInfo
+queueInfoDecoder =
+    Decode.succeed QueueInfo
+        |> andMap (optionalField "busy" Decode.bool False)
+        |> andMap (optionalField "depth" Decode.int 0)
+        |> andMap (optionalField "oldest_wait_ms" Decode.float 0)
+        |> andMap (optionalField "async_active" Decode.int 0)
+        |> andMap (optionalField "async_queued" Decode.int 0)
+        |> andMap (optionalField "active" (Decode.nullable queueActiveDecoder) Nothing)
+        |> andMap (optionalField "items" (Decode.list queueItemDecoder) [])
+
+
 healthDecoder : Decoder HealthInfo
 healthDecoder =
     Decode.succeed HealthInfo
@@ -3182,6 +4165,8 @@ healthDecoder =
         |> andMap (optionalField "switching_to" (Decode.nullable Decode.string) Nothing)
         |> andMap (Decode.field "busy" Decode.bool)
         |> andMap (Decode.field "queued" Decode.int)
+        |> andMap (optionalField "queue" queueInfoDecoder emptyQueueInfo)
+        |> andMap (optionalField "async_jobs" Decode.bool False)
         |> andMap (Decode.field "max_context_len" Decode.int)
         |> andMap (Decode.field "chat_template" Decode.string)
         |> andMap (Decode.field "checkpoint" Decode.bool)
@@ -3190,6 +4175,229 @@ healthDecoder =
         |> andMap (optionalField "pyodide" Decode.bool False)
         |> andMap (optionalField "docs" Decode.bool False)
         |> andMap (optionalField "vision" Decode.bool False)
+
+
+healthPollDecoder : Decoder (Maybe HealthInfo)
+healthPollDecoder =
+    Decode.field "ok" Decode.bool
+        |> Decode.andThen
+            (\ok ->
+                if ok then
+                    Decode.field "data" healthDecoder |> Decode.map Just
+
+                else
+                    Decode.succeed Nothing
+            )
+
+
+type JobEvent
+    = JobCreated
+        { convId : String
+        , messageId : Int
+        , jobId : String
+        , status : String
+        , queuePosition : Maybe Int
+        , queueDepth : Int
+        , seq : Int
+        , clientRequestId : String
+        }
+    | JobSnapshot
+        { convId : String
+        , messageId : Int
+        , jobId : String
+        , status : String
+        , queuePosition : Maybe Int
+        , queueDepth : Int
+        , seq : Int
+        , content : String
+        , reasoning : String
+        , toolCalls : List ToolCall
+        , stats : MessageStats
+        , errorMessage : Maybe String
+        }
+    | JobStatus
+        { convId : String
+        , status : String
+        , queuePosition : Maybe Int
+        , queueDepth : Int
+        , seq : Int
+        }
+    | JobDelta
+        { convId : String
+        , messageId : Int
+        , seq : Int
+        , content : String
+        , reasoning : String
+        , toolCalls : List ToolCall
+        }
+    | JobDone
+        { convId : String
+        , messageId : Int
+        , stats : MessageStats
+        , finishReason : String
+        }
+    | JobCancelled
+        { convId : String
+        , messageId : Int
+        , elapsedMs : Int
+        }
+    | JobError
+        { convId : String
+        , messageId : Int
+        , message : String
+        }
+    | JobDisconnected { convId : String }
+    | JobMissing { convId : String }
+
+
+jobEventDecoder : Decoder JobEvent
+jobEventDecoder =
+    Decode.field "type" Decode.string
+        |> Decode.andThen
+            (\kind ->
+                case kind of
+                    "created" ->
+                        Decode.succeed
+                            (\convId messageId jobId status queuePosition queueDepth seq clientRequestId ->
+                                JobCreated
+                                    { convId = convId
+                                    , messageId = messageId
+                                    , jobId = jobId
+                                    , status = status
+                                    , queuePosition = queuePosition
+                                    , queueDepth = queueDepth
+                                    , seq = seq
+                                    , clientRequestId = clientRequestId
+                                    }
+                            )
+                            |> andMap (Decode.field "convId" Decode.string)
+                            |> andMap (Decode.field "messageId" Decode.int)
+                            |> andMap (Decode.field "jobId" Decode.string)
+                            |> andMap (optionalField "status" Decode.string "queued")
+                            |> andMap (optionalField "queuePosition" (Decode.nullable Decode.int) Nothing)
+                            |> andMap (optionalField "queueDepth" Decode.int 0)
+                            |> andMap (optionalField "seq" Decode.int 0)
+                            |> andMap (optionalField "clientRequestId" Decode.string "")
+
+                    "snapshot" ->
+                        Decode.succeed
+                            (\convId messageId jobId status queuePosition queueDepth seq content reasoning toolCalls stats errorMessage ->
+                                JobSnapshot
+                                    { convId = convId
+                                    , messageId = messageId
+                                    , jobId = jobId
+                                    , status = status
+                                    , queuePosition = queuePosition
+                                    , queueDepth = queueDepth
+                                    , seq = seq
+                                    , content = content
+                                    , reasoning = reasoning
+                                    , toolCalls = toolCalls
+                                    , stats = stats
+                                    , errorMessage = errorMessage
+                                    }
+                            )
+                            |> andMap (Decode.field "convId" Decode.string)
+                            |> andMap (Decode.field "messageId" Decode.int)
+                            |> andMap (Decode.field "jobId" Decode.string)
+                            |> andMap (optionalField "status" Decode.string "queued")
+                            |> andMap (optionalField "queuePosition" (Decode.nullable Decode.int) Nothing)
+                            |> andMap (optionalField "queueDepth" Decode.int 0)
+                            |> andMap (optionalField "seq" Decode.int 0)
+                            |> andMap (optionalField "content" Decode.string "")
+                            |> andMap (optionalField "reasoning" Decode.string "")
+                            |> andMap (optionalField "toolCalls" (Decode.list toolCallDecoder) [])
+                            |> andMap statsDecoder
+                            |> andMap (optionalField "errorMessage" (Decode.nullable Decode.string) Nothing)
+
+                    "status" ->
+                        Decode.succeed
+                            (\convId status queuePosition queueDepth seq ->
+                                JobStatus
+                                    { convId = convId
+                                    , status = status
+                                    , queuePosition = queuePosition
+                                    , queueDepth = queueDepth
+                                    , seq = seq
+                                    }
+                            )
+                            |> andMap (Decode.field "convId" Decode.string)
+                            |> andMap (optionalField "status" Decode.string "queued")
+                            |> andMap (optionalField "queuePosition" (Decode.nullable Decode.int) Nothing)
+                            |> andMap (optionalField "queueDepth" Decode.int 0)
+                            |> andMap (optionalField "seq" Decode.int 0)
+
+                    "delta" ->
+                        Decode.succeed
+                            (\convId messageId seq content reasoning toolCalls ->
+                                JobDelta
+                                    { convId = convId
+                                    , messageId = messageId
+                                    , seq = seq
+                                    , content = content
+                                    , reasoning = reasoning
+                                    , toolCalls = toolCalls
+                                    }
+                            )
+                            |> andMap (Decode.field "convId" Decode.string)
+                            |> andMap (Decode.field "messageId" Decode.int)
+                            |> andMap (optionalField "seq" Decode.int 0)
+                            |> andMap (optionalField "content" Decode.string "")
+                            |> andMap (optionalField "reasoning" Decode.string "")
+                            |> andMap (optionalField "toolCalls" (Decode.list toolCallDecoder) [])
+
+                    "done" ->
+                        Decode.succeed
+                            (\convId messageId stats finishReason ->
+                                JobDone
+                                    { convId = convId
+                                    , messageId = messageId
+                                    , stats = stats
+                                    , finishReason = finishReason
+                                    }
+                            )
+                            |> andMap (Decode.field "convId" Decode.string)
+                            |> andMap (Decode.field "messageId" Decode.int)
+                            |> andMap statsDecoder
+                            |> andMap (optionalField "finishReason" Decode.string "stop")
+
+                    "cancelled" ->
+                        Decode.succeed
+                            (\convId messageId elapsedMs ->
+                                JobCancelled
+                                    { convId = convId
+                                    , messageId = messageId
+                                    , elapsedMs = elapsedMs
+                                    }
+                            )
+                            |> andMap (Decode.field "convId" Decode.string)
+                            |> andMap (optionalField "messageId" Decode.int 0)
+                            |> andMap (optionalField "elapsedMs" Decode.int 0)
+
+                    "error" ->
+                        Decode.succeed
+                            (\convId messageId message ->
+                                JobError
+                                    { convId = convId
+                                    , messageId = messageId
+                                    , message = message
+                                    }
+                            )
+                            |> andMap (Decode.field "convId" Decode.string)
+                            |> andMap (optionalField "messageId" Decode.int 0)
+                            |> andMap (Decode.field "message" Decode.string)
+
+                    "disconnected" ->
+                        Decode.map (\convId -> JobDisconnected { convId = convId })
+                            (Decode.field "convId" Decode.string)
+
+                    "missing" ->
+                        Decode.map (\convId -> JobMissing { convId = convId })
+                            (Decode.field "convId" Decode.string)
+
+                    _ ->
+                        Decode.fail ("Unknown job event: " ++ kind)
+            )
 
 
 type StreamEvent
@@ -3407,12 +4615,34 @@ encodeToolCall tc =
         ]
 
 
+encodePendingJob : PendingJob -> Encode.Value
+encodePendingJob pj =
+    Encode.object
+        [ ( "jobId", Encode.string pj.jobId )
+        , ( "messageId", Encode.int pj.messageId )
+        , ( "status", Encode.string pj.status )
+        , ( "queuePosition", Maybe.map Encode.int pj.queuePosition |> Maybe.withDefault Encode.null )
+        , ( "queueDepth", Encode.int pj.queueDepth )
+        , ( "seq", Encode.int pj.seq )
+        , ( "clientRequestId", Encode.string pj.clientRequestId )
+        , ( "offline", Encode.bool pj.offline )
+        ]
+
+
 encodeConversation : Conversation -> Encode.Value
 encodeConversation c =
     Encode.object
         [ ( "id", Encode.string c.id )
         , ( "title", Encode.string c.title )
         , ( "messages", Encode.list encodeMessage c.messages )
+        , ( "pendingJob"
+          , case c.pendingJob of
+                Just pj ->
+                    encodePendingJob pj
+
+                Nothing ->
+                    Encode.null
+          )
         ]
 
 

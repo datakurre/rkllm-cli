@@ -1,3 +1,4 @@
+from collections import deque
 from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -24,6 +25,12 @@ from rkllm.chat import prepare_chat_prompt
 from rkllm.chat import prepare_prompt_prefix
 from rkllm.chat import resolve_chat_template
 from rkllm.config import ModelProfile
+from rkllm.jobs import ChatJob
+from rkllm.jobs import ChatJobManager
+from rkllm.jobs import DEFAULT_JOBS_MAX_COUNT
+from rkllm.jobs import DEFAULT_JOBS_TTL_SECONDS
+from rkllm.jobs import DEFAULT_MAX_QUEUED_JOBS
+from rkllm.jobs import JobQueueFullError
 from rkllm.prompt_cache import common_prefix_len
 from rkllm.prompt_cache import compute_model_cache_key
 from rkllm.prompt_cache import DEFAULT_PROMPT_CACHE_MIN_CHARS
@@ -103,6 +110,11 @@ class ServerConfig:
     enable_pyodide_cache: bool = True
     pyodide_cache_dir: str | None = None
     pyodide_max_cache_mb: int = 500
+    jobs_dir: str | None = None
+    jobs_max_count: int = DEFAULT_JOBS_MAX_COUNT
+    jobs_ttl_seconds: int = DEFAULT_JOBS_TTL_SECONDS
+    max_queued_jobs: int = DEFAULT_MAX_QUEUED_JOBS
+    persist_jobs: bool = True
     show_perf: bool = False
     trace_file: str | None = None
     models: dict[str, ModelProfile] | None = None
@@ -135,6 +147,22 @@ class _ActiveGeneration:
     phase: str = "prefill"
     first_token_at: float | None = None
     completion_tokens: int = 0
+
+
+@dataclass
+class _QueueWaiter:
+    waiter_id: str
+    kind: str
+    model: str | None
+    is_async: bool
+    enqueued_at: float
+    event: asyncio.Event
+    granted: bool = False
+    cancelled: bool = False
+
+
+class _ClientDisconnectedWhileQueued(Exception):
+    """Raised when a synchronous HTTP client disconnects before acquiring the NPU slot."""
 
 
 class ChatMessage(BaseModel):
@@ -178,6 +206,8 @@ class ChatCompletionRequest(BaseModel):
     reasoning_effort: str | None = None
     chat_template_kwargs: dict[str, Any] | None = None
     prompt_cache_key: str | None = None
+    background: bool = False
+    client_request_id: str | None = None
 
 
 class CompletionRequest(BaseModel):
@@ -359,6 +389,7 @@ class RKLLMServerEngine:
         rknn_lib: Any = None,
         model_resolver: Any = None,
         prompt_cache_manager: PromptCacheManager | None = None,
+        job_manager: ChatJobManager | None = None,
     ):
         self.config = config
         self._external_model = model is not None
@@ -374,6 +405,13 @@ class RKLLMServerEngine:
             cache_dir=config.prompt_cache_dir,
             max_cache_bytes=max(1, config.prompt_cache_max_mb) * 1024 * 1024,
             min_chars=config.prompt_cache_min_chars,
+        )
+        self.job_manager = job_manager or ChatJobManager(
+            jobs_dir=config.jobs_dir,
+            max_jobs=config.jobs_max_count,
+            ttl_seconds=config.jobs_ttl_seconds,
+            max_queued_jobs=config.max_queued_jobs,
+            persist_to_disk=config.persist_jobs,
         )
 
         if config.models:
@@ -393,12 +431,14 @@ class RKLLMServerEngine:
         self._last_in_memory_prompt: str | None = None
         self._apply_profile_metadata(self.model_profiles[self.active_model_name])
 
-        self._lock = asyncio.Lock()
+        self._slot_holder: _QueueWaiter | None = None
+        self._waiters: deque[_QueueWaiter] = deque()
+        self._queue_version: int = 0
+        self._queue_change_events: set[asyncio.Event] = set()
         self._executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="rkllm-npu"
         )
         self._busy = False
-        self._queued = 0
         self._switching_to: str | None = None
         self._abort_requested = False
         self._stopped_by_seq = False
@@ -492,11 +532,153 @@ class RKLLMServerEngine:
 
     @property
     def busy(self) -> bool:
-        return self._busy or self._switching_to is not None
+        return (
+            self._slot_holder is not None
+            or self._busy
+            or self._switching_to is not None
+        )
 
     @property
     def queued(self) -> int:
-        return self._queued
+        return sum(1 for w in self._waiters if not w.cancelled)
+
+    def _notify_queue_change(self) -> None:
+        self._queue_version += 1
+        for ev in list(self._queue_change_events):
+            ev.set()
+
+    async def wait_for_queue_change(
+        self, last_version: int, *, timeout: float = 2.0
+    ) -> int:
+        if self._queue_version != last_version:
+            return self._queue_version
+        ev = asyncio.Event()
+        self._queue_change_events.add(ev)
+        try:
+            if self._queue_version != last_version:
+                return self._queue_version
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=timeout)
+            except TimeoutError:
+                pass
+            return self._queue_version
+        finally:
+            self._queue_change_events.discard(ev)
+
+    def get_waiter_position(self, waiter_id: str) -> int | None:
+        """Return 0 if currently holding the NPU slot, 1..N if queued, or None."""
+        holder = self._slot_holder
+        if holder is not None and holder.waiter_id == waiter_id:
+            return 0
+        pos = 0
+        for w in self._waiters:
+            if w.cancelled:
+                continue
+            pos += 1
+            if w.waiter_id == waiter_id:
+                return pos
+        return None
+
+    def cancel_queued_waiter(self, waiter_id: str) -> bool:
+        """Remove a queued waiter before it acquires the NPU slot. Returns True if removed."""
+        for w in list(self._waiters):
+            if w.waiter_id == waiter_id and not w.cancelled and not w.granted:
+                w.cancelled = True
+                try:
+                    self._waiters.remove(w)
+                except ValueError:
+                    pass
+                w.event.set()
+                self._notify_queue_change()
+                return True
+        return False
+
+    def is_slot_holder(self, waiter_id: str) -> bool:
+        holder = self._slot_holder
+        return holder is not None and holder.waiter_id == waiter_id
+
+    def get_queue_snapshot(self) -> dict[str, Any]:
+        """Safe, prompt-free queue snapshot exposed on /health."""
+        now = time.perf_counter()
+        active_waiters = [w for w in self._waiters if not w.cancelled]
+        oldest_wait_ms = (
+            round(max(0.0, (now - active_waiters[0].enqueued_at) * 1000.0), 1)
+            if active_waiters
+            else 0.0
+        )
+        holder = self._slot_holder
+        active_gen_payload: dict[str, Any] | None = None
+        with self._stats_lock:
+            ag = self._active_gen
+            if ag is not None:
+                elapsed_ms = max(0.0, (now - ag.started_at) * 1000.0)
+                gen_tps: float | None = None
+                if ag.first_token_at is not None:
+                    gen_ms = max(0.0, (now - ag.first_token_at) * 1000.0)
+                    if ag.completion_tokens >= 2 and gen_ms > 1.0:
+                        gen_tps = (ag.completion_tokens - 1) / (gen_ms / 1000.0)
+                    elif ag.completion_tokens == 1 and gen_ms >= 100.0:
+                        gen_tps = 1.0 / (gen_ms / 1000.0)
+                active_gen_payload = {
+                    "kind": holder.kind if holder is not None else "chat",
+                    "model": ag.model,
+                    "async": holder.is_async if holder is not None else False,
+                    "phase": ag.phase,
+                    "elapsed_ms": round(elapsed_ms, 1),
+                    "prompt_tokens": ag.prompt_tokens,
+                    "prompt_chars": ag.prompt_chars,
+                    "completion_tokens": ag.completion_tokens,
+                    "generate_tokens_per_sec": (
+                        round(gen_tps, 2) if gen_tps is not None else None
+                    ),
+                }
+        if active_gen_payload is None and holder is not None:
+            active_gen_payload = {
+                "kind": holder.kind,
+                "model": self._switching_to or holder.model or self.active_model_name,
+                "async": holder.is_async,
+                "phase": "switching_model" if self._switching_to else holder.kind,
+                "elapsed_ms": round(max(0.0, (now - holder.enqueued_at) * 1000.0), 1),
+                "prompt_tokens": None,
+                "prompt_chars": None,
+                "completion_tokens": 0,
+                "generate_tokens_per_sec": None,
+            }
+
+        async_active, async_queued = self.job_manager.active_counts()
+        return {
+            "busy": self.busy,
+            "depth": len(active_waiters),
+            "oldest_wait_ms": oldest_wait_ms,
+            "async_active": async_active,
+            "async_queued": async_queued,
+            "active": active_gen_payload,
+            "items": [
+                {
+                    "position": idx + 1,
+                    "kind": w.kind,
+                    "model": w.model or self.active_model_name,
+                    "wait_ms": round(max(0.0, (now - w.enqueued_at) * 1000.0), 1),
+                    "async": w.is_async,
+                }
+                for idx, w in enumerate(active_waiters[:16])
+            ],
+        }
+
+    async def shutdown_jobs(self) -> None:
+        tasks = self.job_manager.cancel_all_pending_tasks()
+        if self._slot_holder is not None and self._slot_holder.is_async:
+            self.abort_current()
+        for w in list(self._waiters):
+            if w.is_async and not w.cancelled and not w.granted:
+                w.cancelled = True
+                try:
+                    self._waiters.remove(w)
+                except ValueError:
+                    pass
+                w.event.set()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def get_stats_snapshot(self) -> dict[str, Any]:
         now = time.perf_counter()
@@ -731,7 +913,7 @@ class RKLLMServerEngine:
             raise RuntimeError(
                 "Model switching is unavailable when using an externally injected RKLLM handle."
             )
-        async with self.acquire_slot():
+        async with self.acquire_slot(kind="model_switch", model=model_name):
             await self._ensure_active_model_locked(model_name)
 
     def encode_raw_images(self, raw_images: list[bytes]) -> MultiModalImageBatch:
@@ -754,26 +936,96 @@ class RKLLMServerEngine:
             image_height=first.height,
         )
 
+    def _grant_next_waiter(self) -> None:
+        while self._waiters:
+            nxt = self._waiters.popleft()
+            if nxt.cancelled:
+                continue
+            nxt.granted = True
+            self._slot_holder = nxt
+            nxt.event.set()
+            self._notify_queue_change()
+            return
+        self._slot_holder = None
+        self._notify_queue_change()
+
+    def _release_slot(self, waiter: _QueueWaiter) -> None:
+        if self._slot_holder is waiter:
+            self._busy = False
+            self._grant_next_waiter()
+
     @asynccontextmanager
-    async def acquire_slot(self) -> AsyncIterator[None]:
-        self._queued += 1
-        try:
-            await self._lock.acquire()
-        except BaseException:
-            self._queued -= 1
-            raise
-        self._queued -= 1
+    async def acquire_slot(
+        self,
+        *,
+        kind: str = "request",
+        model: str | None = None,
+        is_async: bool = False,
+        request: Request | None = None,
+        waiter_id: str | None = None,
+    ) -> AsyncIterator[None]:
+        wid = waiter_id or f"slot_{uuid.uuid4().hex[:16]}"
+        waiter = _QueueWaiter(
+            waiter_id=wid,
+            kind=kind,
+            model=model or self.active_model_name,
+            is_async=is_async,
+            enqueued_at=time.perf_counter(),
+            event=asyncio.Event(),
+        )
+        if self._slot_holder is None and not self._waiters:
+            waiter.granted = True
+            waiter.event.set()
+            self._slot_holder = waiter
+            self._notify_queue_change()
+        else:
+            self._waiters.append(waiter)
+            self._notify_queue_change()
+            try:
+                while not waiter.event.is_set():
+                    if request is None:
+                        await waiter.event.wait()
+                    else:
+                        try:
+                            await asyncio.wait_for(waiter.event.wait(), timeout=0.5)
+                        except TimeoutError:
+                            if waiter.granted or waiter.cancelled:
+                                break
+                            if await request.is_disconnected():
+                                if waiter.granted:
+                                    self._release_slot(waiter)
+                                else:
+                                    waiter.cancelled = True
+                                    try:
+                                        self._waiters.remove(waiter)
+                                    except ValueError:
+                                        pass
+                                    self._notify_queue_change()
+                                raise _ClientDisconnectedWhileQueued()
+                if waiter.cancelled and not waiter.granted:
+                    raise asyncio.CancelledError("Queued slot request was cancelled")
+            except BaseException:
+                if waiter.granted:
+                    self._release_slot(waiter)
+                else:
+                    waiter.cancelled = True
+                    try:
+                        self._waiters.remove(waiter)
+                    except ValueError:
+                        pass
+                    self._notify_queue_change()
+                raise
+
         self._busy = True
         try:
             yield
         finally:
-            self._busy = False
-            self._lock.release()
+            self._release_slot(waiter)
 
     async def clear_kv_cache(self, keep_system_prompt: bool = False) -> None:
         if self.model is None:
             return
-        async with self.acquire_slot():
+        async with self.acquire_slot(kind="kv_cache_clear"):
             loop = asyncio.get_running_loop()
 
             def _do_clear() -> None:
@@ -812,7 +1064,7 @@ class RKLLMServerEngine:
         pinned: bool = True,
     ) -> tuple[PromptCacheEntry, GenerationStats]:
         """Prefill a prompt prefix and save it into the managed disk prompt cache."""
-        async with self.acquire_slot():
+        async with self.acquire_slot(kind="prompt_cache_save", model=model_name):
             await self._ensure_active_model_locked(model_name)
             assert self.model is not None
             eff_thinking = (
@@ -1799,6 +2051,7 @@ def create_app(
         try:
             yield
         finally:
+            await engine.shutdown_jobs()
             engine.stop()
 
     app = FastAPI(
@@ -1924,6 +2177,8 @@ def create_app(
             "switching_to": engine.switching_to,
             "busy": engine.busy,
             "queued": engine.queued,
+            "queue": engine.get_queue_snapshot(),
+            "async_jobs": True,
             "max_context_len": engine.config.max_context_len,
             "chat_template": engine.chat_template,
             "prefix_cache": engine.config.prefix_cache,
@@ -2136,8 +2391,20 @@ def create_app(
             headers={"Cache-Control": cache_control},
         )
 
-    @app.post("/v1/chat/completions", dependencies=[Depends(verify_auth)])
-    async def chat_completions(req: ChatCompletionRequest, request: Request):
+    def _validate_chat_request(
+        req: ChatCompletionRequest,
+    ) -> (
+        tuple[
+            str,
+            list[dict[str, Any]],
+            list[bytes],
+            int,
+            list[str],
+            bool,
+            float | None,
+        ]
+        | JSONResponse
+    ):
         try:
             target_model = engine.resolve_requested_model(req.model)
         except KeyError as exc:
@@ -2182,16 +2449,547 @@ def create_app(
         )
         stop_sequences = _normalize_stop(req.stop)
         parse_tools = bool(req.tools) and req.tool_choice != "none"
-        completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
-        created = int(time.time())
-        model_id = target_model
-        include_usage = bool(req.stream_options and req.stream_options.include_usage)
-
         eff_repeat_penalty = (
             req.repeat_penalty
             if req.repeat_penalty is not None
             else req.repetition_penalty
         )
+        return (
+            target_model,
+            raw_messages,
+            raw_images,
+            max_new_tokens,
+            stop_sequences,
+            parse_tools,
+            eff_repeat_penalty,
+        )
+
+    def _job_public_payload(job: ChatJob) -> dict[str, Any]:
+        pos = None if job.is_terminal else engine.get_waiter_position(job.job_id)
+        return job.to_public_dict(
+            queue_position=pos,
+            queue_depth=engine.queued,
+        )
+
+    async def _run_chat_job(
+        job: ChatJob,
+        req: ChatCompletionRequest,
+        *,
+        target_model: str,
+        raw_messages: list[dict[str, Any]],
+        raw_images: list[bytes],
+        max_new_tokens: int,
+        stop_sequences: list[str],
+        parse_tools: bool,
+        eff_repeat_penalty: float | None,
+    ) -> None:
+        req_log = _RequestLogContext(
+            request_id=job.job_id,
+            endpoint="/v1/chat/jobs",
+            model=target_model,
+            stream=True,
+            messages_count=len(raw_messages),
+            tool_names=_extract_tool_names(req.tools),
+            image_count=len(raw_images),
+            client_overrides=_client_sampling_overrides(req),
+            trace_file=engine.config.trace_file,
+        )
+        try:
+            if job._cancel_requested:
+                engine.job_manager.finish_cancelled(job)
+                return
+
+            async with engine.acquire_slot(
+                kind="chat",
+                model=target_model,
+                is_async=True,
+                waiter_id=job.job_id,
+            ):
+                if job._cancel_requested:
+                    engine.job_manager.finish_cancelled(job)
+                    return
+
+                if target_model != engine.active_model_name or engine.model is None:
+                    engine.job_manager.publish_status(
+                        job,
+                        "switching_model",
+                        queue_position=0,
+                        queue_depth=engine.queued,
+                    )
+                    try:
+                        await engine._ensure_active_model_locked(target_model)
+                    except Exception as exc:
+                        logger.exception(
+                            "Async job %s failed switching to model '%s'",
+                            job.job_id,
+                            target_model,
+                        )
+                        err_msg = f"Failed to load model '{target_model}': {exc}"
+                        req_log.on_finish(
+                            GenerationStats(error=str(exc)),
+                            error_code=500,
+                            error_message=err_msg,
+                        )
+                        engine.job_manager.finish_failed(
+                            job,
+                            message=err_msg,
+                            error_type="server_error",
+                            code=500,
+                        )
+                        return
+
+                if job._cancel_requested:
+                    engine.job_manager.finish_cancelled(job)
+                    return
+
+                enable_thinking = _resolve_enable_thinking(
+                    req, engine.config.enable_thinking
+                )
+                prepared = prepare_chat_prompt(
+                    raw_messages,
+                    template=engine.chat_template,
+                    model_name=engine._model_hint,
+                    enable_thinking=enable_thinking,
+                    tools=req.tools,
+                    tool_choice=req.tool_choice,
+                    response_format=req.response_format,
+                    hf_tokenizer=engine.hf_tokenizer,
+                )
+                # Release message list early to avoid retaining large prompts in RAM.
+                raw_messages = []
+                if prepared.images and not isinstance(prepared.prompt_or_tokens, str):
+                    err_msg = (
+                        "Multimodal image input requires a string chat template "
+                        "(chatml, gemma4, or runtime)."
+                    )
+                    engine.job_manager.finish_failed(
+                        job,
+                        message=err_msg,
+                        error_type="invalid_request_error",
+                        code=400,
+                    )
+                    return
+
+                sampling_params = _build_sampling_params(
+                    engine.config,
+                    temperature=req.temperature,
+                    top_p=req.top_p,
+                    top_k=req.top_k,
+                    repeat_penalty=eff_repeat_penalty,
+                    frequency_penalty=req.frequency_penalty,
+                    presence_penalty=req.presence_penalty,
+                )
+                parser = OutputStreamParser(
+                    prefilled_thinking=prepared.prefilled_thinking,
+                    parse_tools=parse_tools,
+                    stop_sequences=stop_sequences,
+                )
+                req_log.on_start(
+                    prompt_or_tokens=prepared.prompt_or_tokens,
+                    chat_template=engine.chat_template,
+                    enable_thinking=enable_thinking,
+                    checkpoint_on=(
+                        bool(engine._checkpoint_params()) and not bool(raw_images)
+                    ),
+                    sampling_params=sampling_params,
+                    max_new_tokens=max_new_tokens,
+                )
+                engine.job_manager.publish_status(
+                    job,
+                    "vision" if raw_images else "prefill",
+                    queue_position=0,
+                    queue_depth=engine.queued,
+                )
+                queue, future = engine._start_generation(
+                    prompt_or_tokens=prepared.prompt_or_tokens,
+                    role=prepared.role,
+                    enable_thinking=enable_thinking,
+                    max_new_tokens=max_new_tokens,
+                    sampling_params=sampling_params,
+                    system_prompt=prepared.system_prompt,
+                    runtime_tools_json=prepared.runtime_tools_json,
+                    raw_images=raw_images or None,
+                    prompt_cache_key=req.prompt_cache_key,
+                )
+                # Drop decoded image buffers once passed to worker thread.
+                raw_images = []
+                stats = GenerationStats()
+                tool_index = 0
+                aborted_sent = False
+
+                try:
+                    while True:
+                        if job._cancel_requested and not aborted_sent:
+                            aborted_sent = True
+                            engine.abort_current()
+                        try:
+                            kind, payload = await asyncio.wait_for(
+                                queue.get(), timeout=0.25
+                            )
+                        except TimeoutError:
+                            continue
+                        if kind == "text":
+                            req_log.on_raw_chunk(payload)
+                            delta = parser.feed(payload)
+                            delta_tools: list[dict[str, Any]] = []
+                            for tc in delta.tool_calls:
+                                if not req.parallel_tool_calls and tool_index >= 1:
+                                    continue
+                                delta_tools.append(tc.to_openai_dict(index=tool_index))
+                                tool_index += 1
+                            engine.job_manager.append_delta(
+                                job,
+                                content=delta.content,
+                                reasoning_content=delta.reasoning_content,
+                                tool_calls=delta_tools or None,
+                            )
+                            if delta.stopped:
+                                stats.stopped_by_seq = True
+                                engine.abort_current(stopped_by_seq=True)
+                        elif kind == "error":
+                            stats.error = str(payload)
+                        elif kind == "done":
+                            stopped_flag = stats.stopped_by_seq
+                            prev_err = stats.error
+                            stats = payload
+                            stats.stopped_by_seq = stopped_flag
+                            if prev_err and not stats.error:
+                                stats.error = prev_err
+                            break
+                except BaseException:
+                    engine.abort_current()
+                    raise
+                finally:
+                    # Always wait for the NPU worker thread to exit before releasing the slot.
+                    try:
+                        final_stats = await asyncio.shield(future)
+                        if not stats.prompt_tokens and final_stats.prompt_tokens:
+                            stats = final_stats
+                    except BaseException:
+                        pass
+
+                if job._cancel_requested and not stats.stopped_by_seq:
+                    req_log.on_finish(stats, parser=parser, aborted=True)
+                    engine.job_manager.finish_cancelled(
+                        job, usage=_usage_payload(stats)
+                    )
+                    return
+
+                if stats.error and not stats.stopped_by_seq:
+                    _err_status, err_msg, err_type, err_code = (
+                        _classify_generation_error(
+                            stats,
+                            prepared.prompt_or_tokens,
+                            engine.config.max_context_len,
+                        )
+                    )
+                    req_log.on_finish(
+                        stats,
+                        parser=parser,
+                        error_code=err_code,
+                        error_message=err_msg,
+                    )
+                    engine.job_manager.finish_failed(
+                        job,
+                        message=err_msg,
+                        error_type=err_type,
+                        code=err_code,
+                    )
+                    return
+
+                tail = parser.finish()
+                tail_tools: list[dict[str, Any]] = []
+                for tc in tail.tool_calls:
+                    if not req.parallel_tool_calls and tool_index >= 1:
+                        continue
+                    tail_tools.append(tc.to_openai_dict(index=tool_index))
+                    tool_index += 1
+                engine.job_manager.append_delta(
+                    job,
+                    content=tail.content,
+                    reasoning_content=tail.reasoning_content,
+                    tool_calls=tail_tools or None,
+                )
+                if tail.stopped:
+                    stats.stopped_by_seq = True
+
+                reason = _finish_reason(
+                    stats, max_new_tokens, has_tool_calls=(tool_index > 0)
+                )
+                req_log.on_finish(stats, finish_reason=reason, parser=parser)
+                engine.job_manager.finish_completed(
+                    job,
+                    finish_reason=reason,
+                    usage=_usage_payload(stats),
+                )
+        except asyncio.CancelledError:
+            if not job.is_terminal:
+                engine.job_manager.finish_cancelled(job)
+        except Exception as exc:
+            logger.exception("Unhandled error in async chat job %s", job.job_id)
+            if not job.is_terminal:
+                engine.job_manager.finish_failed(
+                    job,
+                    message=str(exc) or "Internal error executing async chat job",
+                    error_type="server_error",
+                    code=500,
+                )
+
+    async def _submit_chat_job(req: ChatCompletionRequest) -> JSONResponse:
+        validated = _validate_chat_request(req)
+        if isinstance(validated, JSONResponse):
+            return validated
+        (
+            target_model,
+            raw_messages,
+            raw_images,
+            max_new_tokens,
+            stop_sequences,
+            parse_tools,
+            eff_repeat_penalty,
+        ) = validated
+        try:
+            job, created_new = engine.job_manager.create_job(
+                model=target_model,
+                client_request_id=req.client_request_id,
+                has_images=bool(raw_images),
+            )
+        except JobQueueFullError as exc:
+            return _openai_error(
+                429, str(exc), error_type="rate_limit_error", code="queue_full"
+            )
+
+        if created_new:
+            job._task = asyncio.create_task(
+                _run_chat_job(
+                    job,
+                    req,
+                    target_model=target_model,
+                    raw_messages=raw_messages,
+                    raw_images=raw_images,
+                    max_new_tokens=max_new_tokens,
+                    stop_sequences=stop_sequences,
+                    parse_tools=parse_tools,
+                    eff_repeat_penalty=eff_repeat_penalty,
+                ),
+                name=f"rkllm-{job.job_id}",
+            )
+            # Let the task enter acquire_slot() so queue_position reflects its FIFO slot immediately.
+            await asyncio.sleep(0)
+
+        payload = _job_public_payload(job)
+        status_code = 200 if (not created_new and job.is_terminal) else 202
+        return JSONResponse(
+            status_code=status_code,
+            content=payload,
+            headers={"Location": f"/v1/chat/jobs/{job.job_id}"},
+        )
+
+    @app.post(
+        "/v1/chat/jobs",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def create_chat_job(req: ChatCompletionRequest):
+        return await _submit_chat_job(req)
+
+    @app.get(
+        "/v1/chat/jobs",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def list_chat_jobs(limit: int = 50):
+        jobs = engine.job_manager.list_jobs(limit=limit)
+        depth = engine.queued
+        return {
+            "object": "list",
+            "queue": engine.get_queue_snapshot(),
+            "data": [
+                j.to_summary_dict(
+                    queue_position=(
+                        None if j.is_terminal else engine.get_waiter_position(j.job_id)
+                    ),
+                    queue_depth=depth,
+                )
+                for j in jobs
+            ],
+        }
+
+    @app.get(
+        "/v1/chat/jobs/{job_id}",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def get_chat_job(job_id: str):
+        job = engine.job_manager.get(job_id)
+        if job is None:
+            return _openai_error(404, f"Job '{job_id}' not found")
+        return _job_public_payload(job)
+
+    @app.get(
+        "/v1/chat/jobs/{job_id}/events",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def stream_chat_job_events(
+        job_id: str,
+        request: Request,
+        after: int = 0,
+        last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    ):
+        job = engine.job_manager.get(job_id)
+        if job is None:
+            return _openai_error(404, f"Job '{job_id}' not found")
+
+        eff_after = max(0, int(after))
+        if eff_after == 0 and last_event_id:
+            try:
+                eff_after = max(0, int(last_event_id.strip()))
+            except ValueError:
+                eff_after = 0
+
+        # Subscribe BEFORE planning replay so no deltas can slip between snapshot and stream.
+        sub_q = engine.job_manager.subscribe(job)
+        needs_snapshot, replay_events = engine.job_manager.get_replay_plan(
+            job, eff_after
+        )
+
+        async def job_event_stream() -> AsyncIterator[str]:
+            last_sent_seq = eff_after
+            last_q_pos = engine.get_waiter_position(job.job_id)
+            last_q_depth = engine.queued
+            try:
+                if needs_snapshot:
+                    snap = _job_public_payload(job)
+                    last_sent_seq = max(last_sent_seq, int(snap["seq"]))
+                    yield _sse_line({"type": "snapshot", "job": snap})
+                    if job.is_terminal:
+                        yield "data: [DONE]\n\n"
+                        return
+                else:
+                    for ev in replay_events:
+                        ev_seq = int(ev.get("seq") or 0)
+                        if ev_seq > last_sent_seq:
+                            last_sent_seq = ev_seq
+                            yield _sse_line(ev)
+                    if job.status == "queued":
+                        yield _sse_line(
+                            {
+                                "type": "status",
+                                "job_id": job.job_id,
+                                "status": job.status,
+                                "queue_position": last_q_pos,
+                                "queue_depth": last_q_depth,
+                                "seq": job.seq,
+                                "elapsed_ms": job.elapsed_ms(),
+                            }
+                        )
+
+                while True:
+                    if await request.is_disconnected():
+                        # Detach cleanly without aborting the background job!
+                        return
+                    try:
+                        ev = await asyncio.wait_for(sub_q.get(), timeout=0.5)
+                    except TimeoutError:
+                        if await request.is_disconnected():
+                            return
+                        if job.is_terminal:
+                            snap = _job_public_payload(job)
+                            yield _sse_line({"type": "snapshot", "job": snap})
+                            yield "data: [DONE]\n\n"
+                            return
+                        cur_pos = engine.get_waiter_position(job.job_id)
+                        cur_depth = engine.queued
+                        if job.status == "queued" and (
+                            cur_pos != last_q_pos or cur_depth != last_q_depth
+                        ):
+                            last_q_pos = cur_pos
+                            last_q_depth = cur_depth
+                            yield _sse_line(
+                                {
+                                    "type": "status",
+                                    "job_id": job.job_id,
+                                    "status": job.status,
+                                    "queue_position": cur_pos,
+                                    "queue_depth": cur_depth,
+                                    "seq": job.seq,
+                                    "elapsed_ms": job.elapsed_ms(),
+                                }
+                            )
+                        continue
+
+                    ev_type = ev.get("type")
+                    ev_seq = int(ev.get("seq") or 0)
+                    if ev_type == "delta" and ev_seq <= last_sent_seq:
+                        continue
+                    if ev_seq > last_sent_seq:
+                        last_sent_seq = ev_seq
+                    yield _sse_line(ev)
+                    if ev_type in ("done", "error", "cancelled"):
+                        yield "data: [DONE]\n\n"
+                        return
+            finally:
+                engine.job_manager.unsubscribe(job, sub_q)
+
+        return StreamingResponse(
+            job_event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.post(
+        "/v1/chat/jobs/{job_id}/cancel",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def cancel_chat_job(job_id: str):
+        job = engine.job_manager.get(job_id)
+        if job is None:
+            return _openai_error(404, f"Job '{job_id}' not found")
+        if job.is_terminal:
+            return _job_public_payload(job)
+        job._cancel_requested = True
+        if engine.cancel_queued_waiter(job.job_id):
+            engine.job_manager.finish_cancelled(job)
+        elif engine.is_slot_holder(job.job_id):
+            engine.abort_current()
+        return _job_public_payload(job)
+
+    @app.delete(
+        "/v1/chat/jobs/{job_id}",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def delete_chat_job(job_id: str):
+        try:
+            removed = engine.job_manager.delete(job_id)
+        except ValueError as exc:
+            return _openai_error(409, str(exc))
+        if not removed:
+            return _openai_error(404, f"Job '{job_id}' not found")
+        return {"status": "deleted", "job_id": job_id}
+
+    @app.post("/v1/chat/completions", dependencies=[Depends(verify_auth)])
+    async def chat_completions(req: ChatCompletionRequest, request: Request):
+        if req.background:
+            return await _submit_chat_job(req)
+
+        validated = _validate_chat_request(req)
+        if isinstance(validated, JSONResponse):
+            return validated
+        (
+            target_model,
+            raw_messages,
+            raw_images,
+            max_new_tokens,
+            stop_sequences,
+            parse_tools,
+            eff_repeat_penalty,
+        ) = validated
+
+        completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+        created = int(time.time())
+        model_id = target_model
+        include_usage = bool(req.stream_options and req.stream_options.include_usage)
         req_log = _RequestLogContext(
             request_id=completion_id,
             endpoint="/v1/chat/completions",
@@ -2229,7 +3027,17 @@ def create_app(
                 await stack.aclose()
 
             try:
-                await stack.enter_async_context(engine.acquire_slot())
+                try:
+                    await stack.enter_async_context(
+                        engine.acquire_slot(
+                            kind="chat",
+                            model=target_model,
+                            request=request,
+                        )
+                    )
+                except _ClientDisconnectedWhileQueued:
+                    await _cleanup_stream()
+                    return JSONResponse(status_code=499, content={})
                 try:
                     await engine._ensure_active_model_locked(target_model)
                 except Exception as exc:
@@ -2587,165 +3395,178 @@ def create_app(
             )
 
         # Non-streaming chat completion
-        async with engine.acquire_slot():
-            try:
-                await engine._ensure_active_model_locked(target_model)
-            except Exception as exc:
-                logger.exception("Failed to switch to model '%s'", target_model)
-                req_log.on_finish(
-                    GenerationStats(error=str(exc)),
-                    error_code=500,
-                    error_message=f"Failed to load model '{target_model}': {exc}",
-                )
-                return _openai_error(
-                    500, f"Failed to load model '{target_model}': {exc}"
-                )
-            enable_thinking = _resolve_enable_thinking(
-                req, engine.config.enable_thinking
-            )
-            prepared = prepare_chat_prompt(
-                raw_messages,
-                template=engine.chat_template,
-                model_name=engine._model_hint,
-                enable_thinking=enable_thinking,
-                tools=req.tools,
-                tool_choice=req.tool_choice,
-                response_format=req.response_format,
-                hf_tokenizer=engine.hf_tokenizer,
-            )
-            if prepared.images and not isinstance(prepared.prompt_or_tokens, str):
-                return _openai_error(
-                    400,
-                    "Multimodal image input requires a string chat template (chatml, gemma4, or runtime).",
-                )
-            sampling_params = _build_sampling_params(
-                engine.config,
-                temperature=req.temperature,
-                top_p=req.top_p,
-                top_k=req.top_k,
-                repeat_penalty=eff_repeat_penalty,
-                frequency_penalty=req.frequency_penalty,
-                presence_penalty=req.presence_penalty,
-            )
-            parser = OutputStreamParser(
-                prefilled_thinking=prepared.prefilled_thinking,
-                parse_tools=parse_tools,
-                stop_sequences=stop_sequences,
-            )
-            req_log.on_start(
-                prompt_or_tokens=prepared.prompt_or_tokens,
-                chat_template=engine.chat_template,
-                enable_thinking=enable_thinking,
-                checkpoint_on=(
-                    bool(engine._checkpoint_params()) and not bool(raw_images)
-                ),
-                sampling_params=sampling_params,
-                max_new_tokens=max_new_tokens,
-            )
-            queue, future = engine._start_generation(
-                prompt_or_tokens=prepared.prompt_or_tokens,
-                role=prepared.role,
-                enable_thinking=enable_thinking,
-                max_new_tokens=max_new_tokens,
-                sampling_params=sampling_params,
-                system_prompt=prepared.system_prompt,
-                runtime_tools_json=prepared.runtime_tools_json,
-                raw_images=raw_images or None,
-                prompt_cache_key=req.prompt_cache_key,
-            )
-            stats = GenerationStats()
-            disconnected = False
-            try:
-                while True:
-                    try:
-                        kind, payload = await asyncio.wait_for(queue.get(), timeout=0.5)
-                    except TimeoutError:
-                        if await request.is_disconnected():
-                            disconnected = True
-                            engine.abort_current()
-                            break
-                        continue
-                    if kind == "text":
-                        req_log.on_raw_chunk(payload)
-                        delta = parser.feed(payload)
-                        if delta.stopped:
-                            stats.stopped_by_seq = True
-                            engine.abort_current(stopped_by_seq=True)
-                    elif kind == "error":
-                        stats.error = str(payload)
-                    elif kind == "done":
-                        stopped_flag = stats.stopped_by_seq
-                        prev_err = stats.error
-                        stats = payload
-                        stats.stopped_by_seq = stopped_flag
-                        if prev_err and not stats.error:
-                            stats.error = prev_err
-                        break
-            finally:
+        try:
+            async with engine.acquire_slot(
+                kind="chat",
+                model=target_model,
+                request=request,
+            ):
                 try:
-                    await asyncio.shield(future)
-                except BaseException:
-                    pass
+                    await engine._ensure_active_model_locked(target_model)
+                except Exception as exc:
+                    logger.exception("Failed to switch to model '%s'", target_model)
+                    req_log.on_finish(
+                        GenerationStats(error=str(exc)),
+                        error_code=500,
+                        error_message=f"Failed to load model '{target_model}': {exc}",
+                    )
+                    return _openai_error(
+                        500, f"Failed to load model '{target_model}': {exc}"
+                    )
+                enable_thinking = _resolve_enable_thinking(
+                    req, engine.config.enable_thinking
+                )
+                prepared = prepare_chat_prompt(
+                    raw_messages,
+                    template=engine.chat_template,
+                    model_name=engine._model_hint,
+                    enable_thinking=enable_thinking,
+                    tools=req.tools,
+                    tool_choice=req.tool_choice,
+                    response_format=req.response_format,
+                    hf_tokenizer=engine.hf_tokenizer,
+                )
+                if prepared.images and not isinstance(prepared.prompt_or_tokens, str):
+                    return _openai_error(
+                        400,
+                        "Multimodal image input requires a string chat template (chatml, gemma4, or runtime).",
+                    )
+                sampling_params = _build_sampling_params(
+                    engine.config,
+                    temperature=req.temperature,
+                    top_p=req.top_p,
+                    top_k=req.top_k,
+                    repeat_penalty=eff_repeat_penalty,
+                    frequency_penalty=req.frequency_penalty,
+                    presence_penalty=req.presence_penalty,
+                )
+                parser = OutputStreamParser(
+                    prefilled_thinking=prepared.prefilled_thinking,
+                    parse_tools=parse_tools,
+                    stop_sequences=stop_sequences,
+                )
+                req_log.on_start(
+                    prompt_or_tokens=prepared.prompt_or_tokens,
+                    chat_template=engine.chat_template,
+                    enable_thinking=enable_thinking,
+                    checkpoint_on=(
+                        bool(engine._checkpoint_params()) and not bool(raw_images)
+                    ),
+                    sampling_params=sampling_params,
+                    max_new_tokens=max_new_tokens,
+                )
+                queue, future = engine._start_generation(
+                    prompt_or_tokens=prepared.prompt_or_tokens,
+                    role=prepared.role,
+                    enable_thinking=enable_thinking,
+                    max_new_tokens=max_new_tokens,
+                    sampling_params=sampling_params,
+                    system_prompt=prepared.system_prompt,
+                    runtime_tools_json=prepared.runtime_tools_json,
+                    raw_images=raw_images or None,
+                    prompt_cache_key=req.prompt_cache_key,
+                )
+                stats = GenerationStats()
+                disconnected = False
+                try:
+                    while True:
+                        try:
+                            kind, payload = await asyncio.wait_for(
+                                queue.get(), timeout=0.5
+                            )
+                        except TimeoutError:
+                            if await request.is_disconnected():
+                                disconnected = True
+                                engine.abort_current()
+                                break
+                            continue
+                        if kind == "text":
+                            req_log.on_raw_chunk(payload)
+                            delta = parser.feed(payload)
+                            if delta.stopped:
+                                stats.stopped_by_seq = True
+                                engine.abort_current(stopped_by_seq=True)
+                        elif kind == "error":
+                            stats.error = str(payload)
+                        elif kind == "done":
+                            stopped_flag = stats.stopped_by_seq
+                            prev_err = stats.error
+                            stats = payload
+                            stats.stopped_by_seq = stopped_flag
+                            if prev_err and not stats.error:
+                                stats.error = prev_err
+                            break
+                finally:
+                    try:
+                        await asyncio.shield(future)
+                    except BaseException:
+                        pass
 
-            if stats.error and not stats.stopped_by_seq:
-                err_status, err_msg, err_type, err_code = _classify_generation_error(
-                    stats,
-                    prepared.prompt_or_tokens,
-                    engine.config.max_context_len,
+                if stats.error and not stats.stopped_by_seq:
+                    err_status, err_msg, err_type, err_code = (
+                        _classify_generation_error(
+                            stats,
+                            prepared.prompt_or_tokens,
+                            engine.config.max_context_len,
+                        )
+                    )
+                    req_log.on_finish(
+                        stats,
+                        parser=parser,
+                        error_code=err_code,
+                        error_message=err_msg,
+                    )
+                    return _openai_error(
+                        err_status, err_msg, error_type=err_type, code=err_code
+                    )
+
+                tail = parser.finish()
+                if tail.stopped:
+                    stats.stopped_by_seq = True
+
+                tool_calls = parser.tool_calls
+                if not req.parallel_tool_calls and len(tool_calls) > 1:
+                    tool_calls = tool_calls[:1]
+
+                content_text = parser.content_text
+                reasoning_text = parser.reasoning_text
+                message: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": (
+                        None if (tool_calls and not content_text) else content_text
+                    ),
+                }
+                if reasoning_text:
+                    message["reasoning_content"] = reasoning_text
+                if tool_calls:
+                    message["tool_calls"] = [tc.to_openai_dict() for tc in tool_calls]
+
+                reason = _finish_reason(
+                    stats, max_new_tokens, has_tool_calls=bool(tool_calls)
                 )
                 req_log.on_finish(
                     stats,
+                    finish_reason=reason,
                     parser=parser,
-                    error_code=err_code,
-                    error_message=err_msg,
+                    aborted=disconnected,
                 )
-                return _openai_error(
-                    err_status, err_msg, error_type=err_type, code=err_code
-                )
-
-            tail = parser.finish()
-            if tail.stopped:
-                stats.stopped_by_seq = True
-
-            tool_calls = parser.tool_calls
-            if not req.parallel_tool_calls and len(tool_calls) > 1:
-                tool_calls = tool_calls[:1]
-
-            content_text = parser.content_text
-            reasoning_text = parser.reasoning_text
-            message: dict[str, Any] = {
-                "role": "assistant",
-                "content": None if (tool_calls and not content_text) else content_text,
-            }
-            if reasoning_text:
-                message["reasoning_content"] = reasoning_text
-            if tool_calls:
-                message["tool_calls"] = [tc.to_openai_dict() for tc in tool_calls]
-
-            reason = _finish_reason(
-                stats, max_new_tokens, has_tool_calls=bool(tool_calls)
-            )
-            req_log.on_finish(
-                stats,
-                finish_reason=reason,
-                parser=parser,
-                aborted=disconnected,
-            )
-            return {
-                "id": completion_id,
-                "object": "chat.completion",
-                "created": created,
-                "model": model_id,
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": message,
-                        "logprobs": None,
-                        "finish_reason": reason,
-                    }
-                ],
-                "usage": _usage_payload(stats),
-            }
+                return {
+                    "id": completion_id,
+                    "object": "chat.completion",
+                    "created": created,
+                    "model": model_id,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": message,
+                            "logprobs": None,
+                            "finish_reason": reason,
+                        }
+                    ],
+                    "usage": _usage_payload(stats),
+                }
+        except _ClientDisconnectedWhileQueued:
+            return JSONResponse(status_code=499, content={})
 
     @app.post("/v1/completions", dependencies=[Depends(verify_auth)])
     async def text_completions(req: CompletionRequest, request: Request):
@@ -2806,7 +3627,17 @@ def create_app(
                 await stack.aclose()
 
             try:
-                await stack.enter_async_context(engine.acquire_slot())
+                try:
+                    await stack.enter_async_context(
+                        engine.acquire_slot(
+                            kind="completion",
+                            model=target_model,
+                            request=request,
+                        )
+                    )
+                except _ClientDisconnectedWhileQueued:
+                    await _cleanup_cmpl_stream()
+                    return JSONResponse(status_code=499, content={})
                 try:
                     await engine._ensure_active_model_locked(target_model)
                 except Exception as exc:
@@ -3111,124 +3942,135 @@ def create_app(
                 },
             )
 
-        async with engine.acquire_slot():
-            try:
-                await engine._ensure_active_model_locked(target_model)
-            except Exception as exc:
-                logger.exception("Failed to switch to model '%s'", target_model)
-                req_log.on_finish(
-                    GenerationStats(error=str(exc)),
-                    error_code=500,
-                    error_message=f"Failed to load model '{target_model}': {exc}",
-                )
-                return _openai_error(
-                    500, f"Failed to load model '{target_model}': {exc}"
-                )
-            sampling_params = _build_sampling_params(
-                engine.config,
-                temperature=req.temperature,
-                top_p=req.top_p,
-                top_k=req.top_k,
-                repeat_penalty=eff_repeat_penalty,
-                frequency_penalty=req.frequency_penalty,
-                presence_penalty=req.presence_penalty,
-            )
-            parser = OutputStreamParser(
-                prefilled_thinking=False,
-                parse_tools=False,
-                stop_sequences=stop_sequences,
-            )
-            req_log.on_start(
-                prompt_or_tokens=prompt_text,
-                chat_template="raw",
-                enable_thinking=False,
-                checkpoint_on=bool(engine._checkpoint_params()),
-                sampling_params=sampling_params,
-                max_new_tokens=max_new_tokens,
-            )
-            queue, future = engine._start_generation(
-                prompt_or_tokens=prompt_text,
-                role="user",
-                enable_thinking=False,
-                max_new_tokens=max_new_tokens,
-                sampling_params=sampling_params,
-                prompt_cache_key=req.prompt_cache_key,
-            )
-            stats = GenerationStats()
-            disconnected = False
-            try:
-                while True:
-                    try:
-                        kind, payload = await asyncio.wait_for(queue.get(), timeout=0.5)
-                    except TimeoutError:
-                        if await request.is_disconnected():
-                            disconnected = True
-                            engine.abort_current()
-                            break
-                        continue
-                    if kind == "text":
-                        req_log.on_raw_chunk(payload)
-                        delta = parser.feed(payload)
-                        if delta.stopped:
-                            stats.stopped_by_seq = True
-                            engine.abort_current(stopped_by_seq=True)
-                    elif kind == "error":
-                        stats.error = str(payload)
-                    elif kind == "done":
-                        stopped_flag = stats.stopped_by_seq
-                        prev_err = stats.error
-                        stats = payload
-                        stats.stopped_by_seq = stopped_flag
-                        if prev_err and not stats.error:
-                            stats.error = prev_err
-                        break
-            finally:
+        try:
+            async with engine.acquire_slot(
+                kind="completion",
+                model=target_model,
+                request=request,
+            ):
                 try:
-                    await asyncio.shield(future)
-                except BaseException:
-                    pass
-
-            if stats.error and not stats.stopped_by_seq:
-                err_status, err_msg, err_type, err_code = _classify_generation_error(
-                    stats,
-                    prompt_text,
-                    engine.config.max_context_len,
+                    await engine._ensure_active_model_locked(target_model)
+                except Exception as exc:
+                    logger.exception("Failed to switch to model '%s'", target_model)
+                    req_log.on_finish(
+                        GenerationStats(error=str(exc)),
+                        error_code=500,
+                        error_message=f"Failed to load model '{target_model}': {exc}",
+                    )
+                    return _openai_error(
+                        500, f"Failed to load model '{target_model}': {exc}"
+                    )
+                sampling_params = _build_sampling_params(
+                    engine.config,
+                    temperature=req.temperature,
+                    top_p=req.top_p,
+                    top_k=req.top_k,
+                    repeat_penalty=eff_repeat_penalty,
+                    frequency_penalty=req.frequency_penalty,
+                    presence_penalty=req.presence_penalty,
                 )
+                parser = OutputStreamParser(
+                    prefilled_thinking=False,
+                    parse_tools=False,
+                    stop_sequences=stop_sequences,
+                )
+                req_log.on_start(
+                    prompt_or_tokens=prompt_text,
+                    chat_template="raw",
+                    enable_thinking=False,
+                    checkpoint_on=bool(engine._checkpoint_params()),
+                    sampling_params=sampling_params,
+                    max_new_tokens=max_new_tokens,
+                )
+                queue, future = engine._start_generation(
+                    prompt_or_tokens=prompt_text,
+                    role="user",
+                    enable_thinking=False,
+                    max_new_tokens=max_new_tokens,
+                    sampling_params=sampling_params,
+                    prompt_cache_key=req.prompt_cache_key,
+                )
+                stats = GenerationStats()
+                disconnected = False
+                try:
+                    while True:
+                        try:
+                            kind, payload = await asyncio.wait_for(
+                                queue.get(), timeout=0.5
+                            )
+                        except TimeoutError:
+                            if await request.is_disconnected():
+                                disconnected = True
+                                engine.abort_current()
+                                break
+                            continue
+                        if kind == "text":
+                            req_log.on_raw_chunk(payload)
+                            delta = parser.feed(payload)
+                            if delta.stopped:
+                                stats.stopped_by_seq = True
+                                engine.abort_current(stopped_by_seq=True)
+                        elif kind == "error":
+                            stats.error = str(payload)
+                        elif kind == "done":
+                            stopped_flag = stats.stopped_by_seq
+                            prev_err = stats.error
+                            stats = payload
+                            stats.stopped_by_seq = stopped_flag
+                            if prev_err and not stats.error:
+                                stats.error = prev_err
+                            break
+                finally:
+                    try:
+                        await asyncio.shield(future)
+                    except BaseException:
+                        pass
+
+                if stats.error and not stats.stopped_by_seq:
+                    err_status, err_msg, err_type, err_code = (
+                        _classify_generation_error(
+                            stats,
+                            prompt_text,
+                            engine.config.max_context_len,
+                        )
+                    )
+                    req_log.on_finish(
+                        stats,
+                        parser=parser,
+                        error_code=err_code,
+                        error_message=err_msg,
+                    )
+                    return _openai_error(
+                        err_status, err_msg, error_type=err_type, code=err_code
+                    )
+
+                tail = parser.finish()
+                if tail.stopped:
+                    stats.stopped_by_seq = True
+                reason = _finish_reason(stats, max_new_tokens, has_tool_calls=False)
                 req_log.on_finish(
                     stats,
+                    finish_reason=reason,
                     parser=parser,
-                    error_code=err_code,
-                    error_message=err_msg,
+                    aborted=disconnected,
                 )
-                return _openai_error(
-                    err_status, err_msg, error_type=err_type, code=err_code
-                )
-
-            tail = parser.finish()
-            if tail.stopped:
-                stats.stopped_by_seq = True
-            reason = _finish_reason(stats, max_new_tokens, has_tool_calls=False)
-            req_log.on_finish(
-                stats,
-                finish_reason=reason,
-                parser=parser,
-                aborted=disconnected,
-            )
-            return {
-                "id": completion_id,
-                "object": "text_completion",
-                "created": created,
-                "model": model_id,
-                "choices": [
-                    {
-                        "index": 0,
-                        "text": parser.content_text,
-                        "logprobs": None,
-                        "finish_reason": reason,
-                    }
-                ],
-                "usage": _usage_payload(stats),
-            }
+                return {
+                    "id": completion_id,
+                    "object": "text_completion",
+                    "created": created,
+                    "model": model_id,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "text": parser.content_text,
+                            "logprobs": None,
+                            "finish_reason": reason,
+                        }
+                    ],
+                    "usage": _usage_payload(stats),
+                }
+        except _ClientDisconnectedWhileQueued:
+            return JSONResponse(status_code=499, content={})
 
     if webui_root is not None:
         _index_csp = (

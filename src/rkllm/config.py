@@ -119,6 +119,10 @@ class ServeFileConfig:
     prompt_cache_dir: str | None = None
     prompt_cache_max_mb: int | None = None
     prompt_cache_min_chars: int | None = None
+    jobs_dir: str | None = None
+    jobs_max_count: int | None = None
+    jobs_ttl_seconds: int | None = None
+    max_queued_jobs: int | None = None
     perf: bool | None = None
     log_level: str | None = None
     trace_file: str | None = None
@@ -351,6 +355,22 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
         prompt_cache_min_chars=(
             int(server_sec["prompt_cache_min_chars"])
             if "prompt_cache_min_chars" in server_sec
+            else None
+        ),
+        jobs_dir=_resolve_path_value(server_sec.get("jobs_dir"), base_dir),
+        jobs_max_count=(
+            int(server_sec["jobs_max_count"])
+            if "jobs_max_count" in server_sec
+            else None
+        ),
+        jobs_ttl_seconds=(
+            int(server_sec["jobs_ttl_seconds"])
+            if "jobs_ttl_seconds" in server_sec
+            else None
+        ),
+        max_queued_jobs=(
+            int(server_sec["max_queued_jobs"])
+            if "max_queued_jobs" in server_sec
             else None
         ),
         perf=bool(server_sec["perf"]) if "perf" in server_sec else None,
