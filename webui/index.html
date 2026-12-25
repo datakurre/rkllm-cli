@@ -233,20 +233,116 @@
       gap: 12px;
     }
 
+    .chat-item-swipe {
+      position: relative;
+      overflow: hidden;
+      border-radius: 9px;
+      flex-shrink: 0;
+      touch-action: pan-y;
+      user-select: none;
+      -webkit-user-select: none;
+      --swipe-x: 0px;
+    }
+
+    .chat-item-swipe button {
+      touch-action: pan-y;
+    }
+
+    .chat-item-swipe-bg {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: stretch;
+      justify-content: flex-end;
+      background: #dc2626;
+      color: #ffffff;
+      opacity: 0;
+      pointer-events: none;
+      clip-path: inset(0 0 0 max(0px, calc(100% + var(--swipe-x, 0px) - 10px)));
+      transition: background 0.14s ease, opacity 0.12s ease;
+    }
+
+    .chat-item-swipe[data-swipe-state="dragging"] .chat-item-swipe-bg,
+    .chat-item-swipe[data-swipe-state="armed"] .chat-item-swipe-bg,
+    .chat-item-swipe[data-swipe-state="open"] .chat-item-swipe-bg,
+    .chat-item-swipe[data-swipe-state="closing"] .chat-item-swipe-bg,
+    .chat-item-swipe[data-swipe-state="deleting"] .chat-item-swipe-bg {
+      opacity: 1;
+    }
+
+    .chat-item-swipe[data-swipe-state="open"] .chat-item-swipe-bg {
+      pointer-events: auto;
+    }
+
+    .chat-item-swipe[data-swipe-state="armed"] .chat-item-swipe-bg,
+    .chat-item-swipe[data-swipe-state="deleting"] .chat-item-swipe-bg {
+      background: #b91c1c;
+    }
+
+    .chat-item-swipe-action {
+      min-width: 84px;
+      padding: 0 14px;
+      border: none;
+      background: transparent;
+      color: #ffffff;
+      font: inherit;
+      font-size: 12.5px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      cursor: pointer;
+      transition: transform 0.14s ease;
+    }
+
+    .chat-item-swipe[data-swipe-state="armed"] .chat-item-swipe-action {
+      transform: scale(1.06);
+    }
+
+    .chat-item-swipe-action:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
     .chat-item {
+      position: relative;
+      z-index: 1;
       display: flex;
       align-items: center;
       gap: 4px;
       padding: 6px 8px;
       border-radius: 9px;
       color: var(--text-muted);
-      border: 1px solid transparent;
-      background: transparent;
+      border: 1px solid var(--bg-elev);
+      background: var(--bg-elev);
       width: 100%;
+      transform: translateX(var(--swipe-x, 0px));
+      transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), background 0.12s ease, border-color 0.12s ease;
+    }
+
+    .chat-item-swipe[data-swipe-state="dragging"] .chat-item,
+    .chat-item-swipe[data-swipe-state="armed"] .chat-item {
+      transition: none;
+      will-change: transform;
+    }
+
+    .chat-item-swipe[data-swipe-state="deleting"] .chat-item {
+      transition: transform 0.16s ease-out;
+      will-change: transform;
+    }
+
+    .chat-item-swipe[data-swipe-state="dragging"] .chat-item-del,
+    .chat-item-swipe[data-swipe-state="armed"] .chat-item-del,
+    .chat-item-swipe[data-swipe-state="open"] .chat-item-del,
+    .chat-item-swipe[data-swipe-state="deleting"] .chat-item-del {
+      opacity: 0;
+      pointer-events: none;
     }
 
     .chat-item:hover {
       background: var(--bg-card);
+      border-color: var(--bg-card);
       color: var(--text);
     }
 
@@ -254,6 +350,36 @@
       background: var(--bg-card);
       border-color: var(--border);
       color: var(--text);
+    }
+
+    .chat-undo-bar {
+      margin: 0 8px 8px;
+      padding: 6px 8px 6px 10px;
+      border-radius: 9px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--text);
+      flex-shrink: 0;
+    }
+
+    .chat-undo-text {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--text-muted);
+    }
+
+    .chat-undo-btn {
+      padding: 3px 8px;
+      font-size: 11.5px;
+      color: var(--accent);
+      border-color: rgba(56, 189, 248, 0.4);
     }
 
     .chat-item-title {
@@ -1188,6 +1314,202 @@
           autoResizeComposer();
         }
       });
+
+      // --- Swipe-left-to-delete for sidebar chat rows (touch + pointer) ---
+      const SWIPE_REVEAL_WIDTH = 84;
+      const SWIPE_SLOP = 8;
+      let activeSwipe = null;
+      let openSwipeWrap = null;
+      let suppressSwipeClickUntil = 0;
+      const swipeCloseTimers = new WeakMap();
+
+      function closeSwipeItem(wrap) {
+        if (!wrap) return;
+        const prevTimer = swipeCloseTimers.get(wrap);
+        if (prevTimer) {
+          clearTimeout(prevTimer);
+          swipeCloseTimers.delete(wrap);
+        }
+        if (openSwipeWrap === wrap) {
+          openSwipeWrap = null;
+        }
+        if (!wrap.dataset.swipeState) {
+          wrap.style.removeProperty("--swipe-x");
+          return;
+        }
+        wrap.dataset.swipeState = "closing";
+        wrap.style.setProperty("--swipe-x", "0px");
+        const timer = setTimeout(() => {
+          swipeCloseTimers.delete(wrap);
+          if (wrap.dataset.swipeState === "closing") {
+            delete wrap.dataset.swipeState;
+            wrap.style.removeProperty("--swipe-x");
+          }
+        }, 220);
+        swipeCloseTimers.set(wrap, timer);
+      }
+
+      document.addEventListener("pointerdown", (ev) => {
+        if (ev.isPrimary === false) return;
+        if (ev.pointerType === "mouse" && ev.button !== 0) return;
+
+        if (openSwipeWrap && !openSwipeWrap.isConnected) {
+          openSwipeWrap = null;
+        }
+        const wrap = ev.target && ev.target.closest ? ev.target.closest(".chat-item-swipe") : null;
+        if (openSwipeWrap && openSwipeWrap !== wrap) {
+          closeSwipeItem(openSwipeWrap);
+        }
+        if (!wrap) return;
+        if (wrap.dataset.swipeDisabled === "true" || wrap.dataset.swipeState === "deleting") {
+          return;
+        }
+        if (ev.target.closest(".chat-item-swipe-action")) {
+          if (openSwipeWrap === wrap) openSwipeWrap = null;
+          return;
+        }
+
+        const prevTimer = swipeCloseTimers.get(wrap);
+        if (prevTimer) {
+          clearTimeout(prevTimer);
+          swipeCloseTimers.delete(wrap);
+        }
+
+        const wasOpen = wrap.dataset.swipeState === "open";
+        const width = wrap.getBoundingClientRect().width || 280;
+        const baseOffset = wasOpen ? -SWIPE_REVEAL_WIDTH : 0;
+        activeSwipe = {
+          wrap,
+          chatId: wrap.dataset.chatId || "",
+          pointerId: ev.pointerId,
+          startX: ev.clientX,
+          startY: ev.clientY,
+          startTime: performance.now(),
+          wasOpen,
+          baseOffset,
+          currentOffset: baseOffset,
+          width,
+          locked: null,
+          wasArmed: false
+        };
+      });
+
+      document.addEventListener("pointermove", (ev) => {
+        if (!activeSwipe || ev.pointerId !== activeSwipe.pointerId) return;
+        const dx = ev.clientX - activeSwipe.startX;
+        const dy = ev.clientY - activeSwipe.startY;
+
+        if (activeSwipe.locked === null) {
+          if (Math.hypot(dx, dy) < SWIPE_SLOP) return;
+          if (Math.abs(dy) > Math.abs(dx) * 1.1 || (!activeSwipe.wasOpen && dx > 0)) {
+            activeSwipe.locked = "vertical";
+            return;
+          }
+          activeSwipe.locked = "horizontal";
+          try {
+            activeSwipe.wrap.setPointerCapture(ev.pointerId);
+          } catch (_) {}
+        }
+
+        if (activeSwipe.locked !== "horizontal") return;
+        ev.preventDefault();
+
+        const offset = Math.max(-activeSwipe.width, Math.min(0, activeSwipe.baseOffset + dx));
+        activeSwipe.currentOffset = offset;
+        activeSwipe.wrap.style.setProperty("--swipe-x", offset.toFixed(1) + "px");
+
+        const deleteThreshold = Math.max(132, activeSwipe.width * 0.48);
+        const armed = -offset >= deleteThreshold;
+        activeSwipe.wrap.dataset.swipeState = armed ? "armed" : "dragging";
+        if (armed && !activeSwipe.wasArmed) {
+          activeSwipe.wasArmed = true;
+          try {
+            if (navigator.vibrate) navigator.vibrate(10);
+          } catch (_) {}
+        } else if (!armed) {
+          activeSwipe.wasArmed = false;
+        }
+      });
+
+      function finishChatSwipe(ev, cancelled) {
+        if (!activeSwipe || ev.pointerId !== activeSwipe.pointerId) return;
+        const s = activeSwipe;
+        activeSwipe = null;
+        try {
+          if (s.wrap.hasPointerCapture && s.wrap.hasPointerCapture(ev.pointerId)) {
+            s.wrap.releasePointerCapture(ev.pointerId);
+          }
+        } catch (_) {}
+
+        if (cancelled) {
+          if (s.locked === "horizontal" || s.wasOpen) {
+            closeSwipeItem(s.wrap);
+          }
+          return;
+        }
+
+        if (s.locked === "horizontal") {
+          suppressSwipeClickUntil = performance.now() + 350;
+          const dt = Math.max(1, performance.now() - s.startTime);
+          const vx = (ev.clientX - s.startX) / dt;
+          const deleteThreshold = Math.max(132, s.width * 0.48);
+          const fastDelete =
+            (!s.wasOpen && s.currentOffset <= -80 && vx <= -0.65) ||
+            (s.wasOpen && s.currentOffset <= -deleteThreshold * 0.85 && vx <= -0.5);
+
+          if (-s.currentOffset >= deleteThreshold || fastDelete) {
+            s.wrap.dataset.swipeState = "deleting";
+            s.wrap.style.setProperty("--swipe-x", (-s.width).toFixed(1) + "px");
+            if (openSwipeWrap === s.wrap) openSwipeWrap = null;
+            log("chat swipe delete", { chatId: s.chatId });
+            setTimeout(() => {
+              if (app.ports.onSwipeDelete && s.chatId) {
+                app.ports.onSwipeDelete.send(s.chatId);
+              }
+              setTimeout(() => {
+                if (s.wrap.isConnected && s.wrap.dataset.swipeState === "deleting") {
+                  closeSwipeItem(s.wrap);
+                }
+              }, 300);
+            }, 170);
+          } else if (
+            -s.currentOffset >= SWIPE_REVEAL_WIDTH * 0.45 ||
+            (!s.wasOpen && s.currentOffset <= -24 && vx <= -0.35)
+          ) {
+            s.wrap.dataset.swipeState = "open";
+            s.wrap.style.setProperty("--swipe-x", -SWIPE_REVEAL_WIDTH + "px");
+            openSwipeWrap = s.wrap;
+          } else {
+            closeSwipeItem(s.wrap);
+          }
+        } else if (s.wasOpen && s.locked === null) {
+          suppressSwipeClickUntil = performance.now() + 350;
+          closeSwipeItem(s.wrap);
+        }
+      }
+
+      document.addEventListener("pointerup", (ev) => finishChatSwipe(ev, false));
+      document.addEventListener("pointercancel", (ev) => finishChatSwipe(ev, true));
+
+      document.addEventListener("click", (ev) => {
+        if (
+          performance.now() < suppressSwipeClickUntil &&
+          ev.target &&
+          ev.target.closest &&
+          ev.target.closest(".chat-item-swipe") &&
+          !ev.target.closest(".chat-item-swipe-action")
+        ) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          suppressSwipeClickUntil = 0;
+        }
+      }, true);
+
+      document.addEventListener("scroll", (ev) => {
+        if (openSwipeWrap && ev.target && ev.target.classList && ev.target.classList.contains("chat-list")) {
+          closeSwipeItem(openSwipeWrap);
+        }
+      }, true);
 
       let activeController = null;
       let activeToolFetchController = null;

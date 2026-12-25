@@ -4,6 +4,7 @@ import Browser
 import Html exposing (Html, aside, button, code, details, div, footer, h1, header, img, input, label, li, main_, option, p, pre, select, span, strong, summary, text, textarea, ul)
 import Html.Attributes as Attr
 import Html.Events as Events
+import Html.Keyed
 import Http
 import Icons
 import Json.Decode as Decode exposing (Decoder)
@@ -63,6 +64,9 @@ port onPhotosAttached : (Encode.Value -> msg) -> Sub msg
 
 
 port onFilesSkipped : (Encode.Value -> msg) -> Sub msg
+
+
+port onSwipeDelete : (String -> msg) -> Sub msg
 
 
 
@@ -210,6 +214,14 @@ type DrawerTab
     | SettingsTab
 
 
+type alias DeletedChatUndo =
+    { conversation : Conversation
+    , index : Int
+    , wasActive : Bool
+    , replacedPlaceholderId : Maybe String
+    }
+
+
 type alias Model =
     { conversations : List Conversation
     , activeId : String
@@ -229,6 +241,7 @@ type alias Model =
     , pendingPhotos : List AttachedPhoto
     , errorBanner : Maybe String
     , statusNotice : Maybe String
+    , lastDeletedChat : Maybe DeletedChatUndo
     , sidebarOpen : Bool
     , drawerTab : DrawerTab
     , copiedBlockId : Maybe String
@@ -321,6 +334,7 @@ init rawFlags =
             , pendingPhotos = []
             , errorBanner = Nothing
             , statusNotice = Nothing
+            , lastDeletedChat = Nothing
             , sidebarOpen = False
             , drawerTab = ChatsTab
             , copiedBlockId = Nothing
@@ -356,6 +370,8 @@ type Msg
     | NewChat
     | SelectChat String
     | DeleteChat String
+    | UndoDeleteChat
+    | DismissUndoDelete
     | ToggleSidebar
     | CloseSidebar
     | SelectDrawerTab DrawerTab
@@ -778,6 +794,7 @@ update msg model =
                             , draft = ""
                             , errorBanner = Nothing
                             , statusNotice = Nothing
+                            , lastDeletedChat = Nothing
                             , sidebarOpen = False
                             , toolRound = 0
                         }
@@ -795,6 +812,7 @@ update msg model =
                             | activeId = cid
                             , errorBanner = Nothing
                             , statusNotice = Nothing
+                            , lastDeletedChat = Nothing
                             , sidebarOpen = False
                             , toolRound = 0
                         }
@@ -807,17 +825,27 @@ update msg model =
 
             else
                 let
+                    targetEntry =
+                        model.conversations
+                            |> List.indexedMap Tuple.pair
+                            |> List.filter (\( _, c ) -> c.id == cid)
+                            |> List.head
+
                     remaining =
                         List.filter (\c -> c.id /= cid) model.conversations
 
-                    ( nextConvs, nextActive, nextSeq ) =
+                    deleteOutcome =
                         case remaining of
                             [] ->
                                 let
                                     fresh =
                                         newConversation ("chat-" ++ String.fromInt model.nextConvSeq)
                                 in
-                                ( [ fresh ], fresh.id, model.nextConvSeq + 1 )
+                                { convs = [ fresh ]
+                                , active = fresh.id
+                                , seq = model.nextConvSeq + 1
+                                , placeholderId = Just fresh.id
+                                }
 
                             first :: _ ->
                                 let
@@ -828,16 +856,83 @@ update msg model =
                                         else
                                             model.activeId
                                 in
-                                ( remaining, chosen, model.nextConvSeq )
+                                { convs = remaining
+                                , active = chosen
+                                , seq = model.nextConvSeq
+                                , placeholderId = Nothing
+                                }
+
+                    undoInfo =
+                        targetEntry
+                            |> Maybe.map
+                                (\( idx, conv ) ->
+                                    { conversation = conv
+                                    , index = idx
+                                    , wasActive = model.activeId == cid
+                                    , replacedPlaceholderId = deleteOutcome.placeholderId
+                                    }
+                                )
 
                     updated =
                         { model
-                            | conversations = nextConvs
-                            , activeId = nextActive
-                            , nextConvSeq = nextSeq
+                            | conversations = deleteOutcome.convs
+                            , activeId = deleteOutcome.active
+                            , nextConvSeq = deleteOutcome.seq
+                            , lastDeletedChat = undoInfo
                         }
                 in
                 ( updated, persist updated )
+
+        UndoDeleteChat ->
+            if isBusy model then
+                ( model, Cmd.none )
+
+            else
+                case model.lastDeletedChat of
+                    Nothing ->
+                        ( model, Cmd.none )
+
+                    Just undo ->
+                        let
+                            baseConvs =
+                                case undo.replacedPlaceholderId of
+                                    Just pid ->
+                                        List.filter
+                                            (\c -> not (c.id == pid && List.isEmpty c.messages))
+                                            model.conversations
+
+                                    Nothing ->
+                                        model.conversations
+
+                            cleaned =
+                                List.filter (\c -> c.id /= undo.conversation.id) baseConvs
+
+                            insertPos =
+                                max 0 (min undo.index (List.length cleaned))
+
+                            restored =
+                                List.take insertPos cleaned
+                                    ++ [ undo.conversation ]
+                                    ++ List.drop insertPos cleaned
+
+                            nextActive =
+                                if undo.wasActive || not (List.any (\c -> c.id == model.activeId) restored) then
+                                    undo.conversation.id
+
+                                else
+                                    model.activeId
+
+                            updated =
+                                { model
+                                    | conversations = restored
+                                    , activeId = nextActive
+                                    , lastDeletedChat = Nothing
+                                }
+                        in
+                        ( updated, persist updated )
+
+        DismissUndoDelete ->
+            ( { model | lastDeletedChat = Nothing }, Cmd.none )
 
         ToggleSidebar ->
             ( { model | sidebarOpen = not model.sidebarOpen }, Cmd.none )
@@ -1035,6 +1130,7 @@ sendUserMessage rawText model =
                     , lastUserPrompt = effectiveContent
                     , errorBanner = Nothing
                     , statusNotice = Nothing
+                    , lastDeletedChat = Nothing
                     , copiedBlockId = Nothing
                 }
         in
@@ -1674,6 +1770,7 @@ subscriptions _ =
         , onFilesAttached FilesAttached
         , onPhotosAttached PhotosAttached
         , onFilesSkipped FilesSkipped
+        , onSwipeDelete DeleteChat
         ]
 
 
@@ -1881,11 +1978,42 @@ viewSidebar model =
             ]
         , case model.drawerTab of
             ChatsTab ->
-                div [ Attr.class "chat-list" ]
-                    (List.map (viewChatItem model) model.conversations)
+                Html.Keyed.node "div"
+                    [ Attr.class "chat-list" ]
+                    (List.map (\conv -> ( conv.id, viewChatItem model conv )) model.conversations)
 
             SettingsTab ->
                 viewDrawerSettings model caps
+        , case ( model.drawerTab, model.lastDeletedChat ) of
+            ( ChatsTab, Just undo ) ->
+                div
+                    [ Attr.class "chat-undo-bar"
+                    , Attr.attribute "role" "status"
+                    , Attr.attribute "aria-live" "polite"
+                    ]
+                    [ span [ Attr.class "chat-undo-text" ]
+                        [ text ("Deleted \"" ++ undo.conversation.title ++ "\"") ]
+                    , button
+                        [ Attr.type_ "button"
+                        , Attr.class "btn btn-sm chat-undo-btn"
+                        , Attr.disabled (isBusy model)
+                        , Events.onClick UndoDeleteChat
+                        ]
+                        [ Icons.rotateCcw 13
+                        , span [] [ text "Undo" ]
+                        ]
+                    , button
+                        [ Attr.type_ "button"
+                        , Attr.class "btn-icon btn-icon-xs"
+                        , Attr.title "Dismiss"
+                        , Attr.attribute "aria-label" "Dismiss undo"
+                        , Events.onClick DismissUndoDelete
+                        ]
+                        [ Icons.close 12 ]
+                    ]
+
+            _ ->
+                text ""
         , div [ Attr.class "sidebar-footer" ]
             [ div [ Attr.class "drawer-actions" ]
                 [ button
@@ -2064,27 +2192,55 @@ viewDrawerSettings model caps =
 viewChatItem : Model -> Conversation -> Html Msg
 viewChatItem model conv =
     div
-        [ Attr.classList
-            [ ( "chat-item", True )
-            , ( "active", conv.id == model.activeId )
-            ]
+        [ Attr.class "chat-item-swipe"
+        , Attr.attribute "data-chat-id" conv.id
+        , Attr.attribute "data-swipe-disabled"
+            (if isBusy model then
+                "true"
+
+             else
+                "false"
+            )
         ]
-        [ button
-            [ Attr.class "chat-item-title"
-            , Attr.disabled (isBusy model)
-            , Events.onClick (SelectChat conv.id)
+        [ div [ Attr.class "chat-item-swipe-bg" ]
+            [ button
+                [ Attr.type_ "button"
+                , Attr.class "chat-item-swipe-action"
+                , Attr.title "Delete chat"
+                , Attr.attribute "aria-label" ("Delete " ++ conv.title)
+                , Attr.tabindex -1
+                , Attr.disabled (isBusy model)
+                , Events.onClick (DeleteChat conv.id)
+                ]
+                [ Icons.trash 15
+                , span [ Attr.class "chat-item-swipe-label" ] [ text "Delete" ]
+                ]
             ]
-            [ Icons.messageSquare 14
-            , span [ Attr.class "chat-item-text" ] [ text conv.title ]
+        , div
+            [ Attr.classList
+                [ ( "chat-item", True )
+                , ( "active", conv.id == model.activeId )
+                ]
             ]
-        , button
-            [ Attr.class "chat-item-del"
-            , Attr.title "Delete chat"
-            , Attr.attribute "aria-label" "Delete chat"
-            , Attr.disabled (isBusy model)
-            , Events.onClick (DeleteChat conv.id)
+            [ button
+                [ Attr.type_ "button"
+                , Attr.class "chat-item-title"
+                , Attr.disabled (isBusy model)
+                , Events.onClick (SelectChat conv.id)
+                ]
+                [ Icons.messageSquare 14
+                , span [ Attr.class "chat-item-text" ] [ text conv.title ]
+                ]
+            , button
+                [ Attr.type_ "button"
+                , Attr.class "chat-item-del"
+                , Attr.title "Delete chat"
+                , Attr.attribute "aria-label" "Delete chat"
+                , Attr.disabled (isBusy model)
+                , Events.onClick (DeleteChat conv.id)
+                ]
+                [ Icons.trash 14 ]
             ]
-            [ Icons.trash 14 ]
         ]
 
 
