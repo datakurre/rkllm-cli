@@ -56,10 +56,10 @@ class ServerConfig:
     tokenizer: str | None = None
     max_context_len: int = 4096
     max_new_tokens: int = -1
-    top_k: int = 1
-    top_p: float = 0.9
-    temperature: float = 0.8
-    repeat_penalty: float = 1.1
+    top_k: int = 20
+    top_p: float = 0.95
+    temperature: float = 0.7
+    repeat_penalty: float = 1.0
     frequency_penalty: float = 0.0
     presence_penalty: float = 0.0
     embed_flash: int = 1

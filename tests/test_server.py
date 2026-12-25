@@ -144,8 +144,28 @@ class MockStreamingRKLLMLib:
                 if bool(infer.sampling_params)
                 else None
             ),
+            "top_p": (
+                infer.sampling_params.contents.top_p
+                if bool(infer.sampling_params)
+                else None
+            ),
             "temperature": (
                 infer.sampling_params.contents.temperature
+                if bool(infer.sampling_params)
+                else None
+            ),
+            "repeat_penalty": (
+                infer.sampling_params.contents.repeat_penalty
+                if bool(infer.sampling_params)
+                else None
+            ),
+            "frequency_penalty": (
+                infer.sampling_params.contents.frequency_penalty
+                if bool(infer.sampling_params)
+                else None
+            ),
+            "presence_penalty": (
+                infer.sampling_params.contents.presence_penalty
                 if bool(infer.sampling_params)
                 else None
             ),
@@ -390,6 +410,33 @@ def test_prepare_chatml_qwen3_thinking_and_tools():
     assert "<tools>" not in p_think.prompt_or_tokens
     assert p_think.prompt_or_tokens.endswith("<|im_start|>assistant\n<think>\n")
 
+    # Whitespace-only assistant content alongside tool_calls must not inject extra blank lines
+    ws_messages = [
+        {"role": "user", "content": "Inspect main.py"},
+        {
+            "role": "assistant",
+            "content": "\n\n",
+            "reasoning_content": "Checking file.",
+            "tool_calls": [
+                {
+                    "id": "call_ws",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"path":"a.py"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_ws", "content": "ok"},
+    ]
+    p_ws = prepare_chat_prompt(
+        ws_messages,
+        template="chatml",
+        model_name="Qwen/Qwen3.5-9B",
+        enable_thinking=True,
+        tools=tools,
+    )
+    assert "<think>\nChecking file.\n</think>\n\n<tool_call>" in p_ws.prompt_or_tokens
+    assert "</think>\n\n\n" not in p_ws.prompt_or_tokens
+
 
 def test_prepare_gemma4_and_hf_templates():
     messages = [
@@ -471,6 +518,33 @@ def test_stream_parser_chunked_thinking_tools_and_stop():
     out += stop_parser.finish().content
     assert stopped
     assert out == "Hello world "
+
+    # Chunk boundary between </think> and \n\n before <tool_call> must not emit whitespace content
+    boundary_parser = OutputStreamParser(prefilled_thinking=True, parse_tools=True)
+    b_reasoning: list[str] = []
+    b_content: list[str] = []
+    b_tools = []
+    for chunk in [
+        "Plan step 1.",
+        "</think>",
+        "\n\n",
+        "<tool_call>\n<function=bash>\n<parameter=command>\nls -la\n</parameter>\n</function>\n</tool_call>",
+    ]:
+        d = boundary_parser.feed(chunk)
+        if d.reasoning_content:
+            b_reasoning.append(d.reasoning_content)
+        if d.content:
+            b_content.append(d.content)
+        b_tools.extend(d.tool_calls)
+    bt = boundary_parser.finish()
+    if bt.content:
+        b_content.append(bt.content)
+    b_tools.extend(bt.tool_calls)
+    assert "".join(b_reasoning) == "Plan step 1."
+    assert b_content == []
+    assert len(b_tools) == 1
+    assert b_tools[0].name == "bash"
+    assert json.loads(b_tools[0].arguments) == {"command": "ls -la"}
 
 
 def test_tool_call_parser_repairs_missing_brace_and_preserves_xml_indentation():
@@ -721,10 +795,12 @@ def test_chat_completions_non_streaming_thinking_and_parallel_tool_limit():
 
         assert fake.cleared_kv == [0]
         assert fake.runs[0]["top_k"] == 1
+        assert fake.runs[0]["repeat_penalty"] == pytest.approx(1.0)
         assert fake.runs[0]["keep_history"] == 0
         assert fake.runs[0]["has_checkpoint"] is False
 
         # Pi default reasoning_effort toggle also controls enable_thinking
+        # Omitting temperature/top_k uses non-greedy defaults (top_k=20, repeat_penalty=1.0)
         s2, _, _ = await asgi_request(
             app,
             "POST",
@@ -737,6 +813,10 @@ def test_chat_completions_non_streaming_thinking_and_parallel_tool_limit():
         )
         assert s2 == 200
         assert fake.runs[1]["enable_thinking"] is True
+        assert fake.runs[1]["top_k"] == 20
+        assert fake.runs[1]["top_p"] == pytest.approx(0.95)
+        assert fake.runs[1]["temperature"] == pytest.approx(0.7)
+        assert fake.runs[1]["repeat_penalty"] == pytest.approx(1.0)
 
         s3, _, _ = await asgi_request(
             app,

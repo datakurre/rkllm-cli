@@ -2,4 +2,6 @@
 .pre-commit-config.yaml
 __pycache__
 devenv.local.nix
+pi-session-*.html
 result
+session-*.md

@@ -410,7 +410,7 @@ def prepare_chat_prompt(
                 tc_text = format_assistant_tool_calls(
                     msg.get("tool_calls"), xml_format=use_xml_tools
                 )
-                reasoning = msg.get("reasoning_content")
+                reasoning = msg.get("reasoning_content") or msg.get("reasoning")
                 if (
                     use_xml_tools
                     and i > last_user_idx
@@ -420,13 +420,14 @@ def prepare_chat_prompt(
                     prefix = f"<think>\n{reasoning.strip()}\n</think>\n\n"
                 else:
                     prefix = ""
+                effective_content = content.strip() if tc_text else content
                 sep = "\n\n" if use_xml_tools else "\n"
-                if content and tc_text:
-                    body = f"{prefix}{content}{sep}{tc_text}"
+                if effective_content and tc_text:
+                    body = f"{prefix}{effective_content}{sep}{tc_text}"
                 elif tc_text:
                     body = f"{prefix}{tc_text}"
-                elif content:
-                    body = f"{prefix}{content}"
+                elif effective_content:
+                    body = f"{prefix}{effective_content}"
                 else:
                     body = prefix.strip()
                 if body:
@@ -467,8 +468,9 @@ def prepare_chat_prompt(
                 tc_text = format_assistant_tool_calls(
                     msg.get("tool_calls"), xml_format=use_xml_tools
                 )
-                if content and tc_text:
-                    content = f"{content}\n{tc_text}"
+                effective_content = content.strip() if tc_text else content
+                if effective_content and tc_text:
+                    content = f"{effective_content}\n{tc_text}"
                 elif tc_text:
                     content = tc_text
                 gemma_role = "model"
@@ -864,6 +866,7 @@ class OutputStreamParser:
     ):
         self.in_thinking = prefilled_thinking
         self.in_tool_call = False
+        self._strip_leading_newlines = False
         self.parse_tools = parse_tools
         self.stop_sequences = [s for s in (stop_sequences or []) if s]
         self._buf = ""
@@ -948,8 +951,8 @@ class OutputStreamParser:
                         self.full_reasoning.append(part)
                         delta.reasoning_content += part
                     self._buf = self._buf[close_pos + len(close_tag) :]
-                    # Strip leading newlines right after </think>
-                    self._buf = self._buf.lstrip("\r\n")
+                    # Strip leading newlines right after </think> (across chunk boundaries too)
+                    self._strip_leading_newlines = True
                     self.in_thinking = False
                     continue
                 if final:
@@ -969,7 +972,14 @@ class OutputStreamParser:
                     self._buf = self._buf[emit_len:]
                 break
 
-            # Normal content mode: watch for <think> or <tool_call>
+            # Normal content mode: drop leading newlines immediately after </think>
+            if self._strip_leading_newlines:
+                self._buf = self._buf.lstrip("\r\n")
+                if not self._buf:
+                    break
+                self._strip_leading_newlines = False
+
+            # Watch for <think> or <tool_call>
             watch_tags = _THINK_OPEN_TAGS + (
                 (_TOOL_OPEN_TAG,) if self.parse_tools else ()
             )

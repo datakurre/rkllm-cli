@@ -153,12 +153,14 @@ def repl(
         int,
         typer.Option(help="Max new tokens per turn (-1 uses up to max_context_len)."),
     ] = -1,
-    top_k: Annotated[int, typer.Option(help="Top-K sampling parameter.")] = 1,
+    top_k: Annotated[int, typer.Option(help="Top-K sampling parameter.")] = 20,
     top_p: Annotated[
         float, typer.Option(help="Top-P nucleus sampling parameter.")
-    ] = 0.9,
-    temperature: Annotated[float, typer.Option(help="Sampling temperature.")] = 0.8,
-    repeat_penalty: Annotated[float, typer.Option(help="Repetition penalty.")] = 1.1,
+    ] = 0.95,
+    temperature: Annotated[float, typer.Option(help="Sampling temperature.")] = 0.7,
+    repeat_penalty: Annotated[float, typer.Option(help="Repetition penalty.")] = 1.0,
+    frequency_penalty: Annotated[float, typer.Option(help="Frequency penalty.")] = 0.0,
+    presence_penalty: Annotated[float, typer.Option(help="Presence penalty.")] = 0.0,
     cpu_order: Annotated[
         str | None,
         typer.Option(
@@ -258,6 +260,8 @@ def repl(
         top_p=top_p,
         temperature=temperature,
         repeat_penalty=repeat_penalty,
+        frequency_penalty=frequency_penalty,
+        presence_penalty=presence_penalty,
         embed_flash=1 if embed_flash else 0,
         enabled_cpus_order=enabled_cpus_order,
     ) as rkllm_model:
@@ -378,16 +382,22 @@ def serve(
         int,
         typer.Option(help="Default max new tokens (-1 uses up to max_context_len)."),
     ] = -1,
-    top_k: Annotated[int, typer.Option(help="Default Top-K sampling parameter.")] = 1,
+    top_k: Annotated[int, typer.Option(help="Default Top-K sampling parameter.")] = 20,
     top_p: Annotated[
         float, typer.Option(help="Default Top-P nucleus sampling parameter.")
-    ] = 0.9,
+    ] = 0.95,
     temperature: Annotated[
         float, typer.Option(help="Default sampling temperature.")
-    ] = 0.8,
+    ] = 0.7,
     repeat_penalty: Annotated[
         float, typer.Option(help="Default repetition penalty.")
-    ] = 1.1,
+    ] = 1.0,
+    frequency_penalty: Annotated[
+        float, typer.Option(help="Default frequency penalty.")
+    ] = 0.0,
+    presence_penalty: Annotated[
+        float, typer.Option(help="Default presence penalty.")
+    ] = 0.0,
     cpu_order: Annotated[
         str | None,
         typer.Option(
@@ -678,6 +688,8 @@ def serve(
         top_p=top_p,
         temperature=temperature,
         repeat_penalty=repeat_penalty,
+        frequency_penalty=frequency_penalty,
+        presence_penalty=presence_penalty,
         embed_flash=1 if embed_flash else 0,
         enabled_cpus_order=enabled_cpus_order,
         enable_thinking=thinking,

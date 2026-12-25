@@ -75,10 +75,10 @@ class ModelProfile:
     tokenizer: str | None = None
     max_context_len: int = 8192
     max_new_tokens: int = -1
-    top_k: int = 1
-    top_p: float = 0.9
-    temperature: float = 0.8
-    repeat_penalty: float = 1.1
+    top_k: int = 20
+    top_p: float = 0.95
+    temperature: float = 0.7
+    repeat_penalty: float = 1.0
     frequency_penalty: float = 0.0
     presence_penalty: float = 0.0
     embed_flash: int = 1
@@ -188,10 +188,10 @@ def _parse_model_profile(
         tokenizer=tokenizer,
         max_context_len=max_context_len,
         max_new_tokens=int(_pick(entry, defaults, "max_new_tokens", fallback=-1)),
-        top_k=int(_pick(entry, defaults, "top_k", fallback=1)),
-        top_p=float(_pick(entry, defaults, "top_p", fallback=0.9)),
-        temperature=float(_pick(entry, defaults, "temperature", fallback=0.8)),
-        repeat_penalty=float(_pick(entry, defaults, "repeat_penalty", fallback=1.1)),
+        top_k=int(_pick(entry, defaults, "top_k", fallback=20)),
+        top_p=float(_pick(entry, defaults, "top_p", fallback=0.95)),
+        temperature=float(_pick(entry, defaults, "temperature", fallback=0.7)),
+        repeat_penalty=float(_pick(entry, defaults, "repeat_penalty", fallback=1.0)),
         frequency_penalty=float(
             _pick(entry, defaults, "frequency_penalty", fallback=0.0)
         ),
