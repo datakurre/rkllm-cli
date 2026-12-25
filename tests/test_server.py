@@ -1425,6 +1425,126 @@ def test_request_trace_file_logs_prompt_raw_output_sampling_and_errors(tmp_path)
     assert "maximum context length" in rec2["error"]["message"]
 
 
+def test_health_token_stats_live_last_and_totals():
+    fake = MockStreamingRKLLMLib(
+        responses=[
+            [b"One ", b"two ", b"three ", b"four"],
+            [b"answer\nEND", b" trailing"],
+        ],
+        chunk_delay=0.04,
+    )
+    cfg = ServerConfig(
+        model_path="/models/Qwen3.5-9B.rkllm",
+        model_name="Qwen/Qwen3.5-9B",
+        max_context_len=16384,
+    )
+    engine = RKLLMServerEngine(cfg, rkllm_lib=fake)
+
+    async def scenario(app):
+        # 1. Idle before first request
+        s0, _, b0 = await asgi_request(app, "GET", "/health")
+        assert s0 == 200
+        h0 = json.loads(b0)
+        assert h0["stats"]["active"] is None
+        assert h0["stats"]["last"] is None
+        assert h0["stats"]["totals"]["requests"] == 0
+        assert h0["stats"]["totals"]["prompt_tokens"] == 0
+        assert h0["stats"]["totals"]["completion_tokens"] == 0
+
+        # 2. Poll /health while a streaming request is actively generating
+        req_task = asyncio.create_task(
+            asgi_request(
+                app,
+                "POST",
+                "/v1/chat/completions",
+                json_body={
+                    "model": "Qwen/Qwen3.5-9B",
+                    "messages": [{"role": "user", "content": "Count to four"}],
+                    "stream": True,
+                },
+            )
+        )
+        seen_active = None
+        for _ in range(30):
+            await asyncio.sleep(0.015)
+            _, _, bh = await asgi_request(app, "GET", "/health")
+            hh = json.loads(bh)
+            act = hh["stats"]["active"]
+            if act is not None and act["completion_tokens"] >= 1:
+                seen_active = act
+                break
+        st1, _, _ = await req_task
+        assert st1 == 200
+        assert seen_active is not None
+        assert seen_active["model"] == "Qwen/Qwen3.5-9B"
+        assert seen_active["phase"] == "generate"
+        assert seen_active["prompt_chars"] > 0
+        assert seen_active["completion_tokens"] >= 1
+        assert seen_active["elapsed_ms"] >= 0.0
+        assert seen_active["ttft_ms"] is not None
+
+        # 3. Completed stats in last & totals
+        s1, _, b1 = await asgi_request(app, "GET", "/health")
+        assert s1 == 200
+        h1 = json.loads(b1)
+        assert h1["stats"]["active"] is None
+        last1 = h1["stats"]["last"]
+        assert last1["status"] == "ok"
+        assert last1["model"] == "Qwen/Qwen3.5-9B"
+        assert last1["prompt_tokens"] >= 20
+        assert last1["completion_tokens"] == 4
+        assert last1["prefill_time_ms"] == pytest.approx(100.0)
+        assert last1["prefill_tokens_per_sec"] > 0.0
+        assert last1["generate_time_ms"] == pytest.approx(200.0)
+        assert last1["generate_tokens_per_sec"] == pytest.approx(20.0)
+        assert last1["kv_cache_size"] == 25
+        assert last1["memory_usage_mb"] == pytest.approx(4096.0)
+
+        # 4. Stop-sequence completion counts as "ok", not "aborted"
+        fake.chunk_delay = 0.0
+        st2, _, _ = await asgi_request(
+            app,
+            "POST",
+            "/v1/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-9B",
+                "prompt": "Say answer:",
+                "stop": ["\nEND"],
+            },
+        )
+        assert st2 == 200
+        _, _, b2 = await asgi_request(app, "GET", "/health")
+        h2 = json.loads(b2)
+        assert h2["stats"]["last"]["status"] == "ok"
+        assert h2["stats"]["totals"]["requests"] == 2
+        assert h2["stats"]["totals"]["aborted"] == 0
+
+        # 5. Errored request increments errors and sets last.status="error"
+        fake.error_on_run = True
+        st3, _, _ = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-9B",
+                "messages": [{"role": "user", "content": "Fail"}],
+            },
+        )
+        assert st3 == 500
+        _, _, b3 = await asgi_request(app, "GET", "/health")
+        h3 = json.loads(b3)
+        assert h3["stats"]["last"]["status"] == "error"
+        totals = h3["stats"]["totals"]
+        assert totals["requests"] == 3
+        assert totals["errors"] == 1
+        assert totals["prompt_tokens"] >= 40
+        assert totals["completion_tokens"] >= 5
+        assert totals["avg_prefill_tokens_per_sec"] > 0.0
+        assert totals["avg_generate_tokens_per_sec"] > 0.0
+
+    run_with_engine(engine, scenario)
+
+
 def test_serve_cli_help_does_not_require_librkllmrt():
     runner = CliRunner()
     res = runner.invoke(cli, ["serve", "--help"])

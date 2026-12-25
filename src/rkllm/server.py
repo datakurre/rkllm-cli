@@ -43,6 +43,7 @@ import hmac
 import json
 import logging
 import sys
+import threading
 import time
 import uuid
 
@@ -103,6 +104,17 @@ class GenerationStats:
     stopped_by_seq: bool = False
     aborted: bool = False
     error: str | None = None
+
+
+@dataclass
+class _ActiveGeneration:
+    model: str
+    started_at: float
+    prompt_tokens: int | None = None
+    prompt_chars: int | None = None
+    phase: str = "prefill"
+    first_token_at: float | None = None
+    completion_tokens: int = 0
 
 
 class ChatMessage(BaseModel):
@@ -328,7 +340,21 @@ class RKLLMServerEngine:
         self._queued = 0
         self._switching_to: str | None = None
         self._abort_requested = False
+        self._stopped_by_seq = False
         self._started = False
+
+        self._stats_lock = threading.Lock()
+        self._active_gen: _ActiveGeneration | None = None
+        self._last_gen: dict[str, Any] | None = None
+        self._total_requests = 0
+        self._total_aborted = 0
+        self._total_errors = 0
+        self._total_prompt_tokens = 0
+        self._total_completion_tokens = 0
+        self._total_prefill_tokens_timed = 0
+        self._total_prefill_ms = 0.0
+        self._total_gen_tokens_timed = 0
+        self._total_gen_ms = 0.0
 
     def _apply_profile_metadata(self, profile: ModelProfile) -> None:
         self.config.model_name = profile.model_name
@@ -397,6 +423,63 @@ class RKLLMServerEngine:
     @property
     def queued(self) -> int:
         return self._queued
+
+    def get_stats_snapshot(self) -> dict[str, Any]:
+        now = time.perf_counter()
+        with self._stats_lock:
+            active_payload: dict[str, Any] | None = None
+            if self._active_gen is not None:
+                ag = self._active_gen
+                elapsed_ms = max(0.0, (now - ag.started_at) * 1000.0)
+                ttft_ms: float | None = None
+                gen_ms = 0.0
+                gen_tps: float | None = None
+                if ag.first_token_at is not None:
+                    ttft_ms = max(0.0, (ag.first_token_at - ag.started_at) * 1000.0)
+                    gen_ms = max(0.0, (now - ag.first_token_at) * 1000.0)
+                    if ag.completion_tokens >= 2 and gen_ms > 1.0:
+                        gen_tps = (ag.completion_tokens - 1) / (gen_ms / 1000.0)
+                    elif ag.completion_tokens == 1 and gen_ms >= 100.0:
+                        gen_tps = 1.0 / (gen_ms / 1000.0)
+                active_payload = {
+                    "model": ag.model,
+                    "phase": ag.phase,
+                    "prompt_tokens": ag.prompt_tokens,
+                    "prompt_chars": ag.prompt_chars,
+                    "completion_tokens": ag.completion_tokens,
+                    "elapsed_ms": round(elapsed_ms, 1),
+                    "ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
+                    "generate_time_ms": round(gen_ms, 1),
+                    "generate_tokens_per_sec": (
+                        round(gen_tps, 2) if gen_tps is not None else None
+                    ),
+                }
+
+            last_payload = dict(self._last_gen) if self._last_gen is not None else None
+            avg_prefill_tps = (
+                self._total_prefill_tokens_timed / (self._total_prefill_ms / 1000.0)
+                if self._total_prefill_ms > 0.0
+                else 0.0
+            )
+            avg_gen_tps = (
+                self._total_gen_tokens_timed / (self._total_gen_ms / 1000.0)
+                if self._total_gen_ms > 0.0
+                else 0.0
+            )
+            totals_payload = {
+                "requests": self._total_requests,
+                "aborted": self._total_aborted,
+                "errors": self._total_errors,
+                "prompt_tokens": self._total_prompt_tokens,
+                "completion_tokens": self._total_completion_tokens,
+                "avg_prefill_tokens_per_sec": round(avg_prefill_tps, 2),
+                "avg_generate_tokens_per_sec": round(avg_gen_tps, 2),
+            }
+        return {
+            "active": active_payload,
+            "last": last_payload,
+            "totals": totals_payload,
+        }
 
     def resolve_requested_model(self, requested: str | None) -> str:
         if not requested or requested == "rkllm" or requested == self.active_model_name:
@@ -644,6 +727,21 @@ class RKLLMServerEngine:
         multimodal_active = bool(raw_images)
         checkpoint_params = None if multimodal_active else self._checkpoint_params()
         self._abort_requested = False
+        self._stopped_by_seq = False
+
+        active_gen = _ActiveGeneration(
+            model=self.active_model_name,
+            started_at=time.perf_counter(),
+            prompt_tokens=(
+                len(prompt_or_tokens) if isinstance(prompt_or_tokens, list) else None
+            ),
+            prompt_chars=(
+                len(prompt_or_tokens) if isinstance(prompt_or_tokens, str) else None
+            ),
+            phase="vision" if multimodal_active else "prefill",
+        )
+        with self._stats_lock:
+            self._active_gen = active_gen
 
         def worker() -> GenerationStats:
             stats = GenerationStats()
@@ -697,6 +795,12 @@ class RKLLMServerEngine:
                                     )
                             except UnicodeDecodeError:
                                 pass
+                    live_out = max(0, sampled_tokens - (1 if stats.hit_eos else 0))
+                    with self._stats_lock:
+                        if live_out > 0 and active_gen.first_token_at is None:
+                            active_gen.first_token_at = time.perf_counter()
+                            active_gen.phase = "generate"
+                        active_gen.completion_tokens = live_out
                 return 0
 
             tools_configured = False
@@ -721,6 +825,9 @@ class RKLLMServerEngine:
                 multimodal_image = (
                     self.encode_raw_images(raw_images) if raw_images else None
                 )
+                if multimodal_active:
+                    with self._stats_lock:
+                        active_gen.phase = "prefill"
 
                 model.run(
                     prompt_or_tokens,
@@ -739,6 +846,7 @@ class RKLLMServerEngine:
                     event_queue.put_nowait, ("error", stats.error)
                 )
             finally:
+                finished_mono = time.perf_counter()
                 if tools_configured:
                     try:
                         model.set_function_tools("", "[]", "tool_response")
@@ -761,20 +869,83 @@ class RKLLMServerEngine:
                         stats.completion_tokens,
                         sampled_tokens - (1 if stats.hit_eos else 0),
                     )
+                eff_prefill_ms = stats.prefill_time_ms
+                eff_gen_ms = stats.generate_time_ms
+                if eff_prefill_ms <= 0.0 and active_gen.first_token_at is not None:
+                    eff_prefill_ms = max(
+                        0.0,
+                        (active_gen.first_token_at - active_gen.started_at) * 1000.0,
+                    )
+                if (
+                    eff_gen_ms <= 0.0
+                    and active_gen.first_token_at is not None
+                    and stats.completion_tokens > 0
+                ):
+                    eff_gen_ms = max(
+                        0.0, (finished_mono - active_gen.first_token_at) * 1000.0
+                    )
+                prefill_tps = (
+                    stats.prompt_tokens / (eff_prefill_ms / 1000.0)
+                    if eff_prefill_ms > 0.0 and stats.prompt_tokens > 0
+                    else 0.0
+                )
+                gen_tps = (
+                    stats.completion_tokens / (eff_gen_ms / 1000.0)
+                    if eff_gen_ms > 0.0 and stats.completion_tokens > 0
+                    else 0.0
+                )
+                status_label = (
+                    "error"
+                    if stats.error is not None
+                    else (
+                        "aborted"
+                        if (stats.aborted and not self._stopped_by_seq)
+                        else "ok"
+                    )
+                )
+                with self._stats_lock:
+                    if self._active_gen is active_gen:
+                        self._active_gen = None
+                    self._last_gen = {
+                        "model": active_gen.model,
+                        "status": status_label,
+                        "prompt_tokens": stats.prompt_tokens,
+                        "completion_tokens": stats.completion_tokens,
+                        "prefill_time_ms": round(eff_prefill_ms, 1),
+                        "prefill_tokens_per_sec": round(prefill_tps, 2),
+                        "generate_time_ms": round(eff_gen_ms, 1),
+                        "generate_tokens_per_sec": round(gen_tps, 2),
+                        "kv_cache_size": stats.kv_cache_size,
+                        "memory_usage_mb": round(stats.memory_usage_mb, 1),
+                        "finished_at": round(time.time(), 3),
+                    }
+                    self._total_requests += 1
+                    if status_label == "error":
+                        self._total_errors += 1
+                    elif status_label == "aborted":
+                        self._total_aborted += 1
+                    self._total_prompt_tokens += stats.prompt_tokens
+                    self._total_completion_tokens += stats.completion_tokens
+                    if eff_prefill_ms > 0.0 and stats.prompt_tokens > 0:
+                        self._total_prefill_tokens_timed += stats.prompt_tokens
+                        self._total_prefill_ms += eff_prefill_ms
+                    if eff_gen_ms > 0.0 and stats.completion_tokens > 0:
+                        self._total_gen_tokens_timed += stats.completion_tokens
+                        self._total_gen_ms += eff_gen_ms
                 if self.config.show_perf and stats.error is None:
-                    prefill_tps = (
+                    log_prefill_tps = (
                         stats.prompt_tokens / (stats.prefill_time_ms / 1000.0)
                         if stats.prefill_time_ms > 0
                         else 0.0
                     )
-                    gen_tps = (
+                    log_gen_tps = (
                         stats.completion_tokens / (stats.generate_time_ms / 1000.0)
                         if stats.generate_time_ms > 0
                         else 0.0
                     )
                     print(
-                        f"[perf] prefill: {stats.prompt_tokens} tok / {stats.prefill_time_ms:.1f} ms ({prefill_tps:.2f} tok/s) | "
-                        f"generate: {stats.completion_tokens} tok / {stats.generate_time_ms:.1f} ms ({gen_tps:.2f} tok/s) | "
+                        f"[perf] prefill: {stats.prompt_tokens} tok / {stats.prefill_time_ms:.1f} ms ({log_prefill_tps:.2f} tok/s) | "
+                        f"generate: {stats.completion_tokens} tok / {stats.generate_time_ms:.1f} ms ({log_gen_tps:.2f} tok/s) | "
                         f"mem: {stats.memory_usage_mb:.1f} MB | "
                         f"sampling: temp={sampling_params.temperature:.2f} top_k={sampling_params.top_k} "
                         f"top_p={sampling_params.top_p:.2f} rep={sampling_params.repeat_penalty:.2f} "
@@ -794,11 +965,19 @@ class RKLLMServerEngine:
                 loop.call_soon_threadsafe(event_queue.put_nowait, ("done", stats))
             return stats
 
-        future = loop.run_in_executor(self._executor, worker)
+        try:
+            future = loop.run_in_executor(self._executor, worker)
+        except BaseException:
+            with self._stats_lock:
+                if self._active_gen is active_gen:
+                    self._active_gen = None
+            raise
         return event_queue, future
 
-    def abort_current(self) -> None:
+    def abort_current(self, *, stopped_by_seq: bool = False) -> None:
         self._abort_requested = True
+        if stopped_by_seq:
+            self._stopped_by_seq = True
         if self.model is not None:
             try:
                 self.model.abort()
@@ -1316,6 +1495,7 @@ def create_app(
             "pyodide": resolved_pyodide_cache is not None,
             "docs": docs_available,
             "vision": engine.has_vision,
+            "stats": engine.get_stats_snapshot(),
         }
 
     @app.get("/health")
@@ -1781,7 +1961,7 @@ def create_app(
                                 tool_index += 1
                             if delta.stopped:
                                 stats.stopped_by_seq = True
-                                engine.abort_current()
+                                engine.abort_current(stopped_by_seq=True)
                         elif kind == "error":
                             stats.error = str(payload)
                         elif kind == "done":
@@ -1962,7 +2142,7 @@ def create_app(
                         delta = parser.feed(payload)
                         if delta.stopped:
                             stats.stopped_by_seq = True
-                            engine.abort_current()
+                            engine.abort_current(stopped_by_seq=True)
                     elif kind == "error":
                         stats.error = str(payload)
                     elif kind == "done":
@@ -2302,7 +2482,7 @@ def create_app(
                                 )
                             if delta.stopped:
                                 stats.stopped_by_seq = True
-                                engine.abort_current()
+                                engine.abort_current(stopped_by_seq=True)
                         elif kind == "error":
                             stats.error = str(payload)
                         elif kind == "done":
@@ -2475,7 +2655,7 @@ def create_app(
                         delta = parser.feed(payload)
                         if delta.stopped:
                             stats.stopped_by_seq = True
-                            engine.abort_current()
+                            engine.abort_current(stopped_by_seq=True)
                     elif kind == "error":
                         stats.error = str(payload)
                     elif kind == "done":

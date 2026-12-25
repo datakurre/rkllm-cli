@@ -340,6 +340,157 @@ def _fmt_gb(kb: int) -> str:
     return f"{kb / (1024 * 1024):.2f} GiB"
 
 
+def _fmt_ms(ms: float) -> str:
+    if ms >= 1000.0:
+        return f"{ms / 1000.0:.1f}s"
+    return f"{ms:.0f}ms"
+
+
+def _fmt_int(value: int) -> str:
+    return f"{int(value):,}"
+
+
+def _health_poll_interval(
+    cached_health: dict[str, Any] | None,
+    *,
+    interval: float,
+    health_interval: float,
+) -> float:
+    eff_health = max(0.2, float(health_interval))
+    if not cached_health:
+        return eff_health
+    stats = cached_health.get("stats")
+    has_active = isinstance(stats, dict) and bool(stats.get("active"))
+    is_busy = bool(
+        cached_health.get("busy")
+        or cached_health.get("queued")
+        or cached_health.get("switching_to")
+        or has_active
+    )
+    if is_busy:
+        return min(eff_health, max(0.2, float(interval)))
+    return eff_health
+
+
+def _format_server_stats_lines(
+    health: dict[str, Any],
+    *,
+    color: bool = True,
+) -> list[str]:
+    stats = health.get("stats")
+    if not isinstance(stats, dict):
+        return []
+
+    dim = "\033[2m" if color else ""
+    green = "\033[32m" if color else ""
+    yellow = "\033[33m" if color else ""
+    red = "\033[31m" if color else ""
+    reset = "\033[0m" if color else ""
+
+    lines: list[str] = []
+    active = stats.get("active")
+    last = stats.get("last")
+    totals = stats.get("totals")
+
+    if isinstance(active, dict):
+        p_tok = active.get("prompt_tokens")
+        p_chars = active.get("prompt_chars")
+        if p_tok is not None:
+            in_str = f"in {_fmt_int(p_tok)} tok"
+        elif p_chars is not None:
+            est_tok = max(1, round(p_chars / 4)) if p_chars > 0 else 0
+            in_str = f"in ~{_fmt_int(est_tok)} tok ({_fmt_int(p_chars)} ch)"
+        else:
+            in_str = "in ?"
+
+        out_tok = int(active.get("completion_tokens") or 0)
+        out_str = f"out {_fmt_int(out_tok)} tok"
+
+        meta: list[str] = []
+        gen_tps = active.get("generate_tokens_per_sec")
+        phase = str(active.get("phase") or "").lower()
+        if gen_tps is not None and gen_tps > 0:
+            meta.append(f"{gen_tps:.1f} tok/s")
+        elif phase == "vision":
+            meta.append("vision")
+        elif phase == "prefill":
+            meta.append("prefilling")
+        ttft_ms = active.get("ttft_ms")
+        if ttft_ms is not None:
+            meta.append(f"TTFT {_fmt_ms(float(ttft_ms))}")
+        elapsed_ms = active.get("elapsed_ms")
+        if elapsed_ms is not None:
+            meta.append(f"elapsed {_fmt_ms(float(elapsed_ms))}")
+        meta_str = f"  {dim}({', '.join(meta)}){reset}" if meta else ""
+        lines.append(f"  {green}Active{reset}  {in_str}  {out_str}{meta_str}")
+
+    if isinstance(last, dict):
+        p_tok = int(last.get("prompt_tokens") or 0)
+        c_tok = int(last.get("completion_tokens") or 0)
+        p_ms = float(last.get("prefill_time_ms") or 0.0)
+        p_tps = float(last.get("prefill_tokens_per_sec") or 0.0)
+        g_ms = float(last.get("generate_time_ms") or 0.0)
+        g_tps = float(last.get("generate_tokens_per_sec") or 0.0)
+        kv_size = int(last.get("kv_cache_size") or 0)
+        max_ctx = int(health.get("max_context_len") or 0)
+        status = str(last.get("status") or "ok")
+
+        in_part = f"in {_fmt_int(p_tok)} tok"
+        if p_ms > 0.0:
+            in_part += f" ({p_tps:.1f} tok/s, {_fmt_ms(p_ms)})"
+        out_part = f"out {_fmt_int(c_tok)} tok"
+        if g_ms > 0.0:
+            out_part += f" ({g_tps:.1f} tok/s, {_fmt_ms(g_ms)})"
+
+        extras: list[str] = []
+        if kv_size > 0:
+            if max_ctx > 0:
+                kv_pct = 100.0 * kv_size / max_ctx
+                extras.append(
+                    f"kv {_fmt_int(kv_size)}/{_fmt_int(max_ctx)} ({kv_pct:.0f}%)"
+                )
+            else:
+                extras.append(f"kv {_fmt_int(kv_size)}")
+        if status == "aborted":
+            extras.append(f"{yellow}[aborted]{reset}")
+        elif status == "error":
+            extras.append(f"{red}[error]{reset}")
+
+        extra_str = f"  {'  '.join(extras)}" if extras else ""
+        lines.append(f"  Last    {in_part}  {out_part}{extra_str}")
+
+    if isinstance(totals, dict):
+        reqs = int(totals.get("requests") or 0)
+        if reqs > 0:
+            aborted = int(totals.get("aborted") or 0)
+            errors = int(totals.get("errors") or 0)
+            p_tot = int(totals.get("prompt_tokens") or 0)
+            c_tot = int(totals.get("completion_tokens") or 0)
+            avg_p = float(totals.get("avg_prefill_tokens_per_sec") or 0.0)
+            avg_g = float(totals.get("avg_generate_tokens_per_sec") or 0.0)
+
+            req_label = f"{_fmt_int(reqs)} {'req' if reqs == 1 else 'reqs'}"
+            bad_parts: list[str] = []
+            if aborted > 0:
+                bad_parts.append(f"{_fmt_int(aborted)} abort")
+            if errors > 0:
+                bad_parts.append(f"{_fmt_int(errors)} err")
+            if bad_parts:
+                req_label += f" ({', '.join(bad_parts)})"
+
+            avg_part = ""
+            if avg_p > 0.0 or avg_g > 0.0:
+                avg_part = f"  {dim}avg {avg_p:.1f} / {avg_g:.1f} tok/s{reset}"
+            lines.append(
+                f"  Totals  {req_label}  in {_fmt_int(p_tot)} tok  "
+                f"out {_fmt_int(c_tot)} tok{avg_part}"
+            )
+        elif not lines:
+            lines.append(f"  Tokens  {dim}no requests yet{reset}")
+
+    return lines
+
+
 def _fmt_uptime(seconds: float) -> str:
     total = int(seconds)
     days, rem = divmod(total, 86400)
@@ -444,13 +595,27 @@ def render_dashboard(
     lines.append(f"{bold}RKLLM Server & Processes{reset}")
     if snap.server_health:
         h = snap.server_health
-        state = "BUSY" if h.get("busy") else "IDLE"
+        stats_obj = h.get("stats") if isinstance(h.get("stats"), dict) else None
+        active_obj = stats_obj.get("active") if isinstance(stats_obj, dict) else None
+        if h.get("switching_to"):
+            state = f"SWITCHING->{h['switching_to']}"
+        elif isinstance(active_obj, dict) and active_obj.get("phase"):
+            phase_map = {
+                "vision": "VISION",
+                "prefill": "PREFILL",
+                "generate": "GEN",
+            }
+            phase_key = str(active_obj["phase"]).lower()
+            state = f"BUSY:{phase_map.get(phase_key, phase_key.upper())}"
+        else:
+            state = "BUSY" if h.get("busy") else "IDLE"
         lines.append(
             f"  Server  {h.get('model', '?')}  [{state}, queued={h.get('queued', 0)}]  "
             f"ctx={h.get('max_context_len', '?')}  tpl={h.get('chat_template', '?')}  "
             f"ckpt={'on' if h.get('checkpoint') else 'off'}  "
             f"webui={'on' if h.get('webui') else 'off'}"
         )
+        lines.extend(_format_server_stats_lines(h, color=color))
     else:
         lines.append(f"  Server  {dim}not reachable{reset}")
 
@@ -488,13 +653,17 @@ def run_monitor(
 
     cached_health: dict | None = None
     last_health_poll: float = 0.0
-    eff_health_interval = max(0.2, float(health_interval))
 
     try:
         if is_tty:
             sys.stdout.write("\033[?25l")  # hide cursor
         while True:
             now = time.monotonic()
+            eff_health_interval = _health_poll_interval(
+                cached_health,
+                interval=interval,
+                health_interval=health_interval,
+            )
             should_poll_health = bool(health_url) and (
                 last_health_poll == 0.0
                 or (now - last_health_poll) >= eff_health_interval

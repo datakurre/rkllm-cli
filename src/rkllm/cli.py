@@ -786,7 +786,7 @@ def top(
     health_interval: Annotated[
         float,
         typer.Option(
-            help="Minimum seconds between /health HTTP polls (default 5.0s).",
+            help="Minimum seconds between /health HTTP polls when idle (speeds up to --interval while busy; default 5.0s).",
         ),
     ] = 5.0,
     once: Annotated[

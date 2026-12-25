@@ -1,4 +1,5 @@
 from rkllm.cli import cli
+from rkllm.monitor import _health_poll_interval
 from rkllm.monitor import collect_snapshot
 from rkllm.monitor import parse_meminfo
 from rkllm.monitor import parse_npu_load
@@ -102,6 +103,122 @@ def test_collect_and_render_dashboard(tmp_path):
     assert "Qwen/Qwen3.5-9B" in output
     assert "BUSY, queued=1" in output
     assert "PID 4321" in output
+
+
+def test_render_dashboard_token_stats_and_adaptive_polling(tmp_path):
+    proc_root = tmp_path / "proc"
+    sys_root = tmp_path / "sys"
+    proc_root.mkdir()
+    (proc_root / "meminfo").write_text(
+        "MemTotal: 16777216 kB\nMemAvailable: 8388608 kB\n"
+    )
+    snap, _ = collect_snapshot(
+        health_url=None,
+        proc_root=proc_root,
+        sys_root=sys_root,
+    )
+
+    # Active + last + totals
+    snap.server_health = {
+        "status": "ok",
+        "model": "Qwen/Qwen3.5-9B",
+        "busy": True,
+        "queued": 0,
+        "max_context_len": 16384,
+        "chat_template": "chatml",
+        "checkpoint": True,
+        "webui": True,
+        "stats": {
+            "active": {
+                "model": "Qwen/Qwen3.5-9B",
+                "phase": "generate",
+                "prompt_tokens": None,
+                "prompt_chars": 1420,
+                "completion_tokens": 84,
+                "elapsed_ms": 8500.0,
+                "ttft_ms": 1400.0,
+                "generate_time_ms": 7100.0,
+                "generate_tokens_per_sec": 11.8,
+            },
+            "last": {
+                "model": "Qwen/Qwen3.5-9B",
+                "status": "ok",
+                "prompt_tokens": 1024,
+                "completion_tokens": 312,
+                "prefill_time_ms": 11100.0,
+                "prefill_tokens_per_sec": 92.4,
+                "generate_time_ms": 25800.0,
+                "generate_tokens_per_sec": 12.1,
+                "kv_cache_size": 1336,
+                "memory_usage_mb": 6400.0,
+            },
+            "totals": {
+                "requests": 14,
+                "aborted": 1,
+                "errors": 0,
+                "prompt_tokens": 18420,
+                "completion_tokens": 4190,
+                "avg_prefill_tokens_per_sec": 88.2,
+                "avg_generate_tokens_per_sec": 11.9,
+            },
+        },
+    }
+    out = render_dashboard(snap, interval=1.0, color=False)
+    assert "[BUSY:GEN, queued=0]" in out
+    assert "Active  in ~355 tok (1,420 ch)  out 84 tok" in out
+    assert "11.8 tok/s, TTFT 1.4s, elapsed 8.5s" in out
+    assert "Last    in 1,024 tok (92.4 tok/s, 11.1s)" in out
+    assert "out 312 tok (12.1 tok/s, 25.8s)" in out
+    assert "kv 1,336/16,384 (8%)" in out
+    assert "Totals  14 reqs (1 abort)  in 18,420 tok  out 4,190 tok" in out
+    assert "avg 88.2 / 11.9 tok/s" in out
+
+    # Idle with no requests yet
+    snap.server_health = {
+        "status": "ok",
+        "model": "Qwen/Qwen3.5-9B",
+        "busy": False,
+        "queued": 0,
+        "max_context_len": 16384,
+        "chat_template": "chatml",
+        "checkpoint": False,
+        "webui": False,
+        "stats": {
+            "active": None,
+            "last": None,
+            "totals": {
+                "requests": 0,
+                "aborted": 0,
+                "errors": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "avg_prefill_tokens_per_sec": 0.0,
+                "avg_generate_tokens_per_sec": 0.0,
+            },
+        },
+    }
+    out_idle = render_dashboard(snap, interval=1.0, color=False)
+    assert "[IDLE, queued=0]" in out_idle
+    assert "Tokens  no requests yet" in out_idle
+
+    # Adaptive health polling speeds up while busy and stays at health_interval when idle
+    assert _health_poll_interval(None, interval=1.0, health_interval=5.0) == 5.0
+    assert (
+        _health_poll_interval(snap.server_health, interval=1.0, health_interval=5.0)
+        == 5.0
+    )
+    assert (
+        _health_poll_interval(
+            {"busy": True, "queued": 0}, interval=1.0, health_interval=5.0
+        )
+        == 1.0
+    )
+    assert (
+        _health_poll_interval(
+            {"busy": False, "queued": 1}, interval=0.5, health_interval=5.0
+        )
+        == 0.5
+    )
 
 
 def test_top_cli_help_and_once():
