@@ -1,7 +1,7 @@
 port module Main exposing (main)
 
 import Browser
-import Html exposing (Html, aside, button, code, details, div, footer, h1, header, img, input, label, li, main_, option, p, pre, select, span, strong, summary, text, textarea, ul)
+import Html exposing (Html, a, aside, button, code, details, div, footer, h1, header, img, input, label, li, main_, option, p, pre, select, span, strong, summary, text, textarea, ul)
 import Html.Attributes as Attr
 import Html.Events as Events
 import Html.Keyed
@@ -3459,13 +3459,15 @@ view model =
             activeConversation model
     in
     div [ Attr.class "app" ]
-        [ div
+        [ a [ Attr.href "#main-content", Attr.class "skip-link" ] [ text "Skip to main content" ]
+        , div
             [ Attr.classList [ ( "backdrop", True ), ( "open", model.sidebarOpen ) ]
+            , Attr.attribute "aria-hidden" "true"
             , Events.onClick CloseSidebar
             ]
             []
         , viewSidebar model
-        , main_ [ Attr.class "main" ]
+        , main_ [ Attr.id "main-content", Attr.tabindex -1, Attr.class "main" ]
             [ viewTopbar model
             , viewQueuePanel model
             , viewMessages model conv
@@ -3564,9 +3566,24 @@ viewSidebar model =
             not (List.isEmpty (activeConversation model).messages)
     in
     aside
-        [ Attr.classList [ ( "sidebar", True ), ( "open", model.sidebarOpen ) ]
-        , Attr.attribute "aria-label" "Menu and settings"
-        ]
+        ([ Attr.id "sidebar-drawer"
+         , Attr.classList [ ( "sidebar", True ), ( "open", model.sidebarOpen ) ]
+         , Attr.attribute "aria-label" "Menu and settings"
+         , Attr.attribute "aria-hidden"
+            (if model.sidebarOpen then
+                "false"
+
+             else
+                "true"
+            )
+         ]
+            ++ (if model.sidebarOpen then
+                    []
+
+                else
+                    [ Attr.attribute "inert" "" ]
+               )
+        )
         [ div [ Attr.class "sidebar-header" ]
             [ div [ Attr.class "brand" ]
                 [ img [ Attr.src "/icon.svg", Attr.alt (sidebarBrandTitle model) ] []
@@ -3574,7 +3591,8 @@ viewSidebar model =
                 ]
             , div [ Attr.class "sidebar-header-actions" ]
                 [ button
-                    [ Attr.class "btn-icon"
+                    [ Attr.type_ "button"
+                    , Attr.class "btn-icon"
                     , Attr.title "New chat"
                     , Attr.attribute "aria-label" "New chat"
                     , Attr.disabled (isBusy model)
@@ -3582,7 +3600,8 @@ viewSidebar model =
                     ]
                     [ Icons.squarePen 17 ]
                 , button
-                    [ Attr.class "btn-icon"
+                    [ Attr.type_ "button"
+                    , Attr.class "btn-icon"
                     , Attr.title "Close menu"
                     , Attr.attribute "aria-label" "Close menu"
                     , Events.onClick CloseSidebar
@@ -3632,10 +3651,20 @@ viewSidebar model =
               else
                 text ""
             ]
-        , div [ Attr.class "drawer-tabs", Attr.attribute "role" "tablist" ]
+        , div [ Attr.class "drawer-tabs", Attr.attribute "role" "tablist", Attr.attribute "aria-label" "Menu sections" ]
             [ button
-                [ Attr.classList [ ( "drawer-tab", True ), ( "active", model.drawerTab == ChatsTab ) ]
+                [ Attr.type_ "button"
+                , Attr.id "drawer-tab-chats"
+                , Attr.classList [ ( "drawer-tab", True ), ( "active", model.drawerTab == ChatsTab ) ]
                 , Attr.attribute "role" "tab"
+                , Attr.attribute "aria-controls" "drawer-tabpanel-chats"
+                , Attr.tabindex
+                    (if model.drawerTab == ChatsTab then
+                        0
+
+                     else
+                        -1
+                    )
                 , Attr.attribute "aria-selected"
                     (if model.drawerTab == ChatsTab then
                         "true"
@@ -3649,8 +3678,18 @@ viewSidebar model =
                 , span [] [ text "Chats" ]
                 ]
             , button
-                [ Attr.classList [ ( "drawer-tab", True ), ( "active", model.drawerTab == SettingsTab ) ]
+                [ Attr.type_ "button"
+                , Attr.id "drawer-tab-settings"
+                , Attr.classList [ ( "drawer-tab", True ), ( "active", model.drawerTab == SettingsTab ) ]
                 , Attr.attribute "role" "tab"
+                , Attr.attribute "aria-controls" "drawer-tabpanel-settings"
+                , Attr.tabindex
+                    (if model.drawerTab == SettingsTab then
+                        0
+
+                     else
+                        -1
+                    )
                 , Attr.attribute "aria-selected"
                     (if model.drawerTab == SettingsTab then
                         "true"
@@ -3667,7 +3706,11 @@ viewSidebar model =
         , case model.drawerTab of
             ChatsTab ->
                 Html.Keyed.node "div"
-                    [ Attr.class "chat-list" ]
+                    [ Attr.id "drawer-tabpanel-chats"
+                    , Attr.class "chat-list"
+                    , Attr.attribute "role" "tabpanel"
+                    , Attr.attribute "aria-labelledby" "drawer-tab-chats"
+                    ]
                     (List.map (\conv -> ( conv.id, viewChatItem model conv )) model.conversations)
 
             SettingsTab ->
@@ -3705,7 +3748,8 @@ viewSidebar model =
         , div [ Attr.class "sidebar-footer" ]
             [ div [ Attr.class "drawer-actions" ]
                 [ button
-                    [ Attr.class "btn btn-sm drawer-action-btn"
+                    [ Attr.type_ "button"
+                    , Attr.class "btn btn-sm drawer-action-btn"
                     , Attr.title "Export transcript as Markdown"
                     , Attr.attribute "aria-label" "Export Markdown"
                     , Attr.disabled (not hasMessages)
@@ -3715,7 +3759,8 @@ viewSidebar model =
                     , span [] [ text "MD" ]
                     ]
                 , button
-                    [ Attr.class "btn btn-sm drawer-action-btn"
+                    [ Attr.type_ "button"
+                    , Attr.class "btn btn-sm drawer-action-btn"
                     , Attr.title "Export transcript + logs as JSON (API key redacted)"
                     , Attr.attribute "aria-label" "Export JSON"
                     , Attr.disabled (not hasMessages)
@@ -3725,7 +3770,8 @@ viewSidebar model =
                     , span [] [ text "JSON" ]
                     ]
                 , button
-                    [ Attr.class "btn btn-sm drawer-action-btn"
+                    [ Attr.type_ "button"
+                    , Attr.class "btn btn-sm drawer-action-btn"
                     , Attr.title "Clear NPU KV cache"
                     , Attr.attribute "aria-label" "Clear NPU KV cache"
                     , Attr.disabled (isBusy model)
@@ -3735,7 +3781,8 @@ viewSidebar model =
                     , span [] [ text "KV" ]
                     ]
                 , button
-                    [ Attr.class "btn-icon btn-icon-sm"
+                    [ Attr.type_ "button"
+                    , Attr.class "btn-icon btn-icon-sm"
                     , Attr.title "Refresh server status"
                     , Attr.attribute "aria-label" "Refresh server status"
                     , Events.onClick RefreshHealth
@@ -3796,7 +3843,12 @@ viewDrawerSettings model caps =
         hasAnyTool =
             caps.webFetch || caps.quickjs || caps.pyodide
     in
-    div [ Attr.class "drawer-settings" ]
+    div
+        [ Attr.id "drawer-tabpanel-settings"
+        , Attr.class "drawer-settings"
+        , Attr.attribute "role" "tabpanel"
+        , Attr.attribute "aria-labelledby" "drawer-tab-settings"
+        ]
         [ viewModelSettingField model
         , if hasAnyTool then
             div [ Attr.class "field" ]
@@ -3846,9 +3898,10 @@ viewDrawerSettings model caps =
                 ]
             ]
         , div [ Attr.class "field" ]
-            [ label [] [ text "System Prompt" ]
+            [ label [ Attr.for "setting-system-prompt" ] [ text "System Prompt" ]
             , textarea
-                [ Attr.rows 3
+                [ Attr.id "setting-system-prompt"
+                , Attr.rows 3
                 , Attr.value model.settings.systemPrompt
                 , Events.onInput UpdateSystemPrompt
                 ]
@@ -3856,9 +3909,10 @@ viewDrawerSettings model caps =
             ]
         , div [ Attr.class "field-row" ]
             [ div [ Attr.class "field" ]
-                [ label [] [ text "Temperature" ]
+                [ label [ Attr.for "setting-temperature" ] [ text "Temperature" ]
                 , input
-                    [ Attr.type_ "number"
+                    [ Attr.id "setting-temperature"
+                    , Attr.type_ "number"
                     , Attr.step "0.1"
                     , Attr.min "0"
                     , Attr.max "2"
@@ -3869,9 +3923,10 @@ viewDrawerSettings model caps =
                     []
                 ]
             , div [ Attr.class "field" ]
-                [ label [] [ text "Max Tokens" ]
+                [ label [ Attr.for "setting-max-tokens" ] [ text "Max Tokens" ]
                 , input
-                    [ Attr.type_ "number"
+                    [ Attr.id "setting-max-tokens"
+                    , Attr.type_ "number"
                     , Attr.min "1"
                     , Attr.placeholder "Auto"
                     , Attr.value model.settings.maxTokens
@@ -3881,8 +3936,12 @@ viewDrawerSettings model caps =
                 ]
             ]
         , div [ Attr.class "field" ]
-            [ label [] [ text "Theme" ]
-            , div [ Attr.class "theme-seg", Attr.attribute "role" "radiogroup", Attr.attribute "aria-label" "Theme" ]
+            [ span [ Attr.class "field-label", Attr.id "setting-theme-label" ] [ text "Theme" ]
+            , div
+                [ Attr.class "theme-seg"
+                , Attr.attribute "role" "radiogroup"
+                , Attr.attribute "aria-labelledby" "setting-theme-label"
+                ]
                 (List.map
                     (\( val, lbl ) ->
                         button
@@ -3891,7 +3950,15 @@ viewDrawerSettings model caps =
                                 [ ( "theme-seg-btn", True )
                                 , ( "active", model.settings.theme == val )
                                 ]
-                            , Attr.attribute "aria-pressed"
+                            , Attr.attribute "role" "radio"
+                            , Attr.tabindex
+                                (if model.settings.theme == val then
+                                    0
+
+                                 else
+                                    -1
+                                )
+                            , Attr.attribute "aria-checked"
                                 (if model.settings.theme == val then
                                     "true"
 
@@ -3906,9 +3973,10 @@ viewDrawerSettings model caps =
                 )
             ]
         , div [ Attr.class "field" ]
-            [ label [] [ text "API Key" ]
+            [ label [ Attr.for "setting-api-key" ] [ text "API Key" ]
             , input
-                [ Attr.type_ "password"
+                [ Attr.id "setting-api-key"
+                , Attr.type_ "password"
                 , Attr.placeholder "Optional bearer token"
                 , Attr.value model.settings.apiKey
                 , Events.onInput UpdateApiKey
@@ -3939,10 +4007,15 @@ viewModelSettingField model =
                             (h.switchingTo |> Maybe.withDefault h.model)
             in
             div [ Attr.class "field" ]
-                [ label [] [ text "Active Model" ]
+                [ if List.length availableModels > 1 then
+                    label [ Attr.for "setting-active-model" ] [ text "Active Model" ]
+
+                  else
+                    span [ Attr.class "field-label" ] [ text "Active Model" ]
                 , if List.length availableModels > 1 then
                     select
-                        [ Attr.class "settings-model-select"
+                        [ Attr.id "setting-active-model"
+                        , Attr.class "settings-model-select"
                         , Attr.attribute "aria-label" "Select active NPU model"
                         , Attr.title "Switch active RKLLM model on NPU"
                         , Attr.disabled (isBusy model)
@@ -3972,20 +4045,20 @@ viewModelSettingField model =
                         , Attr.style "width" "100%"
                         , Attr.style "justify-content" "flex-start"
                         ]
-                        [ span [ Attr.class "status-dot ok" ] []
+                        [ span [ Attr.class "status-dot ok", Attr.attribute "aria-hidden" "true" ] []
                         , span [ Attr.class "model-pill-name" ] [ text h.model ]
                         ]
                 ]
 
         HealthLoading ->
             div [ Attr.class "field" ]
-                [ label [] [ text "Active Model" ]
+                [ span [ Attr.class "field-label" ] [ text "Active Model" ]
                 , span [ Attr.style "font-size" "12.5px", Attr.style "color" "var(--text-muted)" ] [ text "Connecting…" ]
                 ]
 
         HealthError _ ->
             div [ Attr.class "field" ]
-                [ label [] [ text "Active Model" ]
+                [ span [ Attr.class "field-label" ] [ text "Active Model" ]
                 , span [ Attr.style "font-size" "12.5px", Attr.style "color" "var(--danger)" ] [ text "Offline" ]
                 ]
 
@@ -4010,7 +4083,7 @@ viewChatItem model conv =
                 "false"
             )
         ]
-        [ div [ Attr.class "chat-item-swipe-bg" ]
+        [ div [ Attr.class "chat-item-swipe-bg", Attr.attribute "aria-hidden" "true" ]
             [ button
                 [ Attr.type_ "button"
                 , Attr.class "chat-item-swipe-action"
@@ -4053,7 +4126,7 @@ viewChatItem model conv =
                 [ Attr.type_ "button"
                 , Attr.class "chat-item-del"
                 , Attr.title "Delete chat"
-                , Attr.attribute "aria-label" "Delete chat"
+                , Attr.attribute "aria-label" ("Delete " ++ conv.title)
                 , Attr.disabled deleteDisabled
                 , Events.onClick (DeleteChat conv.id)
                 ]
@@ -4156,6 +4229,7 @@ viewTopbar model =
                                 , ( "open", model.queuePanelOpen )
                                 ]
                             , Attr.title "Show live NPU queue details"
+                            , Attr.attribute "aria-controls" "queue-panel"
                             , Attr.attribute "aria-expanded"
                                 (if model.queuePanelOpen then
                                     "true"
@@ -4176,9 +4250,11 @@ viewTopbar model =
     header [ Attr.class "topbar" ]
         [ div [ Attr.class "topbar-left" ]
             [ button
-                [ Attr.class "btn-icon menu-btn"
+                [ Attr.type_ "button"
+                , Attr.class "btn-icon menu-btn"
                 , Attr.title "Chats, tools & settings"
                 , Attr.attribute "aria-label" "Open menu and settings"
+                , Attr.attribute "aria-controls" "sidebar-drawer"
                 , Attr.attribute "aria-expanded"
                     (if model.sidebarOpen then
                         "true"
@@ -4190,25 +4266,27 @@ viewTopbar model =
                 ]
                 [ Icons.menu 19
                 , if hasActiveCapabilities model then
-                    span [ Attr.class "menu-active-dot" ] []
+                    span [ Attr.class "menu-active-dot", Attr.attribute "aria-hidden" "true" ] []
 
                   else
                     text ""
                 ]
-            , span
-                [ Attr.class dotClass
+            , button
+                [ Attr.type_ "button"
+                , Attr.class "status-dot-btn"
                 , Attr.title dotTitle
-                , Attr.style "cursor" "pointer"
+                , Attr.attribute "aria-label" dotTitle
                 , Events.onClick RefreshHealth
                 ]
-                []
+                [ span [ Attr.class dotClass, Attr.attribute "aria-hidden" "true" ] [] ]
             , tabBar
             , queueBadge
             ]
         , div [ Attr.class "topbar-right" ]
             [ viewContextBadge model
             , button
-                [ Attr.class "btn-icon"
+                [ Attr.type_ "button"
+                , Attr.class "btn-icon"
                 , Attr.title "New chat"
                 , Attr.attribute "aria-label" "New chat"
                 , Attr.disabled (not (canSwitchChat model))
@@ -4236,28 +4314,41 @@ viewTopbarTab model conv =
             [ ( "chat-tab", True )
             , ( "active", isActive )
             ]
-        , Attr.attribute "role" "tab"
-        , Attr.attribute "aria-selected"
-            (if isActive then
-                "true"
-
-             else
-                "false"
-            )
+        , Attr.attribute "role" "presentation"
         ]
         [ button
             [ Attr.type_ "button"
             , Attr.class "chat-tab-btn"
+            , Attr.attribute "role" "tab"
+            , Attr.tabindex
+                (if isActive then
+                    0
+
+                 else
+                    -1
+                )
+            , Attr.attribute "aria-selected"
+                (if isActive then
+                    "true"
+
+                 else
+                    "false"
+                )
             , Attr.title conv.title
             , Attr.disabled selectDisabled
             , Events.onClick (SelectChat conv.id)
             ]
             [ if conv.pendingJob /= Nothing || hasPendingToolCalls conv then
-                span [ Attr.class "chat-tab-dot", Attr.title "Generation or tool call in progress" ] []
+                span [ Attr.class "chat-tab-dot", Attr.attribute "aria-hidden" "true", Attr.title "Generation or tool call in progress" ] []
 
               else
                 text ""
             , span [ Attr.class "chat-tab-title" ] [ text conv.title ]
+            , if conv.pendingJob /= Nothing || hasPendingToolCalls conv then
+                span [ Attr.class "sr-only" ] [ text " (in progress)" ]
+
+              else
+                text ""
             ]
         , button
             [ Attr.type_ "button"
@@ -4467,7 +4558,12 @@ viewQueuePanel model =
                                 )
                                 q.items
                 in
-                div [ Attr.class "queue-panel" ]
+                div
+                    [ Attr.id "queue-panel"
+                    , Attr.class "queue-panel"
+                    , Attr.attribute "role" "region"
+                    , Attr.attribute "aria-label" "NPU queue details"
+                    ]
                     [ div [ Attr.class "queue-panel-inner" ]
                         [ div [ Attr.class "queue-panel-header" ]
                             [ span [ Attr.class "queue-panel-title" ]
@@ -4482,6 +4578,7 @@ viewQueuePanel model =
                                     [ Attr.type_ "button"
                                     , Attr.class "btn-icon btn-icon-xs"
                                     , Attr.title "Refresh queue"
+                                    , Attr.attribute "aria-label" "Refresh queue"
                                     , Events.onClick RefreshHealth
                                     ]
                                     [ Icons.refresh 13 ]
@@ -4489,6 +4586,7 @@ viewQueuePanel model =
                                     [ Attr.type_ "button"
                                     , Attr.class "btn-icon btn-icon-xs"
                                     , Attr.title "Close queue panel"
+                                    , Attr.attribute "aria-label" "Close queue panel"
                                     , Events.onClick CloseQueuePanel
                                     ]
                                     [ Icons.close 13 ]
@@ -4524,6 +4622,13 @@ viewContextWarningBanner model conv =
                             [ ( "ctx-banner", True )
                             , ( "crit", pct >= 90 )
                             ]
+                        , Attr.attribute "role"
+                            (if pct >= 90 then
+                                "alert"
+
+                             else
+                                "status"
+                            )
                         ]
                         [ Icons.alertCircle 15
                         , span [ Attr.class "banner-text" ]
@@ -4568,14 +4673,27 @@ viewContextWarningBanner model conv =
 
 viewMessages : Model -> Conversation -> Html Msg
 viewMessages model conv =
-    div [ Attr.class "messages", Attr.id "messages-scroll" ]
+    div
+        [ Attr.class "messages"
+        , Attr.id "messages-scroll"
+        , Attr.attribute "role" "region"
+        , Attr.attribute "aria-label" "Chat messages"
+        , Attr.attribute "aria-busy"
+            (if model.streaming then
+                "true"
+
+             else
+                "false"
+            )
+        ]
         [ case model.errorBanner of
             Just err ->
-                div [ Attr.class "error-banner" ]
+                div [ Attr.class "error-banner", Attr.attribute "role" "alert" ]
                     [ Icons.alertCircle 15
                     , span [ Attr.class "banner-text" ] [ text err ]
                     , button
-                        [ Attr.class "btn-icon btn-icon-xs"
+                        [ Attr.type_ "button"
+                        , Attr.class "btn-icon btn-icon-xs"
                         , Attr.title "Dismiss"
                         , Attr.attribute "aria-label" "Dismiss error"
                         , Events.onClick DismissError
@@ -4595,7 +4713,8 @@ viewMessages model conv =
                     List.length conv.messages
             in
             div [ Attr.class "messages-inner" ]
-                (List.indexedMap
+                (h1 [ Attr.class "sr-only" ] [ text conv.title ]
+                    :: List.indexedMap
                     (\idx m ->
                         let
                             msgPendingJob =
@@ -4641,7 +4760,11 @@ viewApprovalCard pending =
                 _ ->
                     ( pending.url, "" )
     in
-    div [ Attr.class "approval-card" ]
+    div
+        [ Attr.class "approval-card"
+        , Attr.attribute "role" "region"
+        , Attr.attribute "aria-label" "Web fetch approval"
+        ]
         [ div [ Attr.class "approval-title" ]
             [ Icons.shieldAlert 15
             , span [] [ text "Approve web_fetch?" ]
@@ -4656,14 +4779,16 @@ viewApprovalCard pending =
             ]
         , div [ Attr.class "approval-actions" ]
             [ button
-                [ Attr.class "btn btn-sm btn-danger"
+                [ Attr.type_ "button"
+                , Attr.class "btn btn-sm btn-danger"
                 , Events.onClick DenyPendingTool
                 ]
                 [ Icons.close 13
                 , span [] [ text "Deny" ]
                 ]
             , button
-                [ Attr.class "btn btn-sm btn-primary"
+                [ Attr.type_ "button"
+                , Attr.class "btn btn-sm btn-primary"
                 , Events.onClick ApprovePendingTool
                 ]
                 [ Icons.check 13
@@ -4734,7 +4859,8 @@ viewEmptyState model =
 starterButton : String -> Html Msg
 starterButton promptText =
     button
-        [ Attr.class "starter"
+        [ Attr.type_ "button"
+        , Attr.class "starter"
         , Events.onClick (SendStarter promptText)
         ]
         [ text promptText ]
@@ -4870,8 +4996,10 @@ viewMessage copiedBlockId isActiveStream maybePendingJob message =
                                         [ ( "job-status-banner", True )
                                         , ( "offline", pj.offline )
                                         ]
+                                    , Attr.attribute "role" "status"
+                                    , Attr.attribute "aria-live" "polite"
                                     ]
-                                    [ span [ Attr.class "job-status-dot" ] []
+                                    [ span [ Attr.class "job-status-dot", Attr.attribute "aria-hidden" "true" ] []
                                     , span [] [ text bannerText ]
                                     ]
 
@@ -4917,7 +5045,7 @@ viewMessage copiedBlockId isActiveStream maybePendingJob message =
                             copiedBlockId
                             message.content
                             ++ (if isActiveStream then
-                                    [ span [ Attr.class "cursor" ] [] ]
+                                    [ span [ Attr.class "cursor", Attr.attribute "aria-hidden" "true" ] [] ]
 
                                 else
                                     []
@@ -5016,12 +5144,17 @@ viewComposer model =
     footer [ Attr.class "composer-wrap" ]
         [ case model.statusNotice of
             Just note ->
-                div [ Attr.class "status-notice" ]
+                div
+                    [ Attr.class "status-notice"
+                    , Attr.attribute "role" "status"
+                    , Attr.attribute "aria-live" "polite"
+                    ]
                     [ Icons.info 13
                     , span [ Attr.class "status-notice-text" ] [ text note ]
                     , if not (isBusy model) then
                         button
-                            [ Attr.class "btn-icon btn-icon-xs"
+                            [ Attr.type_ "button"
+                            , Attr.class "btn-icon btn-icon-xs"
                             , Attr.title "Dismiss"
                             , Attr.attribute "aria-label" "Dismiss notice"
                             , Events.onClick DismissNotice
@@ -5054,7 +5187,8 @@ viewComposer model =
                             [ Icons.fileText 13
                             , span [ Attr.class "file-chip-name" ] [ text f.name ]
                             , button
-                                [ Attr.title "Remove file"
+                                [ Attr.type_ "button"
+                                , Attr.title "Remove file"
                                 , Attr.attribute "aria-label" ("Remove " ++ f.name)
                                 , Events.onClick (RemoveAttachedFile f.name)
                                 ]
@@ -5067,7 +5201,8 @@ viewComposer model =
                             span [ Attr.class "photo-chip", Attr.title photo.name ]
                                 [ img [ Attr.src photo.dataUrl, Attr.alt photo.name ] []
                                 , button
-                                    [ Attr.title "Remove photo"
+                                    [ Attr.type_ "button"
+                                    , Attr.title "Remove photo"
                                     , Attr.attribute "aria-label" ("Remove " ++ photo.name)
                                     , Events.onClick (RemovePendingPhoto idx)
                                     ]
@@ -5078,7 +5213,8 @@ viewComposer model =
                 )
         , div [ Attr.class "composer" ]
             [ button
-                [ Attr.class "btn-icon composer-icon-btn"
+                [ Attr.type_ "button"
+                , Attr.class "btn-icon composer-icon-btn"
                 , Attr.title "Attach PDF, Office (DOCX/PPTX/XLSX/ODT/ODS/ODP), CSV/JSON/text file"
                 , Attr.attribute "aria-label" "Attach file"
                 , Attr.disabled (isBusy model)
@@ -5087,7 +5223,8 @@ viewComposer model =
                 [ Icons.paperclip 18 ]
             , if caps.vision then
                 button
-                    [ Attr.class "btn-icon composer-icon-btn"
+                    [ Attr.type_ "button"
+                    , Attr.class "btn-icon composer-icon-btn"
                     , Attr.title "Take a photo or choose an image"
                     , Attr.attribute "aria-label" "Attach photo"
                     , Attr.disabled (model.switchingModel /= Nothing)
@@ -5099,6 +5236,7 @@ viewComposer model =
                 text ""
             , textarea
                 [ Attr.id "composer-input"
+                , Attr.attribute "aria-label" "Message input"
                 , Attr.placeholder
                     (if isBusy model then
                         "Queue next prompt…"
@@ -5171,7 +5309,8 @@ viewComposerSendButton model =
         actionBtn =
             if isBusy model then
                 button
-                    [ Attr.class "btn-icon btn-danger composer-send-btn"
+                    [ Attr.type_ "button"
+                    , Attr.class "btn-icon btn-danger composer-send-btn"
                     , Attr.title ("Stop" ++ ctxHint)
                     , Attr.attribute "aria-label" "Stop generation"
                     , Events.onClick AbortGeneration
@@ -5180,7 +5319,8 @@ viewComposerSendButton model =
 
             else
                 button
-                    [ Attr.class "btn-icon btn-primary composer-send-btn"
+                    [ Attr.type_ "button"
+                    , Attr.class "btn-icon btn-primary composer-send-btn"
                     , Attr.title ("Send" ++ ctxHint)
                     , Attr.attribute "aria-label" "Send message"
                     , Attr.disabled (not hasDraftToQueue)
@@ -5191,7 +5331,8 @@ viewComposerSendButton model =
     div [ Attr.style "display" "inline-flex", Attr.style "align-items" "center" ]
         [ if isBusy model && hasDraftToQueue then
             button
-                [ Attr.class "btn-icon btn-primary composer-queue-btn"
+                [ Attr.type_ "button"
+                , Attr.class "btn-icon btn-primary composer-queue-btn"
                 , Attr.title "Queue next prompt (Enter)"
                 , Attr.attribute "aria-label" "Queue next prompt"
                 , Events.onClick SendPrompt
@@ -5217,7 +5358,7 @@ viewQueuedPromptsBar model =
         text ""
 
     else
-        div [ Attr.class "queued-bar" ]
+        div [ Attr.class "queued-bar", Attr.attribute "role" "list", Attr.attribute "aria-label" "Queued prompts" ]
             (List.indexedMap (viewQueuedItem model) conv.queuedPrompts)
 
 
@@ -5240,10 +5381,11 @@ viewQueuedItem model idx qp =
                     [ text ("[" ++ String.fromInt (List.length qp.photos) ++ " img]") ]
     in
     if model.editingQueuedId == Just qp.id then
-        div [ Attr.class "queued-item" ]
+        div [ Attr.class "queued-item", Attr.attribute "role" "listitem" ]
             [ span [ Attr.class "queued-badge" ] [ text badgeLabel ]
             , input
                 [ Attr.class "queued-edit-input"
+                , Attr.attribute "aria-label" "Edit queued prompt"
                 , Attr.value model.editingQueuedText
                 , Events.onInput UpdateEditQueuedText
                 , onQueuedEditKeyDown
@@ -5252,14 +5394,16 @@ viewQueuedItem model idx qp =
             , photoLabel
             , div [ Attr.class "queued-actions" ]
                 [ button
-                    [ Attr.class "btn-icon btn-icon-xs"
+                    [ Attr.type_ "button"
+                    , Attr.class "btn-icon btn-icon-xs"
                     , Attr.title "Save edit"
                     , Attr.attribute "aria-label" "Save queued prompt"
                     , Events.onClick SaveEditQueuedPrompt
                     ]
                     [ Icons.check 12 ]
                 , button
-                    [ Attr.class "btn-icon btn-icon-xs"
+                    [ Attr.type_ "button"
+                    , Attr.class "btn-icon btn-icon-xs"
                     , Attr.title "Cancel edit"
                     , Attr.attribute "aria-label" "Cancel edit"
                     , Events.onClick CancelEditQueuedPrompt
@@ -5269,13 +5413,14 @@ viewQueuedItem model idx qp =
             ]
 
     else
-        div [ Attr.class "queued-item" ]
+        div [ Attr.class "queued-item", Attr.attribute "role" "listitem" ]
             [ span [ Attr.class "queued-badge" ] [ text badgeLabel ]
             , span [ Attr.class "queued-text", Attr.title qp.text ] [ text qp.text ]
             , photoLabel
             , div [ Attr.class "queued-actions" ]
                 [ button
-                    [ Attr.class "btn-icon btn-icon-xs"
+                    [ Attr.type_ "button"
+                    , Attr.class "btn-icon btn-icon-xs"
                     , Attr.title "Move up in queue"
                     , Attr.attribute "aria-label" "Move queued prompt up"
                     , Attr.disabled (idx == 0)
@@ -5283,7 +5428,8 @@ viewQueuedItem model idx qp =
                     ]
                     [ text "↑" ]
                 , button
-                    [ Attr.class "btn-icon btn-icon-xs"
+                    [ Attr.type_ "button"
+                    , Attr.class "btn-icon btn-icon-xs"
                     , Attr.title "Move down in queue"
                     , Attr.attribute "aria-label" "Move queued prompt down"
                     , Attr.disabled (idx >= List.length (activeConversation model).queuedPrompts - 1)
@@ -5291,21 +5437,24 @@ viewQueuedItem model idx qp =
                     ]
                     [ text "↓" ]
                 , button
-                    [ Attr.class "btn-icon btn-icon-xs"
+                    [ Attr.type_ "button"
+                    , Attr.class "btn-icon btn-icon-xs"
                     , Attr.title "Force send now (stop current & send)"
                     , Attr.attribute "aria-label" "Force send queued prompt"
                     , Events.onClick (ForceQueuedPrompt qp.id)
                     ]
                     [ Icons.arrowUp 12 ]
                 , button
-                    [ Attr.class "btn-icon btn-icon-xs"
+                    [ Attr.type_ "button"
+                    , Attr.class "btn-icon btn-icon-xs"
                     , Attr.title "Edit queued prompt"
                     , Attr.attribute "aria-label" "Edit queued prompt"
                     , Events.onClick (StartEditQueuedPrompt qp.id)
                     ]
                     [ Icons.pencil 12 ]
                 , button
-                    [ Attr.class "btn-icon btn-icon-xs"
+                    [ Attr.type_ "button"
+                    , Attr.class "btn-icon btn-icon-xs"
                     , Attr.title "Remove queued prompt"
                     , Attr.attribute "aria-label" "Remove queued prompt"
                     , Events.onClick (RemoveQueuedPrompt qp.id)
@@ -5475,7 +5624,8 @@ viewBlock prefix copiedBlockId idx block =
                 [ div [ Attr.class "code-header" ]
                     [ span [] [ text labelText ]
                     , button
-                        [ Attr.classList [ ( "code-copy", True ), ( "copied", isCopied ) ]
+                        [ Attr.type_ "button"
+                        , Attr.classList [ ( "code-copy", True ), ( "copied", isCopied ) ]
                         , Attr.title
                             (if isCopied then
                                 "Copied"

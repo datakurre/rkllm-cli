@@ -2,7 +2,7 @@
 <html lang="en" data-theme="auto">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#0d1117" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -23,7 +23,9 @@
       --text: #e6edf3;
       --text-muted: #8b949e;
       --accent: #38bdf8;
-      --accent-strong: #0ea5e9;
+      --accent-strong: #0369a1;
+      --accent-strong-hover: #0270ab;
+      --toggle-active-text: #38bdf8;
       --danger: #f87171;
       --ok: #34d399;
       --warn: #fbbf24;
@@ -44,9 +46,11 @@
       --text-muted: #59636e;
       --accent: #0284c7;
       --accent-strong: #0369a1;
+      --accent-strong-hover: #075985;
+      --toggle-active-text: #0369a1;
       --danger: #dc2626;
       --ok: #059669;
-      --warn: #d97706;
+      --warn: #b45309;
       --code-bg: #eaeef2;
     }
 
@@ -62,9 +66,11 @@
         --text-muted: #59636e;
         --accent: #0284c7;
         --accent-strong: #0369a1;
+        --accent-strong-hover: #075985;
+        --toggle-active-text: #0369a1;
         --danger: #dc2626;
         --ok: #059669;
-        --warn: #d97706;
+        --warn: #b45309;
         --code-bg: #eaeef2;
       }
     }
@@ -151,13 +157,16 @@
       padding-top: env(safe-area-inset-top);
       padding-bottom: env(safe-area-inset-bottom);
       transform: translateX(-100%);
-      transition: transform 0.2s ease;
+      visibility: hidden;
+      transition: transform 0.2s ease, visibility 0s linear 0.2s;
       z-index: 40;
       box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
     }
 
     .sidebar.open {
       transform: translateX(0);
+      visibility: visible;
+      transition: transform 0.2s ease, visibility 0s;
     }
 
     .sidebar-header {
@@ -226,7 +235,7 @@
     .toggle-chip.active {
       background: rgba(56, 189, 248, 0.14);
       border-color: var(--accent);
-      color: var(--accent);
+      color: var(--toggle-active-text);
     }
 
     .drawer-tabs {
@@ -719,9 +728,29 @@
       cursor: not-allowed;
     }
 
+    .status-dot-btn {
+      width: 28px;
+      height: 28px;
+      border: none;
+      padding: 0;
+      border-radius: 50%;
+      background: transparent;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      cursor: pointer;
+    }
+
+    .status-dot-btn:hover {
+      background: var(--bg-card);
+    }
+
     .status-dot {
       width: 8px;
       height: 8px;
+      border: none;
+      padding: 0;
       border-radius: 50%;
       flex-shrink: 0;
       background: var(--text-muted);
@@ -1031,8 +1060,8 @@
     }
 
     .btn-primary:hover:not(:disabled) {
-      background: var(--accent);
-      border-color: var(--accent);
+      background: var(--accent-strong-hover);
+      border-color: var(--accent-strong-hover);
       color: #ffffff;
     }
 
@@ -1682,7 +1711,8 @@
       gap: 4px;
     }
 
-    .field label {
+    .field label,
+    .field .field-label {
       font-size: 12px;
       color: var(--text-muted);
       font-weight: 500;
@@ -1703,6 +1733,66 @@
       display: grid;
       grid-template-columns: 1fr 1fr;
       gap: 8px;
+    }
+
+    button:focus-visible,
+    input:focus-visible,
+    select:focus-visible,
+    textarea:focus-visible,
+    summary:focus-visible,
+    [tabindex]:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    #composer-input:focus-visible {
+      outline: none;
+    }
+
+    .composer:has(#composer-input:focus-visible) {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--accent);
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    .skip-link {
+      position: absolute;
+      left: -9999px;
+      top: 8px;
+      z-index: 100;
+      background: var(--accent-strong);
+      color: #ffffff;
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      text-decoration: none;
+    }
+
+    .skip-link:focus {
+      left: 10px;
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+      }
     }
 
     @media (max-width: 640px) {
@@ -3945,6 +4035,80 @@
       });
 
       scheduleHealthPoll(false);
+
+      // Accessibility: Escape closes open drawer/queue panel, focus management for drawer,
+      // and arrow-key navigation for ARIA tablist and radiogroup controls.
+      let wasSidebarOpen = false;
+      const rootEl = document.getElementById("elm-root");
+      if (rootEl && typeof MutationObserver !== "undefined") {
+        const drawerObserver = new MutationObserver(() => {
+          const sidebar = document.getElementById("sidebar-drawer");
+          if (!sidebar) return;
+          const isOpen = sidebar.classList.contains("open");
+          if (isOpen && !wasSidebarOpen) {
+            wasSidebarOpen = true;
+            const closeBtn = sidebar.querySelector('button[aria-label="Close menu"]');
+            if (closeBtn) closeBtn.focus();
+          } else if (!isOpen && wasSidebarOpen) {
+            wasSidebarOpen = false;
+            if (sidebar.contains(document.activeElement)) {
+              const menuBtn = document.querySelector(".menu-btn");
+              if (menuBtn) menuBtn.focus();
+            }
+          }
+        });
+        drawerObserver.observe(rootEl, { subtree: true, attributes: true, attributeFilter: ["class"] });
+      }
+
+      document.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape") {
+          const sidebar = document.getElementById("sidebar-drawer");
+          if (sidebar && sidebar.classList.contains("open")) {
+            const closeBtn = sidebar.querySelector('button[aria-label="Close menu"]');
+            if (closeBtn) {
+              ev.preventDefault();
+              closeBtn.click();
+              return;
+            }
+          }
+          const queueClose = document.querySelector('.queue-panel button[aria-label="Close queue panel"]');
+          if (queueClose) {
+            ev.preventDefault();
+            queueClose.click();
+            const queuePill = document.querySelector(".queue-pill");
+            if (queuePill) queuePill.focus();
+            return;
+          }
+        }
+
+        if (ev.key === "ArrowLeft" || ev.key === "ArrowRight" || ev.key === "ArrowUp" || ev.key === "ArrowDown") {
+          const target = ev.target;
+          if (!target || !target.getAttribute) return;
+          const role = target.getAttribute("role");
+          if (role === "tab" && (ev.key === "ArrowLeft" || ev.key === "ArrowRight")) {
+            const tablist = target.closest('[role="tablist"]');
+            if (!tablist) return;
+            const tabs = Array.from(tablist.querySelectorAll('[role="tab"]:not(:disabled)'));
+            const idx = tabs.indexOf(target);
+            if (idx < 0 || tabs.length < 2) return;
+            ev.preventDefault();
+            const next = tabs[(idx + (ev.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length];
+            next.focus();
+            next.click();
+          } else if (role === "radio") {
+            const group = target.closest('[role="radiogroup"]');
+            if (!group) return;
+            const radios = Array.from(group.querySelectorAll('[role="radio"]:not(:disabled)'));
+            const idx = radios.indexOf(target);
+            if (idx < 0 || radios.length < 2) return;
+            ev.preventDefault();
+            const delta = (ev.key === "ArrowRight" || ev.key === "ArrowDown") ? 1 : -1;
+            const next = radios[(idx + delta + radios.length) % radios.length];
+            next.focus();
+            next.click();
+          }
+        }
+      });
 
       if ("serviceWorker" in navigator) {
         window.addEventListener("load", () => {
