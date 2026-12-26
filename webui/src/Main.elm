@@ -1223,9 +1223,13 @@ update msg model =
                             , toolRound = 0
                         }
 
-                    attachCmd =
-                        case (activeConversation updated).pendingJob of
-                            Just pj ->
+                    activeConv =
+                        activeConversation updated
+                in
+                case activeConv.pendingJob of
+                    Just pj ->
+                        let
+                            attachCmd =
                                 if String.isEmpty pj.jobId then
                                     Cmd.none
 
@@ -1239,11 +1243,23 @@ update msg model =
                                             , ( "apiKey", Encode.string updated.settings.apiKey )
                                             ]
                                         )
+                        in
+                        ( updated, Cmd.batch [ persist updated, resetPythonSandbox (), attachCmd, scrollBottom () ] )
 
-                            Nothing ->
-                                Cmd.none
-                in
-                ( updated, Cmd.batch [ persist updated, resetPythonSandbox (), attachCmd, scrollBottom () ] )
+                    Nothing ->
+                        let
+                            pendingCalls =
+                                lastAssistantToolCalls updated
+                        in
+                        if not (isBusy updated) && not (List.isEmpty pendingCalls) then
+                            let
+                                ( toolModel, toolCmd ) =
+                                    processNextToolCall { updated | toolQueue = pendingCalls }
+                            in
+                            ( toolModel, Cmd.batch [ resetPythonSandbox (), toolCmd ] )
+
+                        else
+                            ( updated, Cmd.batch [ persist updated, resetPythonSandbox (), scrollBottom () ] )
 
         CloseChatTab cid ->
             let
@@ -1278,27 +1294,43 @@ update msg model =
                                         , toolRound = 0
                                     }
 
-                                attachCmd =
-                                    case (activeConversation updated).pendingJob of
-                                        Just pj ->
-                                            if String.isEmpty pj.jobId then
-                                                Cmd.none
+                                    activeConv =
+                                        activeConversation updated
+                                in
+                                case activeConv.pendingJob of
+                                    Just pj ->
+                                        let
+                                            attachCmd =
+                                                if String.isEmpty pj.jobId then
+                                                    Cmd.none
 
-                                            else
-                                                attachJob
-                                                    (Encode.object
-                                                        [ ( "convId", Encode.string nextActive )
-                                                        , ( "messageId", Encode.int pj.messageId )
-                                                        , ( "jobId", Encode.string pj.jobId )
-                                                        , ( "afterSeq", Encode.int pj.seq )
-                                                        , ( "apiKey", Encode.string updated.settings.apiKey )
-                                                        ]
-                                                    )
+                                                else
+                                                    attachJob
+                                                        (Encode.object
+                                                            [ ( "convId", Encode.string nextActive )
+                                                            , ( "messageId", Encode.int pj.messageId )
+                                                            , ( "jobId", Encode.string pj.jobId )
+                                                            , ( "afterSeq", Encode.int pj.seq )
+                                                            , ( "apiKey", Encode.string updated.settings.apiKey )
+                                                            ]
+                                                        )
+                                        in
+                                        ( updated, Cmd.batch [ persist updated, resetPythonSandbox (), attachCmd, scrollBottom () ] )
 
-                                        Nothing ->
-                                            Cmd.none
-                            in
-                            ( updated, Cmd.batch [ persist updated, resetPythonSandbox (), attachCmd, scrollBottom () ] )
+                                    Nothing ->
+                                        let
+                                            pendingCalls =
+                                                lastAssistantToolCalls updated
+                                        in
+                                        if not (isBusy updated) && not (List.isEmpty pendingCalls) then
+                                            let
+                                                ( toolModel, toolCmd ) =
+                                                    processNextToolCall { updated | toolQueue = pendingCalls }
+                                            in
+                                            ( toolModel, Cmd.batch [ resetPythonSandbox (), toolCmd ] )
+
+                                        else
+                                            ( updated, Cmd.batch [ persist updated, resetPythonSandbox (), scrollBottom () ] )
 
                         [] ->
                             let
@@ -2402,13 +2434,28 @@ finishAsyncConversationTurn convId msgId stats model =
 
     else
         let
-            title =
+            targetConv =
                 conversationById convId updated
+
+            title =
+                targetConv
                     |> Maybe.map .title
                     |> Maybe.withDefault "background chat"
 
+            hasTools =
+                targetConv
+                    |> Maybe.map hasPendingToolCalls
+                    |> Maybe.withDefault False
+
+            noticeText =
+                if hasTools then
+                    "Tool call ready in \"" ++ title ++ "\"."
+
+                else
+                    "Reply ready in \"" ++ title ++ "\"."
+
             finalModel =
-                { updated | statusNotice = Just ("Reply ready in \"" ++ title ++ "\".") }
+                { updated | statusNotice = Just noticeText }
         in
         ( finalModel
         , Cmd.batch [ persist finalModel, fetchHealth ]
@@ -2654,13 +2701,30 @@ handleJobEvent rawVal model =
             ( model, Cmd.none )
 
 
-lastAssistantToolCalls : Model -> List ToolCall
-lastAssistantToolCalls model =
-    (activeConversation model).messages
+lastAssistantToolCallsFor : Conversation -> List ToolCall
+lastAssistantToolCallsFor conv =
+    conv.messages
         |> List.reverse
         |> List.head
-        |> Maybe.map .toolCalls
+        |> Maybe.andThen
+            (\m ->
+                if m.role == AssistantRole then
+                    Just m.toolCalls
+
+                else
+                    Nothing
+            )
         |> Maybe.withDefault []
+
+
+hasPendingToolCalls : Conversation -> Bool
+hasPendingToolCalls conv =
+    conv.pendingJob == Nothing && not (List.isEmpty (lastAssistantToolCallsFor conv))
+
+
+lastAssistantToolCalls : Model -> List ToolCall
+lastAssistantToolCalls model =
+    lastAssistantToolCallsFor (activeConversation model)
 
 
 processNextToolCall : Model -> ( Model, Cmd Msg )
@@ -4022,8 +4086,8 @@ viewTopbarTab model conv =
             , Attr.disabled selectDisabled
             , Events.onClick (SelectChat conv.id)
             ]
-            [ if conv.pendingJob /= Nothing then
-                span [ Attr.class "chat-tab-dot", Attr.title "Generation in progress" ] []
+            [ if conv.pendingJob /= Nothing || hasPendingToolCalls conv then
+                span [ Attr.class "chat-tab-dot", Attr.title "Generation or tool call in progress" ] []
 
               else
                 text ""
