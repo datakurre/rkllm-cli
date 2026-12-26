@@ -16,10 +16,13 @@
   const MAX_PY_ASSET_REQS_PER_JOB = 64;
   const DATA_PNG_RE = /^data:image\/png;base64,[A-Za-z0-9+/=]+$/;
 
-  function capText(val) {
+  function capText(val, maxChars) {
     const s = typeof val === "string" ? val : "";
-    if (s.length <= MAX_OUTPUT_CHARS) return s;
-    return s.slice(0, MAX_OUTPUT_CHARS) + "\n...[truncated]";
+    const limit = (typeof maxChars === "number" && maxChars >= 500)
+      ? Math.min(MAX_OUTPUT_CHARS, Math.floor(maxChars))
+      : MAX_OUTPUT_CHARS;
+    if (s.length <= limit) return s;
+    return s.slice(0, limit) + "\n...[truncated]";
   }
 
   function sanitizeImages(list) {
@@ -547,10 +550,10 @@
         type: "sandbox-result",
         id: data.id,
         ok: Boolean(data.ok),
-        stdout: capText(data.stdout),
-        stderr: capText(data.stderr),
-        result: capText(data.result),
-        error: capText(data.error),
+        stdout: capText(data.stdout, job.maxOutputChars),
+        stderr: capText(data.stderr, job.maxOutputChars),
+        result: capText(data.result, job.maxOutputChars),
+        error: capText(data.error, job.maxOutputChars),
         images: []
       }, "*");
     };
@@ -599,10 +602,10 @@
         type: "sandbox-result",
         id: data.id,
         ok: Boolean(data.ok),
-        stdout: capText(data.stdout),
-        stderr: capText(data.stderr),
-        result: capText(data.result),
-        error: capText(data.error),
+        stdout: capText(data.stdout, job.maxOutputChars),
+        stderr: capText(data.stderr, job.maxOutputChars),
+        result: capText(data.result, job.maxOutputChars),
+        error: capText(data.error, job.maxOutputChars),
         images: safeImgs,
         pyodideReady: Boolean(data.pyodideReady)
       }, "*");
@@ -664,7 +667,7 @@
         swarn("run-js timeout, terminating worker", { id: msg.id, timeoutMs });
         resetWorker("js", "Execution timed out after " + timeoutMs + "ms (worker terminated).");
       }, timeoutMs + 500);
-      activeJobs.set(msg.id, { kind: "js", timer, t0 });
+      activeJobs.set(msg.id, { kind: "js", timer, t0, maxOutputChars: msg.maxOutputChars });
       const transfer = (msg.wasmBytes instanceof ArrayBuffer) ? [msg.wasmBytes] : [];
       worker.postMessage({
         type: "exec",
@@ -712,7 +715,7 @@
         swarn("run-python timeout, terminating worker", { id: msg.id, timeoutMs });
         resetWorker("python", "Python execution timed out after " + timeoutMs + "ms (worker terminated).");
       }, timeoutMs);
-      activeJobs.set(msg.id, { kind: "python", timer, t0, assetReqs: 0 });
+      activeJobs.set(msg.id, { kind: "python", timer, t0, assetReqs: 0, maxOutputChars: msg.maxOutputChars });
       const transfer = [];
       if (msg.assets && typeof msg.assets === "object") {
         for (const buf of Object.values(msg.assets)) {

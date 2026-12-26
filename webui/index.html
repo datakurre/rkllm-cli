@@ -2456,7 +2456,7 @@
         );
       }
 
-      function executeReadDocument(args, textFiles) {
+      function executeReadDocument(args, textFiles, maxChars) {
         const filename = String(args.file || args.filename || "").trim();
         if (!filename) {
           return { ok: false, output: "read_document requires a 'file' parameter." };
@@ -2471,7 +2471,9 @@
           };
         }
 
-        const limit = Math.max(500, Math.min(16000, Number(args.limit) || 12000));
+        const defaultLimit = (typeof maxChars === "number" && maxChars >= 500) ? Math.floor(maxChars) : 12000;
+        const maxDocLimit = defaultLimit >= 12000 ? 16000 : defaultLimit;
+        const limit = Math.max(500, Math.min(maxDocLimit, Number(args.limit) || defaultLimit));
         const start = Math.max(0, Number(args.start) || 0);
         const sectionArg = args.section !== undefined && args.section !== null ? String(args.section).trim() : "";
 
@@ -2524,7 +2526,7 @@
         return { ok: true, output: wrapDocOutput(filename, "offset " + start, slice || "(empty)", truncated) };
       }
 
-      function executeSearchDocument(args, textFiles) {
+      function executeSearchDocument(args, textFiles, maxChars) {
         const filename = String(args.file || args.filename || "").trim();
         const query = String(args.query || "").trim();
         if (!filename || !query) {
@@ -2542,9 +2544,10 @@
           : [{ name: "Text", text: fallbackText !== null ? fallbackText : (doc ? doc.extractedText || "" : "") }];
 
         const hits = [];
-        const MAX_HITS = 25;
+        const outLimit = (typeof maxChars === "number" && maxChars >= 500) ? Math.floor(maxChars) : 14000;
+        const MAX_HITS = outLimit <= 4000 ? 12 : 25;
         let totalChars = 0;
-        const MAX_SEARCH_CHARS = 14000;
+        const MAX_SEARCH_CHARS = outLimit >= 12000 ? 14000 : outLimit;
 
         for (const sec of sections) {
           const lines = (sec.text || "").split(/\r?\n/);
@@ -2583,7 +2586,7 @@
         });
       }
 
-      function formatSandboxOutput(res) {
+      function formatSandboxOutput(res, maxChars) {
         const parts = [];
         if (res.stdout && res.stdout.trim()) parts.push(res.stdout.trimEnd());
         if (res.result && res.result.trim()) parts.push("Result: " + res.result.trim());
@@ -2592,7 +2595,11 @@
         if (res.images && res.images.length > 0) {
           parts.push("[" + res.images.length + " chart image(s) rendered inline]");
         }
-        return parts.length > 0 ? parts.join("\n\n") : "(no output)";
+        const joined = parts.length > 0 ? parts.join("\n\n") : "(no output)";
+        if (typeof maxChars === "number" && maxChars >= 500 && joined.length > maxChars) {
+          return joined.slice(0, maxChars) + "\n...[truncated]";
+        }
+        return joined;
       }
 
       // --- Local file attachment picker (browser memory only; Office & PDF parsed in null-origin sandbox) ---
@@ -3206,7 +3213,9 @@
       // --- Tool execution port ---
       if (app.ports.executeTool) {
         app.ports.executeTool.subscribe(async (req) => {
-          const { callId, name, arguments: rawArgs, apiKey, files, availableTools } = req;
+          const { callId, name, arguments: rawArgs, apiKey, files, availableTools, maxOutputChars } = req;
+          const outLimit = (typeof maxOutputChars === "number" && maxOutputChars >= 500) ? Math.floor(maxOutputChars) : 12000;
+          const sandboxMaxChars = outLimit >= 12000 ? 24 * 1024 : outLimit;
           if (typeof apiKey === "string") {
             currentApiKey = apiKey;
           }
@@ -3256,7 +3265,7 @@
                     signal: fetchCtrl.signal,
                     body: JSON.stringify({
                       url,
-                      max_chars: parsedArgs.max_chars || 12000
+                      max_chars: Math.min(Math.max(500, Number(parsedArgs.max_chars) || outLimit), outLimit)
                     })
                   },
                   apiKey
@@ -3278,13 +3287,13 @@
             }
 
             if (name === "read_document") {
-              const r = executeReadDocument(parsedArgs, files || {});
+              const r = executeReadDocument(parsedArgs, files || {}, outLimit);
               sendToolResult(r.ok, r.output, []);
               return;
             }
 
             if (name === "search_document") {
-              const r = executeSearchDocument(parsedArgs, files || {});
+              const r = executeSearchDocument(parsedArgs, files || {}, outLimit);
               sendToolResult(r.ok, r.output, []);
               return;
             }
@@ -3296,7 +3305,8 @@
                 code,
                 files: files || {},
                 timeoutMs: 10000,
-                memoryLimitBytes: 32 * 1024 * 1024
+                memoryLimitBytes: 32 * 1024 * 1024,
+                maxOutputChars: sandboxMaxChars
               };
               const transfer = [];
               if (!quickjsWorkerInitialized) {
@@ -3308,13 +3318,17 @@
                 quickjsWorkerInitialized = true;
               }
               const res = await runInSandbox(payload, transfer);
-              sendToolResult(Boolean(res.ok), formatSandboxOutput(res), []);
+              sendToolResult(Boolean(res.ok), formatSandboxOutput(res, sandboxMaxChars), []);
               return;
             }
 
             if (name === "run_python") {
               const code = coerceCode(parsedArgs.code);
-              const packages = Array.isArray(parsedArgs.packages) ? parsedArgs.packages : [];
+              const packages = Array.isArray(parsedArgs.packages)
+                ? parsedArgs.packages.map((p) => String(p || "").trim()).filter(Boolean)
+                : (typeof parsedArgs.packages === "string"
+                    ? parsedArgs.packages.split(/[\s,]+/).map((p) => p.trim()).filter(Boolean)
+                    : []);
               const binaryFilesPayload = {};
               const transfer = [];
               for (const [bname, bbuf] of binaryAttachments.entries()) {
@@ -3328,7 +3342,8 @@
                 files: files || {},
                 binaryFiles: binaryFilesPayload,
                 packages,
-                timeoutMs: 45000
+                timeoutMs: 45000,
+                maxOutputChars: sandboxMaxChars
               };
               if (!pyodideWorkerInitialized) {
                 const core = await loadPyodideCoreAssets(apiKey);
@@ -3344,7 +3359,7 @@
               if (res.pyodideReady) {
                 pyodideWorkerInitialized = true;
               }
-              sendToolResult(Boolean(res.ok), formatSandboxOutput(res), res.images || []);
+              sendToolResult(Boolean(res.ok), formatSandboxOutput(res, sandboxMaxChars), res.images || []);
               return;
             }
 

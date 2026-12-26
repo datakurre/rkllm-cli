@@ -2936,6 +2936,23 @@ appendToolResultMessage res model =
     }
 
 
+maxToolOutputChars : Model -> Int
+maxToolOutputChars model =
+    case model.health of
+        HealthOk h ->
+            if h.maxContextLen > 0 && h.maxContextLen <= 4096 then
+                3500
+
+            else if h.maxContextLen > 0 && h.maxContextLen <= 8192 then
+                6000
+
+            else
+                12000
+
+        _ ->
+            12000
+
+
 dispatchToolCall : Model -> ToolCall -> Cmd Msg
 dispatchToolCall model call =
     executeTool
@@ -2944,6 +2961,7 @@ dispatchToolCall model call =
             , ( "name", Encode.string call.name )
             , ( "arguments", Encode.string call.arguments )
             , ( "apiKey", Encode.string model.settings.apiKey )
+            , ( "maxOutputChars", Encode.int (maxToolOutputChars model) )
             , ( "availableTools", Encode.list Encode.string (buildEnabledToolNames model) )
             , ( "files"
               , Encode.object
@@ -3252,7 +3270,7 @@ buildEnabledTools model =
                     , ( "function"
                       , Encode.object
                             [ ( "name", Encode.string "read_document" )
-                            , ( "description", Encode.string "Read a page, slide, sheet, or section of a user-attached PDF, Office document (DOCX/PPTX/XLSX/ODT/ODS/ODP), or text file." )
+                            , ( "description", Encode.string "Read a specific page, slide, sheet, or section of a user-attached PDF, Office document (DOCX/PPTX/XLSX/ODT/ODS/ODP), or text file. Prefer passing 'section' (e.g. '1') or using search_document first on large files." )
                             , ( "parameters"
                               , Encode.object
                                     [ ( "type", Encode.string "object" )
@@ -6479,7 +6497,7 @@ attachedFilesSummary hasSandbox files =
                 else
                     ""
         in
-        "\n\nAttached local documents/files (use read_document or search_document to inspect pages, slides, sheets, or sections):"
+        "\n\nAttached local documents/files (prefer search_document for specific topics, or read_document with a section like '1' to inspect pages, slides, sheets, or sections):"
             ++ sandboxHint
             ++ "\n"
             ++ String.join "\n" (List.map describe files)
