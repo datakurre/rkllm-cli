@@ -127,6 +127,7 @@ class ServeFileConfig:
     api_key: str | None = None
     webui: bool | None = None
     webui_dir: str | None = None
+    webui_title: str | None = None
     web_fetch: bool | None = None
     pyodide_cache: bool | None = None
     pyodide_cache_dir: str | None = None
@@ -361,6 +362,12 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
         api_key=str(server_sec["api_key"]) if server_sec.get("api_key") else None,
         webui=bool(server_sec["webui"]) if "webui" in server_sec else None,
         webui_dir=_resolve_path_value(server_sec.get("webui_dir"), base_dir),
+        webui_title=(
+            str(server_sec["webui_title"]).strip()
+            if server_sec.get("webui_title") is not None
+            and str(server_sec["webui_title"]).strip()
+            else None
+        ),
         web_fetch=bool(server_sec["web_fetch"]) if "web_fetch" in server_sec else None,
         pyodide_cache=(
             bool(server_sec["pyodide_cache"]) if "pyodide_cache" in server_sec else None

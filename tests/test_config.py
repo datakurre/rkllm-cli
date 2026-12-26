@@ -396,3 +396,20 @@ def test_serve_cli_has_config_option():
     assert "-c" in res.output
     assert "--thinking-presence-penalty" in res.output
     assert "--thinking-temperature" in res.output
+    assert "--webui-title" in res.output
+
+
+def test_serve_config_webui_title(tmp_path):
+    cfg_file = tmp_path / "rkllm.toml"
+    cfg_file.write_text(
+        """
+[server]
+webui_title = "Mind2 Assistant"
+
+[models."Qwen/Qwen3.5-4B"]
+model = "./qwen35-4b.rkllm"
+""",
+        encoding="utf-8",
+    )
+    cfg = load_serve_config(cfg_file)
+    assert cfg.webui_title == "Mind2 Assistant"

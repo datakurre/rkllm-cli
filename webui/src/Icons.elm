@@ -6,6 +6,7 @@ module Icons exposing
     , check
     , close
     , code
+    , contextRing
     , copy
     , download
     , fileText
@@ -14,6 +15,7 @@ module Icons exposing
     , menu
     , messageSquare
     , paperclip
+    , pencil
     , refresh
     , rotateCcw
     , shieldAlert
@@ -306,4 +308,64 @@ info size =
         [ circle "12" "12" "10"
         , path "M12 16v-4"
         , path "M12 8h.01"
+        ]
+
+
+pencil : Int -> Html msg
+pencil size =
+    icon size
+        [ path "M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"
+        , path "m15 5 4 4"
+        ]
+
+
+contextRing : Float -> String -> Html msg
+contextRing ratio levelClass =
+    let
+        r =
+            18.0
+
+        circumference =
+            2.0 * pi * r
+
+        clamped =
+            clamp 0.0 1.0 ratio
+
+        dashOffset =
+            circumference * (1.0 - clamped)
+
+        progressClass =
+            if String.isEmpty levelClass then
+                "ctx-ring-progress"
+
+            else
+                "ctx-ring-progress " ++ levelClass
+    in
+    svgNode "svg"
+        [ attr "class" "ctx-ring"
+        , attr "width" "40"
+        , attr "height" "40"
+        , attr "viewBox" "0 0 40 40"
+        , attr "aria-hidden" "true"
+        ]
+        [ svgNode "circle"
+            [ attr "class" "ctx-ring-track"
+            , attr "cx" "20"
+            , attr "cy" "20"
+            , attr "r" (String.fromFloat r)
+            , attr "fill" "none"
+            ]
+            []
+        , svgNode "circle"
+            [ attr "class" progressClass
+            , attr "cx" "20"
+            , attr "cy" "20"
+            , attr "r" (String.fromFloat r)
+            , attr "fill" "none"
+            , attr "stroke-dasharray" (String.fromFloat circumference)
+            , attr "stroke-dashoffset" (String.fromFloat dashOffset)
+            , attr "stroke-linecap" "round"
+            , attr "transform" "rotate(-90 20 20)"
+            ]
+            []
         ]

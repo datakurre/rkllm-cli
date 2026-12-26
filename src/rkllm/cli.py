@@ -587,6 +587,13 @@ def serve(
             help="Directory containing compiled Elm PWA assets (index.html, elm.js, etc.).",
         ),
     ] = None,
+    webui_title: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_WEBUI_TITLE",
+            help="Custom visible title/name for the WebUI and PWA manifest.",
+        ),
+    ] = None,
     web_fetch: Annotated[
         bool,
         typer.Option(
@@ -728,6 +735,11 @@ def serve(
             if (_from_cli("webui_dir") or file_cfg.webui_dir is None)
             else file_cfg.webui_dir
         )
+        eff_webui_title = (
+            webui_title
+            if (_from_cli("webui_title") or file_cfg.webui_title is None)
+            else file_cfg.webui_title
+        )
         eff_web_fetch = (
             web_fetch
             if (_from_cli("web_fetch") or file_cfg.web_fetch is None)
@@ -860,6 +872,7 @@ def serve(
             image_content=selected_profile.image_content,
             api_key=eff_api_key,
             webui_dir=eff_webui_dir if eff_webui else None,
+            webui_title=eff_webui_title,
             enable_web_fetch=eff_web_fetch,
             enable_pyodide_cache=eff_pyodide_cache,
             pyodide_cache_dir=eff_pyodide_cache_dir,
@@ -935,6 +948,7 @@ def serve(
         image_content=image_content,
         api_key=api_key,
         webui_dir=webui_dir if webui else None,
+        webui_title=webui_title,
         enable_web_fetch=web_fetch,
         enable_pyodide_cache=pyodide_cache,
         pyodide_cache_dir=pyodide_cache_dir,

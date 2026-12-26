@@ -58,6 +58,7 @@ from typing import Any
 from urllib.parse import urlparse
 import asyncio
 import hmac
+import html
 import json
 import logging
 import secrets
@@ -114,6 +115,7 @@ class ServerConfig:
     image_content: str | None = None
     api_key: str | None = None
     webui_dir: str | None = None
+    webui_title: str | None = None
     enable_web_fetch: bool = True
     enable_pyodide_cache: bool = True
     pyodide_cache_dir: str | None = None
@@ -2031,14 +2033,31 @@ def _sse_line(payload: dict[str, Any]) -> str:
 _HARNESS_TOKEN_META_PLACEHOLDER = '<meta name="rkllm-harness-token" content="" />'
 
 
-def _inject_harness_token(html: str, token: str) -> str:
+def _inject_harness_token(html_text: str, token: str) -> str:
     meta_tag = f'<meta name="rkllm-harness-token" content="{token}" />'
-    if _HARNESS_TOKEN_META_PLACEHOLDER in html:
-        return html.replace(_HARNESS_TOKEN_META_PLACEHOLDER, meta_tag, 1)
-    idx = html.lower().find("</head>")
+    if _HARNESS_TOKEN_META_PLACEHOLDER in html_text:
+        return html_text.replace(_HARNESS_TOKEN_META_PLACEHOLDER, meta_tag, 1)
+    idx = html_text.lower().find("</head>")
     if idx != -1:
-        return html[:idx] + f"  {meta_tag}\n" + html[idx:]
-    return meta_tag + "\n" + html
+        return html_text[:idx] + f"  {meta_tag}\n" + html_text[idx:]
+    return meta_tag + "\n" + html_text
+
+
+def _inject_webui_title(html_text: str, title: str | None) -> str:
+    clean = (title or "").strip()
+    if not clean:
+        return html_text
+    escaped_text = html.escape(clean, quote=False)
+    escaped_attr = html.escape(clean, quote=True)
+    html_text = html_text.replace(
+        "<title>RKLLM Chat</title>", f"<title>{escaped_text}</title>", 1
+    )
+    html_text = html_text.replace(
+        '<meta name="apple-mobile-web-app-title" content="RKLLM" />',
+        f'<meta name="apple-mobile-web-app-title" content="{escaped_attr}" />',
+        1,
+    )
+    return html_text
 
 
 class _ScopedCORSMiddleware:
@@ -2224,6 +2243,7 @@ def create_app(
             "checkpoint": engine.config.checkpoint,
             "prompt_cache": cache_summary,
             "webui": webui_root is not None,
+            "webui_title": ((engine.config.webui_title or "").strip() or "RKLLM Chat"),
             "web_fetch": engine.config.enable_web_fetch,
             "quickjs": quickjs_available,
             "pyodide": resolved_pyodide_cache is not None,
@@ -4288,6 +4308,7 @@ def create_app(
                 )
             raw_html = asset_path.read_text(encoding="utf-8")
             injected = _inject_harness_token(raw_html, harness_token)
+            injected = _inject_webui_title(injected, engine.config.webui_title)
             return HTMLResponse(
                 content=injected,
                 headers={
@@ -4314,7 +4335,27 @@ def create_app(
 
         @app.get("/manifest.webmanifest", include_in_schema=False)
         async def webui_manifest():
-            return _serve_asset("manifest.webmanifest")
+            custom_title = (engine.config.webui_title or "").strip()
+            if not custom_title:
+                return _serve_asset("manifest.webmanifest")
+            asset_path = webui_root / "manifest.webmanifest"
+            if not asset_path.is_file():
+                raise HTTPException(
+                    status_code=404, detail="WebUI asset 'manifest.webmanifest' not found"
+                )
+            try:
+                manifest_data = json.loads(asset_path.read_text(encoding="utf-8"))
+            except Exception:
+                manifest_data = {}
+            if not isinstance(manifest_data, dict):
+                manifest_data = {}
+            manifest_data["name"] = custom_title
+            manifest_data["short_name"] = custom_title
+            return JSONResponse(
+                content=manifest_data,
+                media_type="application/manifest+json; charset=utf-8",
+                headers={"Cache-Control": "no-cache"},
+            )
 
         @app.get("/sw.js", include_in_schema=False)
         async def webui_sw():

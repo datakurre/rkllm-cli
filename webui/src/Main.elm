@@ -120,6 +120,7 @@ type alias PersistedState =
     { conversations : List Conversation
     , activeId : String
     , settings : Settings
+    , openTabIds : List String
     }
 
 
@@ -203,11 +204,19 @@ type alias PendingJob =
     }
 
 
+type alias QueuedPrompt =
+    { id : Int
+    , text : String
+    , photos : List AttachedPhoto
+    }
+
+
 type alias Conversation =
     { id : String
     , title : String
     , messages : List ChatMessage
     , pendingJob : Maybe PendingJob
+    , queuedPrompts : List QueuedPrompt
     }
 
 
@@ -271,6 +280,7 @@ type alias HealthInfo =
     , pyodide : Bool
     , docs : Bool
     , vision : Bool
+    , webuiTitle : String
     }
 
 
@@ -302,6 +312,7 @@ type alias DeletedChatUndo =
 type alias Model =
     { conversations : List Conversation
     , activeId : String
+    , openTabIds : List String
     , nextMsgId : Int
     , nextConvSeq : Int
     , draft : String
@@ -316,6 +327,9 @@ type alias Model =
     , lastUserPrompt : String
     , attachedFiles : List AttachedFile
     , pendingPhotos : List AttachedPhoto
+    , editingQueuedId : Maybe Int
+    , editingQueuedText : String
+    , forceNextPrompt : Bool
     , errorBanner : Maybe String
     , statusNotice : Maybe String
     , lastDeletedChat : Maybe DeletedChatUndo
@@ -347,6 +361,7 @@ newConversation convId =
     , title = "New chat"
     , messages = []
     , pendingJob = Nothing
+    , queuedPrompts = []
     }
 
 
@@ -357,7 +372,7 @@ init rawFlags =
             Decode.decodeValue flagsDecoder rawFlags
                 |> Result.withDefault { savedState = Nothing, nowMs = 1 }
 
-        ( convs, activeId, settings ) =
+        ( convs, activeId, openTabIds, settings ) =
             case flags.savedState of
                 Just saved ->
                     if List.isEmpty saved.conversations then
@@ -365,7 +380,7 @@ init rawFlags =
                             first =
                                 newConversation ("chat-" ++ String.fromInt flags.nowMs)
                         in
-                        ( [ first ], first.id, saved.settings )
+                        ( [ first ], first.id, [ first.id ], saved.settings )
 
                     else
                         let
@@ -378,26 +393,52 @@ init rawFlags =
                                         |> List.head
                                         |> Maybe.map .id
                                         |> Maybe.withDefault "chat-1"
+
+                            existingIds =
+                                List.map .id saved.conversations
+
+                            validOpenTabs =
+                                saved.openTabIds
+                                    |> List.filter (\tid -> List.member tid existingIds)
+
+                            finalOpenTabs =
+                                if List.isEmpty validOpenTabs then
+                                    [ validActive ]
+
+                                else if List.member validActive validOpenTabs then
+                                    validOpenTabs
+
+                                else
+                                    validOpenTabs ++ [ validActive ]
                         in
-                        ( saved.conversations, validActive, saved.settings )
+                        ( saved.conversations, validActive, finalOpenTabs, saved.settings )
 
                 Nothing ->
                     let
                         first =
                             newConversation ("chat-" ++ String.fromInt flags.nowMs)
                     in
-                    ( [ first ], first.id, defaultSettings )
+                    ( [ first ], first.id, [ first.id ], defaultSettings )
 
         maxMsgId =
-            convs
-                |> List.concatMap .messages
-                |> List.map .id
-                |> List.maximum
-                |> Maybe.withDefault 0
+            max
+                (convs
+                    |> List.concatMap .messages
+                    |> List.map .id
+                    |> List.maximum
+                    |> Maybe.withDefault 0
+                )
+                (convs
+                    |> List.concatMap .queuedPrompts
+                    |> List.map .id
+                    |> List.maximum
+                    |> Maybe.withDefault 0
+                )
 
         model =
             { conversations = convs
             , activeId = activeId
+            , openTabIds = openTabIds
             , nextMsgId = maxMsgId + 1
             , nextConvSeq = flags.nowMs + 1
             , draft = ""
@@ -412,6 +453,9 @@ init rawFlags =
             , lastUserPrompt = ""
             , attachedFiles = []
             , pendingPhotos = []
+            , editingQueuedId = Nothing
+            , editingQueuedText = ""
+            , forceNextPrompt = False
             , errorBanner = Nothing
             , statusNotice = Nothing
             , lastDeletedChat = Nothing
@@ -444,6 +488,12 @@ type Msg
     | SendPrompt
     | SendStarter String
     | AbortGeneration
+    | RemoveQueuedPrompt Int
+    | StartEditQueuedPrompt Int
+    | UpdateEditQueuedText String
+    | SaveEditQueuedPrompt
+    | CancelEditQueuedPrompt
+    | ForceQueuedPrompt Int
     | StreamEventReceived Decode.Value
     | JobEventReceived Decode.Value
     | ToolResultReceived Decode.Value
@@ -458,6 +508,7 @@ type Msg
     | RemovePendingPhoto Int
     | NewChat
     | SelectChat String
+    | CloseChatTab String
     | DeleteChat String
     | UndoDeleteChat
     | DismissUndoDelete
@@ -636,12 +687,16 @@ update msg model =
             sendUserMessage model.draft model
 
         AbortGeneration ->
-            case activePendingJob model of
+            let
+                baseModel =
+                    { model | forceNextPrompt = False }
+            in
+            case activePendingJob baseModel of
                 Just pj ->
                     if String.isEmpty pj.jobId then
                         let
                             cleared =
-                                setConvPendingJob model.activeId Nothing model
+                                setConvPendingJob baseModel.activeId Nothing baseModel
                                     |> (\m ->
                                             { m
                                                 | toolQueue = []
@@ -653,32 +708,32 @@ update msg model =
                         ( cleared, persist cleared )
 
                     else
-                        ( { model
+                        ( { baseModel
                             | toolQueue = []
                             , pendingApproval = Nothing
                             , statusNotice = Just "Cancelling job…"
                           }
                         , cancelJob
                             (Encode.object
-                                [ ( "convId", Encode.string model.activeId )
+                                [ ( "convId", Encode.string baseModel.activeId )
                                 , ( "messageId", Encode.int pj.messageId )
                                 , ( "jobId", Encode.string pj.jobId )
-                                , ( "apiKey", Encode.string model.settings.apiKey )
+                                , ( "apiKey", Encode.string baseModel.settings.apiKey )
                                 ]
                             )
                         )
 
                 Nothing ->
-                    if model.streaming then
-                        ( { model
+                    if baseModel.streaming then
+                        ( { baseModel
                             | toolQueue = []
                             , pendingApproval = Nothing
                           }
                         , abortStream ()
                         )
 
-                    else if model.runningTool /= Nothing then
-                        ( { model
+                    else if baseModel.runningTool /= Nothing then
+                        ( { baseModel
                             | runningTool = Nothing
                             , toolQueue = []
                             , pendingApproval = Nothing
@@ -688,7 +743,7 @@ update msg model =
                         )
 
                     else
-                        ( { model
+                        ( { baseModel
                             | runningTool = Nothing
                             , toolQueue = []
                             , pendingApproval = Nothing
@@ -696,6 +751,137 @@ update msg model =
                           }
                         , Cmd.none
                         )
+
+        RemoveQueuedPrompt qpId ->
+            let
+                updated =
+                    updateActiveQueuedPrompts
+                        (List.filter (\q -> q.id /= qpId))
+                        model
+                        |> (\m ->
+                                if m.editingQueuedId == Just qpId then
+                                    { m | editingQueuedId = Nothing, editingQueuedText = "" }
+
+                                else
+                                    m
+                           )
+            in
+            ( updated, persist updated )
+
+        StartEditQueuedPrompt qpId ->
+            let
+                maybeText =
+                    (activeConversation model).queuedPrompts
+                        |> List.filter (\q -> q.id == qpId)
+                        |> List.head
+                        |> Maybe.map .text
+            in
+            case maybeText of
+                Just txt ->
+                    ( { model | editingQueuedId = Just qpId, editingQueuedText = txt }, Cmd.none )
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        UpdateEditQueuedText txt ->
+            ( { model | editingQueuedText = txt }, Cmd.none )
+
+        SaveEditQueuedPrompt ->
+            case model.editingQueuedId of
+                Just qpId ->
+                    let
+                        trimmed =
+                            String.trim model.editingQueuedText
+
+                        updated =
+                            updateActiveQueuedPrompts
+                                (\list ->
+                                    if String.isEmpty trimmed then
+                                        List.filter (\q -> q.id /= qpId) list
+
+                                    else
+                                        List.map
+                                            (\q ->
+                                                if q.id == qpId then
+                                                    { q | text = trimmed }
+
+                                                else
+                                                    q
+                                            )
+                                            list
+                                )
+                                { model | editingQueuedId = Nothing, editingQueuedText = "" }
+                    in
+                    ( updated, persist updated )
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        CancelEditQueuedPrompt ->
+            ( { model | editingQueuedId = Nothing, editingQueuedText = "" }, Cmd.none )
+
+        ForceQueuedPrompt qpId ->
+            let
+                movedModel =
+                    updateActiveQueuedPrompts (moveQueuedPromptToFront qpId)
+                        { model | editingQueuedId = Nothing, editingQueuedText = "" }
+            in
+            if not (isBusy movedModel) then
+                popAndSendNextQueued movedModel
+
+            else
+                case activePendingJob movedModel of
+                    Just pj ->
+                        if String.isEmpty pj.jobId then
+                            setConvPendingJob movedModel.activeId Nothing movedModel
+                                |> (\m -> { m | toolQueue = [], pendingApproval = Nothing, forceNextPrompt = False })
+                                |> popAndSendNextQueued
+
+                        else
+                            ( { movedModel
+                                | toolQueue = []
+                                , pendingApproval = Nothing
+                                , forceNextPrompt = True
+                                , statusNotice = Just "Stopping current generation to send queued prompt…"
+                              }
+                            , cancelJob
+                                (Encode.object
+                                    [ ( "convId", Encode.string movedModel.activeId )
+                                    , ( "messageId", Encode.int pj.messageId )
+                                    , ( "jobId", Encode.string pj.jobId )
+                                    , ( "apiKey", Encode.string movedModel.settings.apiKey )
+                                    ]
+                                )
+                            )
+
+                    Nothing ->
+                        if movedModel.streaming then
+                            ( { movedModel
+                                | toolQueue = []
+                                , pendingApproval = Nothing
+                                , forceNextPrompt = True
+                                , statusNotice = Just "Stopping current generation to send queued prompt…"
+                              }
+                            , abortStream ()
+                            )
+
+                        else if movedModel.runningTool /= Nothing || movedModel.pendingApproval /= Nothing then
+                            let
+                                stopped =
+                                    { movedModel
+                                        | runningTool = Nothing
+                                        , toolQueue = []
+                                        , pendingApproval = Nothing
+                                        , forceNextPrompt = False
+                                    }
+
+                                ( sentModel, sentCmd ) =
+                                    popAndSendNextQueued stopped
+                            in
+                            ( sentModel, Cmd.batch [ abortTool (), sentCmd ] )
+
+                        else
+                            ( movedModel, Cmd.none )
 
         JobEventReceived rawVal ->
             handleJobEvent rawVal model
@@ -747,12 +933,14 @@ update msg model =
                                 else
                                     updated
                         in
-                        ( finalModel
-                        , Cmd.batch [ persist finalModel, fetchHealth, scrollBottom () ]
-                        )
+                        maybeRunNextQueued finalModel
+                            (Cmd.batch [ persist finalModel, fetchHealth, scrollBottom () ])
 
                 Ok (StreamAborted elapsedMs) ->
                     let
+                        wasForced =
+                            model.forceNextPrompt
+
                         updated =
                             model
                                 |> appendToLastAssistant
@@ -774,13 +962,27 @@ update msg model =
                                             | streaming = False
                                             , toolQueue = []
                                             , pendingApproval = Nothing
-                                            , statusNotice = Just "Generation stopped."
+                                            , forceNextPrompt = False
+                                            , statusNotice =
+                                                if wasForced then
+                                                    Nothing
+
+                                                else
+                                                    Just "Generation stopped."
                                         }
                                    )
                     in
-                    ( updated
-                    , Cmd.batch [ persist updated, fetchHealth ]
-                    )
+                    if wasForced then
+                        let
+                            ( nextModel, nextCmd ) =
+                                popAndSendNextQueued updated
+                        in
+                        ( nextModel, Cmd.batch [ persist nextModel, fetchHealth, nextCmd ] )
+
+                    else
+                        ( updated
+                        , Cmd.batch [ persist updated, fetchHealth ]
+                        )
 
                 Ok (StreamError errMsg) ->
                     let
@@ -789,6 +991,7 @@ update msg model =
                                 | streaming = False
                                 , toolQueue = []
                                 , pendingApproval = Nothing
+                                , forceNextPrompt = False
                                 , errorBanner = Just errMsg
                             }
                     in
@@ -984,6 +1187,7 @@ update msg model =
                         { model
                             | conversations = conv :: model.conversations
                             , activeId = newId
+                            , openTabIds = model.openTabIds ++ [ newId ]
                             , nextConvSeq = model.nextConvSeq + 1
                             , draft = ""
                             , errorBanner = Nothing
@@ -1001,9 +1205,17 @@ update msg model =
 
             else
                 let
+                    nextTabs =
+                        if List.member cid model.openTabIds then
+                            model.openTabIds
+
+                        else
+                            model.openTabIds ++ [ cid ]
+
                     updated =
                         { model
                             | activeId = cid
+                            , openTabIds = nextTabs
                             , errorBanner = Nothing
                             , statusNotice = Nothing
                             , lastDeletedChat = Nothing
@@ -1032,6 +1244,83 @@ update msg model =
                                 Cmd.none
                 in
                 ( updated, Cmd.batch [ persist updated, resetPythonSandbox (), attachCmd, scrollBottom () ] )
+
+        CloseChatTab cid ->
+            let
+                closingActive =
+                    cid == model.activeId
+            in
+            if closingActive && not (canSwitchChat model) then
+                ( model, Cmd.none )
+
+            else
+                let
+                    remainingTabs =
+                        List.filter (\tid -> tid /= cid) model.openTabIds
+                in
+                if not closingActive then
+                    let
+                        updated =
+                            { model | openTabIds = remainingTabs }
+                    in
+                    ( updated, persist updated )
+
+                else
+                    case remainingTabs of
+                        nextActive :: _ ->
+                            let
+                                updated =
+                                    { model
+                                        | activeId = nextActive
+                                        , openTabIds = remainingTabs
+                                        , errorBanner = Nothing
+                                        , statusNotice = Nothing
+                                        , toolRound = 0
+                                    }
+
+                                attachCmd =
+                                    case (activeConversation updated).pendingJob of
+                                        Just pj ->
+                                            if String.isEmpty pj.jobId then
+                                                Cmd.none
+
+                                            else
+                                                attachJob
+                                                    (Encode.object
+                                                        [ ( "convId", Encode.string nextActive )
+                                                        , ( "messageId", Encode.int pj.messageId )
+                                                        , ( "jobId", Encode.string pj.jobId )
+                                                        , ( "afterSeq", Encode.int pj.seq )
+                                                        , ( "apiKey", Encode.string updated.settings.apiKey )
+                                                        ]
+                                                    )
+
+                                        Nothing ->
+                                            Cmd.none
+                            in
+                            ( updated, Cmd.batch [ persist updated, resetPythonSandbox (), attachCmd, scrollBottom () ] )
+
+                        [] ->
+                            let
+                                newId =
+                                    "chat-" ++ String.fromInt model.nextConvSeq
+
+                                fresh =
+                                    newConversation newId
+
+                                updated =
+                                    { model
+                                        | conversations = fresh :: model.conversations
+                                        , activeId = newId
+                                        , openTabIds = [ newId ]
+                                        , nextConvSeq = model.nextConvSeq + 1
+                                        , draft = ""
+                                        , errorBanner = Nothing
+                                        , statusNotice = Nothing
+                                        , toolRound = 0
+                                    }
+                            in
+                            ( updated, Cmd.batch [ persist updated, resetPythonSandbox () ] )
 
         DeleteChat cid ->
             let
@@ -1095,10 +1384,30 @@ update msg model =
                                     }
                                 )
 
+                    nextTabsBase =
+                        List.filter (\tid -> tid /= cid) model.openTabIds
+
+                    nextTabs =
+                        case deleteOutcome.placeholderId of
+                            Just pid ->
+                                if List.member pid nextTabsBase then
+                                    nextTabsBase
+
+                                else
+                                    nextTabsBase ++ [ pid ]
+
+                            Nothing ->
+                                if List.member deleteOutcome.active nextTabsBase then
+                                    nextTabsBase
+
+                                else
+                                    nextTabsBase ++ [ deleteOutcome.active ]
+
                     updated =
                         { model
                             | conversations = deleteOutcome.convs
                             , activeId = deleteOutcome.active
+                            , openTabIds = nextTabs
                             , nextConvSeq = deleteOutcome.seq
                             , lastDeletedChat = undoInfo
                         }
@@ -1336,78 +1645,155 @@ sendUserMessage rawText model =
         trimmed =
             String.trim rawText
 
-        photoUrls =
-            List.map .dataUrl model.pendingPhotos
+        photos =
+            model.pendingPhotos
 
         effectiveContent =
-            if String.isEmpty trimmed && not (List.isEmpty photoUrls) then
+            if String.isEmpty trimmed && not (List.isEmpty photos) then
                 "Describe this image."
 
             else
                 trimmed
     in
-    if isBusy model || (String.isEmpty trimmed && List.isEmpty photoUrls) then
+    if String.isEmpty trimmed && List.isEmpty photos then
         ( model, Cmd.none )
 
-    else
+    else if isBusy model then
         let
-            userMsg =
+            queuedItem =
                 { id = model.nextMsgId
-                , role = UserRole
-                , content = effectiveContent
-                , reasoning = ""
-                , stats = Nothing
-                , toolCalls = []
-                , toolCallId = Nothing
-                , toolName = Nothing
-                , toolOk = True
-                , images = photoUrls
+                , text = effectiveContent
+                , photos = photos
                 }
 
-            assistantMsg =
-                emptyAssistantMessage (model.nextMsgId + 1)
-
-            updatedConvs =
-                List.map
-                    (\conv ->
-                        if conv.id == model.activeId then
-                            let
-                                newTitle =
-                                    if List.isEmpty conv.messages then
-                                        truncateTitle effectiveContent
-
-                                    else
-                                        conv.title
-                            in
-                            { conv
-                                | title = newTitle
-                                , messages = conv.messages ++ [ userMsg, assistantMsg ]
-                            }
-
-                        else
-                            conv
-                    )
-                    model.conversations
-
-            updatedModel =
-                { model
-                    | conversations = updatedConvs
-                    , nextMsgId = model.nextMsgId + 2
-                    , draft = ""
-                    , pendingPhotos = []
-                    , streaming = True
-                    , runningTool = Nothing
-                    , toolQueue = []
-                    , pendingApproval = Nothing
-                    , toolRound = 0
-                    , lastUserPrompt = effectiveContent
-                    , errorBanner = Nothing
-                    , statusNotice = Nothing
-                    , lastDeletedChat = Nothing
-                    , copiedBlockId = Nothing
-                }
+            updated =
+                updateActiveQueuedPrompts (\list -> list ++ [ queuedItem ])
+                    { model
+                        | nextMsgId = model.nextMsgId + 1
+                        , draft = ""
+                        , pendingPhotos = []
+                        , statusNotice = Just "Queued next prompt."
+                    }
         in
-        launchAssistantStream assistantMsg.id updatedModel
+        ( updated, persist updated )
+
+    else
+        sendPreparedPrompt effectiveContent photos model
+
+
+sendPreparedPrompt : String -> List AttachedPhoto -> Model -> ( Model, Cmd Msg )
+sendPreparedPrompt effectiveContent photos model =
+    let
+        photoUrls =
+            List.map .dataUrl photos
+
+        userMsg =
+            { id = model.nextMsgId
+            , role = UserRole
+            , content = effectiveContent
+            , reasoning = ""
+            , stats = Nothing
+            , toolCalls = []
+            , toolCallId = Nothing
+            , toolName = Nothing
+            , toolOk = True
+            , images = photoUrls
+            }
+
+        assistantMsg =
+            emptyAssistantMessage (model.nextMsgId + 1)
+
+        updatedConvs =
+            List.map
+                (\conv ->
+                    if conv.id == model.activeId then
+                        let
+                            newTitle =
+                                if List.isEmpty conv.messages then
+                                    truncateTitle effectiveContent
+
+                                else
+                                    conv.title
+                        in
+                        { conv
+                            | title = newTitle
+                            , messages = conv.messages ++ [ userMsg, assistantMsg ]
+                        }
+
+                    else
+                        conv
+                )
+                model.conversations
+
+        updatedModel =
+            { model
+                | conversations = updatedConvs
+                , nextMsgId = model.nextMsgId + 2
+                , draft = ""
+                , pendingPhotos = []
+                , streaming = True
+                , runningTool = Nothing
+                , toolQueue = []
+                , pendingApproval = Nothing
+                , toolRound = 0
+                , lastUserPrompt = effectiveContent
+                , errorBanner = Nothing
+                , statusNotice = Nothing
+                , lastDeletedChat = Nothing
+                , copiedBlockId = Nothing
+            }
+    in
+    launchAssistantStream assistantMsg.id updatedModel
+
+
+updateActiveQueuedPrompts : (List QueuedPrompt -> List QueuedPrompt) -> Model -> Model
+updateActiveQueuedPrompts fn model =
+    { model
+        | conversations =
+            List.map
+                (\c ->
+                    if c.id == model.activeId then
+                        { c | queuedPrompts = fn c.queuedPrompts }
+
+                    else
+                        c
+                )
+                model.conversations
+    }
+
+
+moveQueuedPromptToFront : Int -> List QueuedPrompt -> List QueuedPrompt
+moveQueuedPromptToFront targetId list =
+    case List.partition (\q -> q.id == targetId) list of
+        ( matched, rest ) ->
+            matched ++ rest
+
+
+popAndSendNextQueued : Model -> ( Model, Cmd Msg )
+popAndSendNextQueued model =
+    case (activeConversation model).queuedPrompts of
+        nextPrompt :: rest ->
+            let
+                dequeuedModel =
+                    updateActiveQueuedPrompts (always rest) model
+            in
+            sendPreparedPrompt nextPrompt.text nextPrompt.photos dequeuedModel
+
+        [] ->
+            ( model, Cmd.none )
+
+
+maybeRunNextQueued : Model -> Cmd Msg -> ( Model, Cmd Msg )
+maybeRunNextQueued model baseCmd =
+    if not (isBusy model) && not (List.isEmpty (activeConversation model).queuedPrompts) then
+        let
+            ( nextModel, nextCmd ) =
+                popAndSendNextQueued model
+        in
+        ( nextModel, Cmd.batch [ baseCmd, nextCmd ] )
+
+    else
+        ( model, baseCmd )
 
 
 emptyAssistantMessage : Int -> ChatMessage
@@ -1466,7 +1852,7 @@ launchAssistantStream placeholderId model =
         enabledTools =
             buildEnabledTools model
 
-        ( activeMessages, autoTrimmedCount ) =
+        packedResult =
             case ( model.settings.autoTrimContext, maybeMaxCtx ) of
                 ( True, Just maxCtx ) ->
                     if maxCtx > 0 then
@@ -1487,32 +1873,49 @@ launchAssistantStream placeholderId model =
                                     |> clamp 512 (maxCtx // 3)
 
                             sysEst =
-                                (String.length model.settings.systemPrompt // 4)
-                                    + (List.length enabledTools * 120)
-                                    + (List.length model.attachedFiles * 80)
-                                    + 128
+                                estimatePromptOverhead model + 96
 
                             msgBudget =
                                 max 512 (maxCtx - reserve - sysEst)
                         in
-                        trimMessagesToBudget msgBudget rawActiveMessages
+                        packMessagesToBudget msgBudget rawActiveMessages
 
                     else
-                        ( rawActiveMessages, 0 )
+                        { messages = rawActiveMessages, compactedCount = 0, droppedCount = 0 }
 
                 _ ->
-                    ( rawActiveMessages, 0 )
+                    { messages = rawActiveMessages, compactedCount = 0, droppedCount = 0 }
+
+        activeMessages =
+            packedResult.messages
 
         trimNotice =
-            if autoTrimmedCount > 0 then
-                Just
-                    ("Auto-trimmed "
-                        ++ String.fromInt autoTrimmedCount
-                        ++ " older message(s) to fit context window."
-                    )
+            case ( packedResult.compactedCount, packedResult.droppedCount ) of
+                ( 0, 0 ) ->
+                    model.statusNotice
 
-            else
-                model.statusNotice
+                ( compacted, 0 ) ->
+                    Just
+                        ("Context packed: compacted "
+                            ++ String.fromInt compacted
+                            ++ " message(s) to fit context window."
+                        )
+
+                ( 0, dropped ) ->
+                    Just
+                        ("Context packed: trimmed "
+                            ++ String.fromInt dropped
+                            ++ " older message(s) to fit context window."
+                        )
+
+                ( compacted, dropped ) ->
+                    Just
+                        ("Context packed: compacted "
+                            ++ String.fromInt compacted
+                            ++ " and trimmed "
+                            ++ String.fromInt dropped
+                            ++ " older message(s) to fit context window."
+                        )
 
         streamReq =
             encodeStreamRequest
@@ -1604,8 +2007,55 @@ groupTurns messages =
         |> List.reverse
 
 
-estimateConversationTokens : Settings -> List AttachedFile -> Conversation -> Int
-estimateConversationTokens settings files conv =
+estimatePromptOverhead : Model -> Int
+estimatePromptOverhead model =
+    let
+        sysBase =
+            String.trim model.settings.systemPrompt
+
+        filesNote =
+            attachedFilesSummary
+                (model.settings.enableJsSandbox || model.settings.enablePySandbox)
+                model.attachedFiles
+
+        fullSys =
+            String.trim (sysBase ++ filesNote)
+
+        sysToks =
+            if String.isEmpty fullSys then
+                0
+
+            else
+                8 + (String.length fullSys // 4)
+
+        toolToks =
+            List.length (buildEnabledTools model) * 120
+    in
+    32 + sysToks + toolToks
+
+
+estimateDraftTokens : Model -> Int
+estimateDraftTokens model =
+    if isBusy model then
+        0
+
+    else
+        let
+            draftChars =
+                String.length (String.trim model.draft)
+
+            photoCount =
+                List.length model.pendingPhotos
+        in
+        if draftChars == 0 && photoCount == 0 then
+            0
+
+        else
+            8 + (draftChars // 4) + (photoCount * 256)
+
+
+estimateConversationTokens : Model -> Conversation -> Int
+estimateConversationTokens model conv =
     let
         findLastWithStats msgs =
             case msgs of
@@ -1628,19 +2078,167 @@ estimateConversationTokens settings files conv =
 
                                 Nothing ->
                                     Nothing
+
+        draftToks =
+            estimateDraftTokens model
     in
     case findLastWithStats conv.messages of
         Just ( baseTokens, afterMsgs ) ->
-            baseTokens + List.sum (List.map estimateMessageTokens afterMsgs)
+            baseTokens + List.sum (List.map estimateMessageTokens afterMsgs) + draftToks
 
         Nothing ->
+            estimatePromptOverhead model + List.sum (List.map estimateMessageTokens conv.messages) + draftToks
+
+
+compactTextHeadTail : Int -> Int -> String -> String
+compactTextHeadTail headChars tailChars text =
+    let
+        totalLen =
+            String.length text
+
+        minKeep =
+            headChars + tailChars + 48
+    in
+    if totalLen <= minKeep then
+        text
+
+    else
+        let
+            omitted =
+                totalLen - headChars - tailChars
+        in
+        String.left headChars text
+            ++ "\n...[compacted "
+            ++ String.fromInt omitted
+            ++ " chars]...\n"
+            ++ String.right tailChars text
+
+
+packMessagesToBudget :
+    Int
+    -> List ChatMessage
+    -> { messages : List ChatMessage, compactedCount : Int, droppedCount : Int }
+packMessagesToBudget budget messages =
+    let
+        sumTokens msgs =
+            List.sum (List.map estimateMessageTokens msgs)
+
+        stripTurnReasoning turn =
+            List.foldr
+                (\m ( accMsgs, accCount ) ->
+                    if m.role == AssistantRole && not (String.isEmpty m.reasoning) then
+                        ( { m | reasoning = "" } :: accMsgs, accCount + 1 )
+
+                    else
+                        ( m :: accMsgs, accCount )
+                )
+                ( [], 0 )
+                turn
+
+        compactTurnTools headChars tailChars turn =
+            List.foldr
+                (\m ( accMsgs, accCount ) ->
+                    if m.role == ToolRole && String.length m.content > (headChars + tailChars + 48) then
+                        ( { m | content = compactTextHeadTail headChars tailChars m.content } :: accMsgs
+                        , accCount + 1
+                        )
+
+                    else
+                        ( m :: accMsgs, accCount )
+                )
+                ( [], 0 )
+                turn
+
+        mapOlderTurns fn turns =
             let
-                sysToks =
-                    (String.length settings.systemPrompt // 4)
-                        + (List.length files * 80)
-                        + 32
+                total =
+                    List.length turns
             in
-            sysToks + List.sum (List.map estimateMessageTokens conv.messages)
+            List.indexedMap
+                (\idx turn ->
+                    if idx + 1 < total then
+                        fn turn
+
+                    else
+                        ( turn, 0 )
+                )
+                turns
+                |> List.foldr
+                    (\( t, c ) ( accT, accC ) -> ( t :: accT, c + accC ))
+                    ( [], 0 )
+    in
+    if sumTokens messages <= budget then
+        { messages = messages, compactedCount = 0, droppedCount = 0 }
+
+    else
+        let
+            turns1 =
+                groupTurns messages
+
+            -- Pass 1: strip reasoning from older turns
+            ( turns2, reasoningCompacted ) =
+                mapOlderTurns stripTurnReasoning turns1
+
+            msgs2 =
+                List.concat turns2
+        in
+        if sumTokens msgs2 <= budget then
+            { messages = msgs2, compactedCount = reasoningCompacted, droppedCount = 0 }
+
+        else
+            let
+                -- Pass 2: compact bulky tool outputs in older turns
+                ( turns3, toolsCompacted ) =
+                    mapOlderTurns (compactTurnTools 240 120) turns2
+
+                msgs3 =
+                    List.concat turns3
+            in
+            if sumTokens msgs3 <= budget then
+                { messages = msgs3
+                , compactedCount = reasoningCompacted + toolsCompacted
+                , droppedCount = 0
+                }
+
+            else
+                let
+                    -- Pass 3: drop whole oldest turns until within budget (keeping latest turn)
+                    ( keptMsgs, droppedCount ) =
+                        trimMessagesToBudget budget msgs3
+                in
+                if sumTokens keptMsgs <= budget then
+                    { messages = keptMsgs
+                    , compactedCount = reasoningCompacted + toolsCompacted
+                    , droppedCount = droppedCount
+                    }
+
+                else
+                    let
+                        -- Pass 4: last-resort compaction of older tool outputs inside the latest turn
+                        latestLen =
+                            List.length keptMsgs
+
+                        ( finalMsgs, latestCompacted ) =
+                            List.indexedMap
+                                (\idx m ->
+                                    if idx + 1 < latestLen && m.role == ToolRole && String.length m.content > 648 then
+                                        ( { m | content = compactTextHeadTail 400 200 m.content }, 1 )
+
+                                    else if idx + 1 < latestLen && m.role == AssistantRole && not (String.isEmpty m.reasoning) then
+                                        ( { m | reasoning = "" }, 1 )
+
+                                    else
+                                        ( m, 0 )
+                                )
+                                keptMsgs
+                                |> List.foldr
+                                    (\( m, c ) ( accM, accC ) -> ( m :: accM, c + accC ))
+                                    ( [], 0 )
+                    in
+                    { messages = finalMsgs
+                    , compactedCount = reasoningCompacted + toolsCompacted + latestCompacted
+                    , droppedCount = droppedCount
+                    }
 
 
 trimMessagesToBudget : Int -> List ChatMessage -> ( List ChatMessage, Int )
@@ -1799,9 +2397,8 @@ finishAsyncConversationTurn convId msgId stats model =
                     else
                         { updated | statusNotice = Nothing }
             in
-            ( finalModel
-            , Cmd.batch [ persist finalModel, fetchHealth, scrollBottom () ]
-            )
+            maybeRunNextQueued finalModel
+                (Cmd.batch [ persist finalModel, fetchHealth, scrollBottom () ])
 
     else
         let
@@ -1965,6 +2562,9 @@ handleJobEvent rawVal model =
 
         Ok (JobCancelled ev) ->
             let
+                wasForced =
+                    model.forceNextPrompt && ev.convId == model.activeId
+
                 updated =
                     model
                         |> updateConvMessage ev.convId
@@ -1987,11 +2587,30 @@ handleJobEvent rawVal model =
                                 { m
                                     | toolQueue = []
                                     , pendingApproval = Nothing
-                                    , statusNotice = Just "Generation stopped."
+                                    , forceNextPrompt =
+                                        if wasForced then
+                                            False
+
+                                        else
+                                            m.forceNextPrompt
+                                    , statusNotice =
+                                        if wasForced then
+                                            Nothing
+
+                                        else
+                                            Just "Generation stopped."
                                 }
                            )
             in
-            ( updated, Cmd.batch [ persist updated, fetchHealth ] )
+            if wasForced then
+                let
+                    ( nextModel, nextCmd ) =
+                        popAndSendNextQueued updated
+                in
+                ( nextModel, Cmd.batch [ persist nextModel, fetchHealth, nextCmd ] )
+
+            else
+                ( updated, Cmd.batch [ persist updated, fetchHealth ] )
 
         Ok (JobError ev) ->
             let
@@ -2001,6 +2620,7 @@ handleJobEvent rawVal model =
                                 { m
                                     | toolQueue = []
                                     , pendingApproval = Nothing
+                                    , forceNextPrompt = False
                                     , errorBanner = Just ev.message
                                     , statusNotice = Nothing
                                 }
@@ -2603,6 +3223,7 @@ persist model =
             [ ( "conversations", Encode.list encodeConversation model.conversations )
             , ( "activeId", Encode.string model.activeId )
             , ( "settings", encodeSettings model.settings )
+            , ( "openTabIds", Encode.list Encode.string model.openTabIds )
             ]
         )
 
@@ -2666,6 +3287,7 @@ type alias ServerCaps =
     , pyodide : Bool
     , docs : Bool
     , vision : Bool
+    , webuiTitle : String
     }
 
 
@@ -2719,6 +3341,24 @@ isAllowAllTools model =
         && (not caps.pyodide || s.enablePySandbox)
 
 
+sidebarBrandTitle : Model -> String
+sidebarBrandTitle model =
+    case model.health of
+        HealthOk h ->
+            let
+                t =
+                    String.trim h.webuiTitle
+            in
+            if String.isEmpty t || t == "RKLLM Chat" then
+                "RKLLM"
+
+            else
+                t
+
+        _ ->
+            "RKLLM"
+
+
 viewSidebar : Model -> Html Msg
 viewSidebar model =
     let
@@ -2734,8 +3374,8 @@ viewSidebar model =
         ]
         [ div [ Attr.class "sidebar-header" ]
             [ div [ Attr.class "brand" ]
-                [ img [ Attr.src "/icon.svg", Attr.alt "RKLLM" ] []
-                , span [] [ text "RKLLM" ]
+                [ img [ Attr.src "/icon.svg", Attr.alt (sidebarBrandTitle model) ] []
+                , span [] [ text (sidebarBrandTitle model) ]
                 ]
             , div [ Attr.class "sidebar-header-actions" ]
                 [ button
@@ -2758,7 +3398,7 @@ viewSidebar model =
         , div [ Attr.class "drawer-toggles" ]
             [ viewToggleChip
                 { label = "Thinking"
-                , title = "Enable model reasoning / thinking mode"
+                , title = "Send enable_thinking in requests (disable to skip reasoning tokens and save context)"
                 , active = model.settings.enableThinking
                 , icon = Icons.sparkles 14
                 , msg = ToggleThinking
@@ -2962,7 +3602,8 @@ viewDrawerSettings model caps =
             caps.webFetch || caps.quickjs || caps.pyodide
     in
     div [ Attr.class "drawer-settings" ]
-        [ if hasAnyTool then
+        [ viewModelSettingField model
+        , if hasAnyTool then
             div [ Attr.class "field" ]
                 [ label
                     [ Attr.class "toggle-pill"
@@ -3057,6 +3698,78 @@ viewDrawerSettings model caps =
         ]
 
 
+viewModelSettingField : Model -> Html Msg
+viewModelSettingField model =
+    case model.health of
+        HealthOk h ->
+            let
+                availableModels =
+                    if List.isEmpty h.models then
+                        [ h.model ]
+
+                    else if List.member h.model h.models then
+                        h.models
+
+                    else
+                        h.model :: h.models
+
+                shownModel =
+                    model.switchingModel
+                        |> Maybe.withDefault
+                            (h.switchingTo |> Maybe.withDefault h.model)
+            in
+            div [ Attr.class "field" ]
+                [ label [] [ text "Active Model" ]
+                , if List.length availableModels > 1 then
+                    select
+                        [ Attr.class "settings-model-select"
+                        , Attr.attribute "aria-label" "Select active NPU model"
+                        , Attr.title "Switch active RKLLM model on NPU"
+                        , Attr.disabled (isBusy model)
+                        , Events.onInput SelectModel
+                        ]
+                        (List.map
+                            (\mid ->
+                                option
+                                    [ Attr.value mid
+                                    , Attr.selected (mid == shownModel)
+                                    ]
+                                    [ text
+                                        (if model.switchingModel == Just mid || h.switchingTo == Just mid then
+                                            mid ++ " (loading…)"
+
+                                         else
+                                            mid
+                                        )
+                                    ]
+                            )
+                            availableModels
+                        )
+
+                  else
+                    div
+                        [ Attr.class "model-pill"
+                        , Attr.style "width" "100%"
+                        , Attr.style "justify-content" "flex-start"
+                        ]
+                        [ span [ Attr.class "status-dot ok" ] []
+                        , span [ Attr.class "model-pill-name" ] [ text h.model ]
+                        ]
+                ]
+
+        HealthLoading ->
+            div [ Attr.class "field" ]
+                [ label [] [ text "Active Model" ]
+                , span [ Attr.style "font-size" "12.5px", Attr.style "color" "var(--text-muted)" ] [ text "Connecting…" ]
+                ]
+
+        HealthError _ ->
+            div [ Attr.class "field" ]
+                [ label [] [ text "Active Model" ]
+                , span [ Attr.style "font-size" "12.5px", Attr.style "color" "var(--danger)" ] [ text "Offline" ]
+                ]
+
+
 viewChatItem : Model -> Conversation -> Html Msg
 viewChatItem model conv =
     let
@@ -3132,92 +3845,32 @@ viewChatItem model conv =
 viewTopbar : Model -> Html Msg
 viewTopbar model =
     let
-        ( dotClass, pillContent ) =
+        ( dotClass, dotTitle ) =
             case model.health of
                 HealthLoading ->
-                    ( "status-dot"
-                    , [ span [ Attr.class "model-pill-name" ] [ text "Connecting…" ] ]
-                    )
+                    ( "status-dot", "Connecting…" )
 
                 HealthError _ ->
-                    ( "status-dot err"
-                    , [ span
-                            [ Attr.class "model-pill-name"
-                            , Events.onClick RefreshHealth
-                            , Attr.style "cursor" "pointer"
-                            , Attr.title "Retry connection"
-                            ]
-                            [ text "Offline" ]
-                      ]
-                    )
+                    ( "status-dot err", "Offline — click to retry" )
 
                 HealthOk h ->
                     let
                         isSwitching =
                             model.switchingModel /= Nothing || h.switchingTo /= Nothing
-
-                        dot =
-                            if h.busy || isBusy model || isSwitching then
-                                "status-dot busy"
-
-                            else
-                                "status-dot ok"
-
-                        availableModels =
-                            if List.isEmpty h.models then
-                                [ h.model ]
-
-                            else if List.member h.model h.models then
-                                h.models
-
-                            else
-                                h.model :: h.models
-
-                        shownModel =
-                            model.switchingModel
-                                |> Maybe.withDefault
-                                    (h.switchingTo |> Maybe.withDefault h.model)
                     in
-                    if List.length availableModels > 1 then
-                        ( dot
-                        , [ select
-                                [ Attr.class "model-select"
-                                , Attr.attribute "aria-label" "Select active NPU model"
-                                , Attr.title "Switch active RKLLM model on NPU"
-                                , Attr.disabled (isBusy model)
-                                , Events.onInput SelectModel
-                                ]
-                                (List.map
-                                    (\mid ->
-                                        option
-                                            [ Attr.value mid
-                                            , Attr.selected (mid == shownModel)
-                                            ]
-                                            [ text
-                                                (if model.switchingModel == Just mid || h.switchingTo == Just mid then
-                                                    mid ++ " (loading…)"
-
-                                                 else
-                                                    mid
-                                                )
-                                            ]
-                                    )
-                                    availableModels
-                                )
-                          ]
-                        )
+                    if h.busy || isBusy model || isSwitching then
+                        ( "status-dot busy", h.model ++ " · Busy (click to refresh)" )
 
                     else
-                        ( dot
-                        , [ span
-                                [ Attr.class "model-pill-name"
-                                , Events.onClick RefreshHealth
-                                , Attr.style "cursor" "pointer"
-                                , Attr.title "Click to refresh server status"
-                                ]
-                                [ text h.model ]
-                          ]
-                        )
+                        ( "status-dot ok", h.model ++ " · Ready (click to refresh)" )
+
+        openTabs =
+            model.openTabIds
+                |> List.filterMap (\tid -> conversationById tid model)
+
+        tabBar =
+            div [ Attr.class "chat-tabs", Attr.attribute "role" "tablist", Attr.attribute "aria-label" "Open chats" ]
+                (List.map (viewTopbarTab model) openTabs)
 
         queueBadge =
             case model.health of
@@ -3312,16 +3965,14 @@ viewTopbar model =
                   else
                     text ""
                 ]
-            , div [ Attr.class "model-pill" ]
-                (span
-                    [ Attr.class dotClass
-                    , Attr.title "Click to refresh server status"
-                    , Attr.style "cursor" "pointer"
-                    , Events.onClick RefreshHealth
-                    ]
-                    []
-                    :: pillContent
-                )
+            , span
+                [ Attr.class dotClass
+                , Attr.title dotTitle
+                , Attr.style "cursor" "pointer"
+                , Events.onClick RefreshHealth
+                ]
+                []
+            , tabBar
             , queueBadge
             ]
         , div [ Attr.class "topbar-right" ]
@@ -3338,6 +3989,58 @@ viewTopbar model =
         ]
 
 
+viewTopbarTab : Model -> Conversation -> Html Msg
+viewTopbarTab model conv =
+    let
+        isActive =
+            conv.id == model.activeId
+
+        closeDisabled =
+            isActive && not (canSwitchChat model)
+
+        selectDisabled =
+            not (canSwitchChat model)
+    in
+    div
+        [ Attr.classList
+            [ ( "chat-tab", True )
+            , ( "active", isActive )
+            ]
+        , Attr.attribute "role" "tab"
+        , Attr.attribute "aria-selected"
+            (if isActive then
+                "true"
+
+             else
+                "false"
+            )
+        ]
+        [ button
+            [ Attr.type_ "button"
+            , Attr.class "chat-tab-btn"
+            , Attr.title conv.title
+            , Attr.disabled selectDisabled
+            , Events.onClick (SelectChat conv.id)
+            ]
+            [ if conv.pendingJob /= Nothing then
+                span [ Attr.class "chat-tab-dot", Attr.title "Generation in progress" ] []
+
+              else
+                text ""
+            , span [ Attr.class "chat-tab-title" ] [ text conv.title ]
+            ]
+        , button
+            [ Attr.type_ "button"
+            , Attr.class "chat-tab-close"
+            , Attr.title "Close tab (keeps chat in sidebar)"
+            , Attr.attribute "aria-label" ("Close tab " ++ conv.title)
+            , Attr.disabled closeDisabled
+            , Events.onClick (CloseChatTab conv.id)
+            ]
+            [ Icons.close 11 ]
+        ]
+
+
 viewContextBadge : Model -> Html Msg
 viewContextBadge model =
     let
@@ -3349,7 +4052,7 @@ viewContextBadge model =
             if h.maxContextLen > 0 then
                 let
                     used =
-                        estimateConversationTokens model.settings model.attachedFiles conv
+                        estimateConversationTokens model conv
 
                     pct =
                         (used * 100) // h.maxContextLen
@@ -3577,7 +4280,7 @@ viewContextWarningBanner model conv =
             if h.maxContextLen > 0 && not (List.isEmpty conv.messages) then
                 let
                     used =
-                        estimateConversationTokens model.settings model.attachedFiles conv
+                        estimateConversationTokens model conv
 
                     pct =
                         (used * 100) // h.maxContextLen
@@ -4101,6 +4804,7 @@ viewComposer model =
 
             Nothing ->
                 text ""
+        , viewQueuedPromptsBar model
         , if not hasAttachments then
             text ""
 
@@ -4156,7 +4860,7 @@ viewComposer model =
                     [ Attr.class "btn-icon composer-icon-btn"
                     , Attr.title "Take a photo or choose an image"
                     , Attr.attribute "aria-label" "Attach photo"
-                    , Attr.disabled (isBusy model)
+                    , Attr.disabled (model.switchingModel /= Nothing)
                     , Events.onClick PickPhotos
                     ]
                     [ Icons.camera 18 ]
@@ -4165,34 +4869,222 @@ viewComposer model =
                 text ""
             , textarea
                 [ Attr.id "composer-input"
-                , Attr.placeholder "Message…"
+                , Attr.placeholder
+                    (if isBusy model then
+                        "Queue next prompt…"
+
+                     else
+                        "Message…"
+                    )
                 , Attr.rows 1
                 , Attr.value model.draft
-                , Attr.disabled (isBusy model)
+                , Attr.disabled (model.switchingModel /= Nothing)
                 , Events.onInput UpdateDraft
                 , onEnterSend SendPrompt
                 ]
                 []
-            , if isBusy model then
+            , viewComposerSendButton model
+            ]
+        ]
+
+
+viewComposerSendButton : Model -> Html Msg
+viewComposerSendButton model =
+    let
+        conv =
+            activeConversation model
+
+        ( ringHtml, ctxHint ) =
+            case model.health of
+                HealthOk h ->
+                    if h.maxContextLen > 0 then
+                        let
+                            used =
+                                estimateConversationTokens model conv
+
+                            pct =
+                                (used * 100) // h.maxContextLen
+
+                            ratio =
+                                toFloat used / toFloat h.maxContextLen
+
+                            levelClass =
+                                if pct >= 90 then
+                                    "crit"
+
+                                else if pct >= 75 then
+                                    "warn"
+
+                                else
+                                    ""
+
+                            hint =
+                                " · Context: "
+                                    ++ formatTokensCompact used
+                                    ++ " / "
+                                    ++ formatTokensCompact h.maxContextLen
+                                    ++ " tok ("
+                                    ++ String.fromInt pct
+                                    ++ "%)"
+                        in
+                        ( Icons.contextRing ratio levelClass, hint )
+
+                    else
+                        ( text "", "" )
+
+                _ ->
+                    ( text "", "" )
+
+        hasDraftToQueue =
+            not (String.isEmpty (String.trim model.draft)) || not (List.isEmpty model.pendingPhotos)
+
+        actionBtn =
+            if isBusy model then
                 button
                     [ Attr.class "btn-icon btn-danger composer-send-btn"
-                    , Attr.title "Stop"
+                    , Attr.title ("Stop" ++ ctxHint)
                     , Attr.attribute "aria-label" "Stop generation"
                     , Events.onClick AbortGeneration
                     ]
-                    [ Icons.stopSquare 15 ]
+                    [ Icons.stopSquare 14 ]
 
-              else
+            else
                 button
                     [ Attr.class "btn-icon btn-primary composer-send-btn"
-                    , Attr.title "Send"
+                    , Attr.title ("Send" ++ ctxHint)
                     , Attr.attribute "aria-label" "Send message"
-                    , Attr.disabled (String.isEmpty (String.trim model.draft) && List.isEmpty model.pendingPhotos)
+                    , Attr.disabled (not hasDraftToQueue)
                     , Events.onClick SendPrompt
                     ]
-                    [ Icons.arrowUp 18 ]
+                    [ Icons.arrowUp 17 ]
+    in
+    div [ Attr.style "display" "inline-flex", Attr.style "align-items" "center" ]
+        [ if isBusy model && hasDraftToQueue then
+            button
+                [ Attr.class "btn-icon btn-primary composer-queue-btn"
+                , Attr.title "Queue next prompt (Enter)"
+                , Attr.attribute "aria-label" "Queue next prompt"
+                , Events.onClick SendPrompt
+                ]
+                [ Icons.arrowUp 15 ]
+
+          else
+            text ""
+        , div [ Attr.class "composer-send-wrap" ]
+            [ ringHtml
+            , actionBtn
             ]
         ]
+
+
+viewQueuedPromptsBar : Model -> Html Msg
+viewQueuedPromptsBar model =
+    let
+        conv =
+            activeConversation model
+    in
+    if List.isEmpty conv.queuedPrompts then
+        text ""
+
+    else
+        div [ Attr.class "queued-bar" ]
+            (List.indexedMap (viewQueuedItem model) conv.queuedPrompts)
+
+
+viewQueuedItem : Model -> Int -> QueuedPrompt -> Html Msg
+viewQueuedItem model idx qp =
+    let
+        badgeLabel =
+            if idx == 0 then
+                "Next"
+
+            else
+                "#" ++ String.fromInt (idx + 1)
+
+        photoLabel =
+            if List.isEmpty qp.photos then
+                text ""
+
+            else
+                span [ Attr.class "queued-photos" ]
+                    [ text ("[" ++ String.fromInt (List.length qp.photos) ++ " img]") ]
+    in
+    if model.editingQueuedId == Just qp.id then
+        div [ Attr.class "queued-item" ]
+            [ span [ Attr.class "queued-badge" ] [ text badgeLabel ]
+            , input
+                [ Attr.class "queued-edit-input"
+                , Attr.value model.editingQueuedText
+                , Events.onInput UpdateEditQueuedText
+                , onQueuedEditKeyDown
+                ]
+                []
+            , photoLabel
+            , div [ Attr.class "queued-actions" ]
+                [ button
+                    [ Attr.class "btn-icon btn-icon-xs"
+                    , Attr.title "Save edit"
+                    , Attr.attribute "aria-label" "Save queued prompt"
+                    , Events.onClick SaveEditQueuedPrompt
+                    ]
+                    [ Icons.check 12 ]
+                , button
+                    [ Attr.class "btn-icon btn-icon-xs"
+                    , Attr.title "Cancel edit"
+                    , Attr.attribute "aria-label" "Cancel edit"
+                    , Events.onClick CancelEditQueuedPrompt
+                    ]
+                    [ Icons.close 12 ]
+                ]
+            ]
+
+    else
+        div [ Attr.class "queued-item" ]
+            [ span [ Attr.class "queued-badge" ] [ text badgeLabel ]
+            , span [ Attr.class "queued-text", Attr.title qp.text ] [ text qp.text ]
+            , photoLabel
+            , div [ Attr.class "queued-actions" ]
+                [ button
+                    [ Attr.class "btn-icon btn-icon-xs"
+                    , Attr.title "Force send now (stop current & send)"
+                    , Attr.attribute "aria-label" "Force send queued prompt"
+                    , Events.onClick (ForceQueuedPrompt qp.id)
+                    ]
+                    [ Icons.arrowUp 12 ]
+                , button
+                    [ Attr.class "btn-icon btn-icon-xs"
+                    , Attr.title "Edit queued prompt"
+                    , Attr.attribute "aria-label" "Edit queued prompt"
+                    , Events.onClick (StartEditQueuedPrompt qp.id)
+                    ]
+                    [ Icons.pencil 12 ]
+                , button
+                    [ Attr.class "btn-icon btn-icon-xs"
+                    , Attr.title "Remove queued prompt"
+                    , Attr.attribute "aria-label" "Remove queued prompt"
+                    , Events.onClick (RemoveQueuedPrompt qp.id)
+                    ]
+                    [ Icons.close 12 ]
+                ]
+            ]
+
+
+onQueuedEditKeyDown : Html.Attribute Msg
+onQueuedEditKeyDown =
+    Events.preventDefaultOn "keydown"
+        (Decode.field "key" Decode.string
+            |> Decode.map
+                (\key ->
+                    if key == "Enter" then
+                        ( SaveEditQueuedPrompt, True )
+
+                    else if key == "Escape" then
+                        ( CancelEditQueuedPrompt, True )
+
+                    else
+                        ( NoOp, False )
+                )
+        )
 
 
 onEnterSend : Msg -> Html.Attribute Msg
@@ -4414,10 +5306,11 @@ flagsDecoder =
 
 persistedStateDecoder : Decoder PersistedState
 persistedStateDecoder =
-    Decode.map3 PersistedState
+    Decode.map4 PersistedState
         (Decode.field "conversations" (Decode.list conversationDecoder))
         (Decode.field "activeId" Decode.string)
         (Decode.field "settings" settingsDecoder)
+        (optionalField "openTabIds" (Decode.list Decode.string) [])
 
 
 optionalField : String -> Decoder a -> a -> Decoder a
@@ -4458,6 +5351,14 @@ pendingJobDecoder =
         |> andMap (optionalField "offline" Decode.bool False)
 
 
+queuedPromptDecoder : Decoder QueuedPrompt
+queuedPromptDecoder =
+    Decode.map3 QueuedPrompt
+        (Decode.field "id" Decode.int)
+        (Decode.field "text" Decode.string)
+        (optionalField "photos" (Decode.list attachedPhotoDecoder) [])
+
+
 conversationDecoder : Decoder Conversation
 conversationDecoder =
     Decode.succeed Conversation
@@ -4465,6 +5366,7 @@ conversationDecoder =
         |> andMap (Decode.field "title" Decode.string)
         |> andMap (Decode.field "messages" (Decode.list messageDecoder))
         |> andMap (optionalField "pendingJob" (Decode.nullable pendingJobDecoder) Nothing)
+        |> andMap (optionalField "queuedPrompts" (Decode.list queuedPromptDecoder) [])
 
 
 toolCallDecoder : Decoder ToolCall
@@ -4572,6 +5474,7 @@ healthDecoder =
         |> andMap (optionalField "pyodide" Decode.bool False)
         |> andMap (optionalField "docs" Decode.bool False)
         |> andMap (optionalField "vision" Decode.bool False)
+        |> andMap (optionalField "webui_title" Decode.string "RKLLM Chat")
 
 
 healthPollDecoder : Decoder (Maybe HealthInfo)
@@ -5027,6 +5930,24 @@ encodePendingJob pj =
         ]
 
 
+encodeQueuedPrompt : QueuedPrompt -> Encode.Value
+encodeQueuedPrompt qp =
+    Encode.object
+        [ ( "id", Encode.int qp.id )
+        , ( "text", Encode.string qp.text )
+        , ( "photos"
+          , Encode.list
+                (\p ->
+                    Encode.object
+                        [ ( "name", Encode.string p.name )
+                        , ( "dataUrl", Encode.string p.dataUrl )
+                        ]
+                )
+                qp.photos
+          )
+        ]
+
+
 encodeConversation : Conversation -> Encode.Value
 encodeConversation c =
     Encode.object
@@ -5041,6 +5962,7 @@ encodeConversation c =
                 Nothing ->
                     Encode.null
           )
+        , ( "queuedPrompts", Encode.list encodeQueuedPrompt c.queuedPrompts )
         ]
 
 
@@ -5255,7 +6177,7 @@ encodeStreamRequest req =
                                     ]
 
                                 reasoningField =
-                                    if String.isEmpty m.reasoning then
+                                    if not req.settings.enableThinking || String.isEmpty m.reasoning then
                                         []
 
                                     else

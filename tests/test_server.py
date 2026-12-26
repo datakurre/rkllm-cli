@@ -1213,6 +1213,48 @@ def test_webui_static_serving(tmp_path):
     run_with_engine(engine, scenario)
 
 
+def test_webui_custom_title_injection_and_manifest(tmp_path):
+    (tmp_path / "index.html").write_text(
+        '<html><head><meta name="apple-mobile-web-app-title" content="RKLLM" />'
+        "<title>RKLLM Chat</title></head><body></body></html>",
+        encoding="utf-8",
+    )
+    (tmp_path / "manifest.webmanifest").write_text(
+        '{"name":"RKLLM Chat","short_name":"RKLLM","display":"standalone"}',
+        encoding="utf-8",
+    )
+
+    fake = MockStreamingRKLLMLib()
+    cfg = ServerConfig(
+        model_path="/models/Qwen3.5-9B.rkllm",
+        model_name="Qwen/Qwen3.5-9B",
+        webui_dir=str(tmp_path),
+        webui_title='Mind2 "Local" <AI>',
+    )
+    engine = RKLLMServerEngine(cfg, rkllm_lib=fake)
+
+    async def scenario(app):
+        s_h, _, b_h = await asgi_request(app, "GET", "/health")
+        assert s_h == 200
+        assert json.loads(b_h)["webui_title"] == 'Mind2 "Local" <AI>'
+
+        s_idx, _, b_idx = await asgi_request(app, "GET", "/")
+        assert s_idx == 200
+        html_out = b_idx.decode("utf-8")
+        assert '<title>Mind2 "Local" &lt;AI&gt;</title>' in html_out
+        assert 'content="Mind2 &quot;Local&quot; &lt;AI&gt;"' in html_out
+
+        s_man, h_man, b_man = await asgi_request(app, "GET", "/manifest.webmanifest")
+        assert s_man == 200
+        assert "application/manifest+json" in h_man["content-type"]
+        manifest = json.loads(b_man)
+        assert manifest["name"] == 'Mind2 "Local" <AI>'
+        assert manifest["short_name"] == 'Mind2 "Local" <AI>'
+        assert manifest["display"] == "standalone"
+
+    run_with_engine(engine, scenario)
+
+
 def test_streaming_errors_and_context_length_exceeded():
     # 1. Pre-stream error with oversized prompt returns HTTP 400 context_length_exceeded
     #    (not HTTP 200 with silent empty finish_reason="stop" and [DONE])
