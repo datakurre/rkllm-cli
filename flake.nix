@@ -167,7 +167,7 @@
                   RKLLM_PYODIDE_CACHE_DIR = toString cfg.pyodideCacheDir;
                 };
               serviceConfig = {
-                ExecStart = lib.concatStringsSep " " (
+                ExecStart = lib.escapeShellArgs (
                   [
                     "${lib.getExe cfg.package}"
                     "serve"

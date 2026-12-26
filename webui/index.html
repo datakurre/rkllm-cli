@@ -1768,14 +1768,68 @@
   <input id="local-photo-input" type="file" multiple accept="image/*" style="display:none;" />
   <script src="/elm.js"></script>
   <script>
-    (function () {
+    (async function () {
       const STORAGE_KEY = "rkllm_pwa_state_v2";
-      let saved = null;
-      try {
-        const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem("rkllm_pwa_state_v1");
-        if (raw) saved = JSON.parse(raw);
-      } catch (_) {
-        saved = null;
+      const IDB_NAME = "rkllm_webui_db";
+      const IDB_VERSION = 1;
+      let idbPromise = null;
+
+      function openWebuiDb() {
+        if (typeof indexedDB === "undefined") return Promise.resolve(null);
+        if (idbPromise) return idbPromise;
+        idbPromise = new Promise((resolve) => {
+          try {
+            const req = indexedDB.open(IDB_NAME, IDB_VERSION);
+            req.onupgradeneeded = () => {
+              const db = req.result;
+              if (!db.objectStoreNames.contains("kv")) db.createObjectStore("kv");
+              if (!db.objectStoreNames.contains("threads")) {
+                db.createObjectStore("threads", { keyPath: "id" });
+              }
+              if (!db.objectStoreNames.contains("messages")) {
+                const msgStore = db.createObjectStore("messages", { keyPath: "id" });
+                msgStore.createIndex("thread_id", "thread_id", { unique: false });
+              }
+              if (!db.objectStoreNames.contains("outbox")) {
+                const obStore = db.createObjectStore("outbox", { keyPath: "idempotency_key" });
+                obStore.createIndex("thread_id", "thread_id", { unique: false });
+              }
+              if (!db.objectStoreNames.contains("blobs")) {
+                db.createObjectStore("blobs", { keyPath: "id" });
+              }
+            };
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => resolve(null);
+          } catch (_) {
+            resolve(null);
+          }
+        });
+        return idbPromise;
+      }
+
+      async function idbLoadAppState() {
+        const db = await openWebuiDb();
+        if (!db) return null;
+        return new Promise((resolve) => {
+          try {
+            const tx = db.transaction(["kv"], "readonly");
+            const req = tx.objectStore("kv").get("state");
+            req.onsuccess = () => resolve(req.result || null);
+            req.onerror = () => resolve(null);
+          } catch (_) {
+            resolve(null);
+          }
+        });
+      }
+
+      let saved = await idbLoadAppState();
+      if (!saved) {
+        try {
+          const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem("rkllm_pwa_state_v1");
+          if (raw) saved = JSON.parse(raw);
+        } catch (_) {
+          saved = null;
+        }
       }
 
       const colorSchemeMedia = window.matchMedia ? window.matchMedia("(prefers-color-scheme: light)") : null;
@@ -2698,47 +2752,11 @@
         });
       }
 
-      // IndexedDB (rkllm_webui_db) persistence + multi-tab BroadcastChannel & Web Locks
-      const IDB_NAME = "rkllm_webui_db";
-      const IDB_VERSION = 1;
+      // Multi-tab BroadcastChannel & Web Locks (IDB opened during boot above)
       const TAB_ID = Math.random().toString(36).slice(2, 10);
       const syncChannel = typeof BroadcastChannel !== "undefined"
         ? new BroadcastChannel("rkllm-sync")
         : null;
-      let idbPromise = null;
-
-      function openWebuiDb() {
-        if (typeof indexedDB === "undefined") return Promise.resolve(null);
-        if (idbPromise) return idbPromise;
-        idbPromise = new Promise((resolve) => {
-          try {
-            const req = indexedDB.open(IDB_NAME, IDB_VERSION);
-            req.onupgradeneeded = () => {
-              const db = req.result;
-              if (!db.objectStoreNames.contains("kv")) db.createObjectStore("kv");
-              if (!db.objectStoreNames.contains("threads")) {
-                db.createObjectStore("threads", { keyPath: "id" });
-              }
-              if (!db.objectStoreNames.contains("messages")) {
-                const msgStore = db.createObjectStore("messages", { keyPath: "id" });
-                msgStore.createIndex("thread_id", "thread_id", { unique: false });
-              }
-              if (!db.objectStoreNames.contains("outbox")) {
-                const obStore = db.createObjectStore("outbox", { keyPath: "idempotency_key" });
-                obStore.createIndex("thread_id", "thread_id", { unique: false });
-              }
-              if (!db.objectStoreNames.contains("blobs")) {
-                db.createObjectStore("blobs", { keyPath: "id" });
-              }
-            };
-            req.onsuccess = () => resolve(req.result);
-            req.onerror = () => resolve(null);
-          } catch (_) {
-            resolve(null);
-          }
-        });
-        return idbPromise;
-      }
 
       async function idbPersistAppState(state) {
         const db = await openWebuiDb();
