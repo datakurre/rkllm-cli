@@ -9,6 +9,7 @@ import os
 import sys
 import typer
 
+
 cli = typer.Typer(help="RKLLM Runtime v2.0.0 CLI")
 
 
@@ -30,24 +31,42 @@ def parse_cpu_order(value: str | None) -> list[int] | None:
     return cpus
 
 
-def resolve_model_path(model: str, model_file: str | None = None) -> tuple[str, bool]:
+def resolve_model_path(
+    model: str, model_file: str | None = None, *, offline: bool = False
+) -> tuple[str, bool]:
     local_path = Path(model)
     if local_path.is_file():
         return str(local_path), True
 
+    if offline:
+        from rkllm.config import enable_hf_offline_env
+
+        enable_hf_offline_env()
+
     from huggingface_hub import hf_hub_download
     from huggingface_hub import list_repo_files
+    from huggingface_hub import snapshot_download
 
     selected = model_file
     if selected is None:
-        for file in list_repo_files(model):
-            if file.endswith(".rkllm"):
-                selected = file
-                if "opt-1" in file:
+        if offline:
+            snap_dir = Path(snapshot_download(model, local_files_only=True))
+            candidates = sorted(snap_dir.rglob("*.rkllm"))
+            for p in candidates:
+                selected = str(p.relative_to(snap_dir))
+                if "opt-1" in selected:
                     break
+            if selected:
+                return str(snap_dir / selected), False
+        else:
+            for file in list_repo_files(model):
+                if file.endswith(".rkllm"):
+                    selected = file
+                    if "opt-1" in file:
+                        break
     if not selected:
         raise typer.BadParameter(f"No .rkllm model found in repository '{model}'.")
-    return hf_hub_download(model, selected), False
+    return hf_hub_download(model, selected, local_files_only=offline), False
 
 
 def make_stream_callback(show_perf: bool = False):
@@ -238,9 +257,23 @@ def repl(
         str | None,
         typer.Option(help="Optional path to a saved prompt cache file to load."),
     ] = None,
+    offline: Annotated[
+        bool,
+        typer.Option(
+            "--offline/--no-offline",
+            envvar="RKLLM_OFFLINE",
+            help="Force offline mode (HF_HUB_OFFLINE/TRANSFORMERS_OFFLINE and local_files_only).",
+        ),
+    ] = False,
 ):
+    if offline:
+        from rkllm.config import enable_hf_offline_env
+
+        enable_hf_offline_env()
     enabled_cpus_order = parse_cpu_order(cpu_order)
-    model_path, is_local = resolve_model_path(model, model_file=model_file)
+    model_path, is_local = resolve_model_path(
+        model, model_file=model_file, offline=offline
+    )
 
     tokenizer = None
     if use_hf_tokenizer:
@@ -250,7 +283,9 @@ def repl(
             )
         from transformers import AutoTokenizer
 
-        tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
+        tokenizer = AutoTokenizer.from_pretrained(
+            model, trust_remote_code=True, local_files_only=offline
+        )
 
     checkpoint_params = None
     if checkpoint:
@@ -355,6 +390,13 @@ def serve(
             "--config",
             envvar="RKLLM_CONFIG",
             help="TOML or JSON config file defining server defaults and multiple switchable models.",
+        ),
+    ] = None,
+    models_dir: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_MODELS_DIR",
+            help="Directory of .rkllm (and optional matching *-vision*.rknn) models to auto-discover.",
         ),
     ] = None,
     model_file: Annotated[
@@ -646,6 +688,28 @@ def serve(
             help="Maximum number of concurrent queued/active async chat jobs.",
         ),
     ] = 16,
+    offline: Annotated[
+        bool,
+        typer.Option(
+            "--offline/--no-offline",
+            envvar="RKLLM_OFFLINE",
+            help="Enable air-gapped offline mode (disables HF Hub network, web_fetch, and Pyodide CDN pull-through).",
+        ),
+    ] = False,
+    tls_cert: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_TLS_CERT",
+            help="Path to TLS certificate PEM file for HTTPS (unlocks mobile camera & Service Worker on LAN).",
+        ),
+    ] = None,
+    tls_key: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_TLS_KEY",
+            help="Path to TLS private key PEM file for HTTPS.",
+        ),
+    ] = None,
     perf: Annotated[
         bool,
         typer.Option(
@@ -668,6 +732,8 @@ def serve(
     from click.core import ParameterSource
     from rkllm.chat import resolve_chat_template
     from rkllm.config import ConfigError
+    from rkllm.config import discover_models_dir
+    from rkllm.config import enable_hf_offline_env
     from rkllm.config import load_serve_config
     from rkllm.server import create_app
     from rkllm.server import RKLLMServerEngine
@@ -709,6 +775,21 @@ def serve(
 
     def _from_cli(param_name: str) -> bool:
         return ctx.get_parameter_source(param_name) == ParameterSource.COMMANDLINE
+
+    def _resolve_tls_files(cert_raw: str | None, key_raw: str | None) -> dict[str, str]:
+        if not cert_raw and not key_raw:
+            return {}
+        if not cert_raw or not key_raw:
+            raise typer.BadParameter(
+                "Both --tls-cert and --tls-key must be provided together."
+            )
+        cert_path = Path(os.path.expanduser(cert_raw)).resolve()
+        key_path = Path(os.path.expanduser(key_raw)).resolve()
+        if not cert_path.is_file():
+            raise typer.BadParameter(f"TLS certificate file not found: '{cert_path}'")
+        if not key_path.is_file():
+            raise typer.BadParameter(f"TLS private key file not found: '{key_path}'")
+        return {"ssl_certfile": str(cert_path), "ssl_keyfile": str(key_path)}
 
     if config:
         try:
@@ -808,6 +889,25 @@ def serve(
             if (_from_cli("max_queued_jobs") or file_cfg.max_queued_jobs is None)
             else file_cfg.max_queued_jobs
         )
+        eff_offline = (
+            offline
+            if (_from_cli("offline") or file_cfg.offline is None)
+            else file_cfg.offline
+        )
+        if eff_offline:
+            enable_hf_offline_env()
+            eff_web_fetch = False
+        eff_tls_cert = (
+            tls_cert
+            if (_from_cli("tls_cert") or file_cfg.tls_cert is None)
+            else file_cfg.tls_cert
+        )
+        eff_tls_key = (
+            tls_key
+            if (_from_cli("tls_key") or file_cfg.tls_key is None)
+            else file_cfg.tls_key
+        )
+        ssl_kwargs = _resolve_tls_files(eff_tls_cert, eff_tls_key)
         eff_perf = (
             perf if (_from_cli("perf") or file_cfg.perf is None) else file_cfg.perf
         )
@@ -881,22 +981,104 @@ def serve(
             jobs_max_count=eff_jobs_max_count,
             jobs_ttl_seconds=eff_jobs_ttl_seconds,
             max_queued_jobs=eff_max_queued_jobs,
+            offline=eff_offline,
             show_perf=eff_perf,
             trace_file=eff_trace_file,
             models=file_cfg.models,
         )
         engine = RKLLMServerEngine(server_cfg)
         app = create_app(engine)
-        uvicorn.run(app, host=eff_host, port=eff_port, log_level=eff_log_level)
+        uvicorn.run(
+            app, host=eff_host, port=eff_port, log_level=eff_log_level, **ssl_kwargs
+        )
+        return
+
+    if offline:
+        enable_hf_offline_env()
+
+    if not model and models_dir:
+        try:
+            discovered = discover_models_dir(models_dir)
+        except ConfigError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        selected_name = model_name or next(iter(discovered.keys()))
+        if selected_name not in discovered:
+            raise typer.BadParameter(
+                f"Model '{selected_name}' not found in '{models_dir}'. "
+                f"Available: {', '.join(discovered.keys())}"
+            )
+        selected_profile = discovered[selected_name]
+        enabled_cpus_order = parse_cpu_order(cpu_order)
+        server_cfg = ServerConfig(
+            model_path=selected_profile.model_path,
+            model_name=selected_name,
+            chat_template=chat_template,
+            tokenizer=tokenizer,
+            max_context_len=max_context_len,
+            max_new_tokens=max_new_tokens,
+            top_k=top_k,
+            top_p=top_p,
+            temperature=temperature,
+            repeat_penalty=repeat_penalty,
+            frequency_penalty=frequency_penalty,
+            presence_penalty=presence_penalty,
+            thinking_top_k=thinking_top_k,
+            thinking_top_p=thinking_top_p,
+            thinking_temperature=thinking_temperature,
+            thinking_presence_penalty=thinking_presence_penalty,
+            embed_flash=1 if embed_flash else 0,
+            enabled_cpus_order=enabled_cpus_order,
+            enable_thinking=thinking,
+            prefix_cache=prefix_cache,
+            checkpoint=checkpoint,
+            checkpoint_start_pos=checkpoint_start_pos,
+            checkpoint_interval=checkpoint_interval,
+            checkpoint_max_count=checkpoint_max_count,
+            checkpoint_tail_overwrite=checkpoint_tail_overwrite,
+            lora_model_path=lora_model_path,
+            prompt_cache_path=prompt_cache_path,
+            auto_prompt_cache=auto_prompt_cache,
+            prompt_cache_dir=prompt_cache_dir,
+            prompt_cache_max_mb=prompt_cache_max_mb,
+            prompt_cache_min_chars=prompt_cache_min_chars,
+            vision_model_path=selected_profile.vision_model_path,
+            vision_core_num=vision_core_num,
+            vision_keep_loaded=vision_keep_loaded,
+            image_start=image_start,
+            image_end=image_end,
+            image_content=image_content,
+            api_key=api_key,
+            webui_dir=webui_dir if webui else None,
+            webui_title=webui_title,
+            enable_web_fetch=False if offline else web_fetch,
+            enable_pyodide_cache=pyodide_cache,
+            pyodide_cache_dir=pyodide_cache_dir,
+            pyodide_max_cache_mb=pyodide_max_cache_mb,
+            jobs_dir=jobs_dir,
+            jobs_max_count=jobs_max_count,
+            jobs_ttl_seconds=jobs_ttl_seconds,
+            max_queued_jobs=max_queued_jobs,
+            offline=offline,
+            show_perf=perf,
+            trace_file=trace_file,
+            models=discovered,
+        )
+        _configure_server_logging(log_level)
+        ssl_kwargs = _resolve_tls_files(tls_cert, tls_key)
+        engine = RKLLMServerEngine(server_cfg)
+        app = create_app(engine)
+        uvicorn.run(app, host=host, port=port, log_level=log_level, **ssl_kwargs)
         return
 
     if not model:
         raise typer.BadParameter(
-            "Provide a MODEL path/repo or pass --config <rkllm.toml>."
+            "Provide a MODEL path/repo, --models-dir, or pass --config <rkllm.toml>."
         )
 
     enabled_cpus_order = parse_cpu_order(cpu_order)
-    model_path, is_local = resolve_model_path(model, model_file=model_file)
+    model_path, is_local = resolve_model_path(
+        model, model_file=model_file, offline=offline
+    )
     advertised_name = model_name or derive_model_name(model, model_path, is_local)
 
     try:
@@ -949,7 +1131,7 @@ def serve(
         api_key=api_key,
         webui_dir=webui_dir if webui else None,
         webui_title=webui_title,
-        enable_web_fetch=web_fetch,
+        enable_web_fetch=False if offline else web_fetch,
         enable_pyodide_cache=pyodide_cache,
         pyodide_cache_dir=pyodide_cache_dir,
         pyodide_max_cache_mb=pyodide_max_cache_mb,
@@ -957,13 +1139,15 @@ def serve(
         jobs_max_count=jobs_max_count,
         jobs_ttl_seconds=jobs_ttl_seconds,
         max_queued_jobs=max_queued_jobs,
+        offline=offline,
         show_perf=perf,
         trace_file=trace_file,
     )
     _configure_server_logging(log_level)
+    ssl_kwargs = _resolve_tls_files(tls_cert, tls_key)
     engine = RKLLMServerEngine(server_cfg)
     app = create_app(engine)
-    uvicorn.run(app, host=host, port=port, log_level=log_level)
+    uvicorn.run(app, host=host, port=port, log_level=log_level, **ssl_kwargs)
 
 
 @cli.command(name="top")
@@ -1046,19 +1230,25 @@ def build_prompt_cache_file(
     label: str | None = None,
     prompt_cache_key: str | None = None,
     pinned: bool = True,
+    offline: bool = False,
     rkllm_lib=None,
 ) -> dict:
     """Prefill a prompt prefix with RKLLM and write a standalone or managed `.bin` cache."""
     from rkllm.chat import prepare_prompt_prefix
     from rkllm.chat import resolve_chat_template
+    from rkllm.config import enable_hf_offline_env
     from rkllm.prompt_cache import compute_model_cache_key
     from rkllm.prompt_cache import PromptCacheManager
 
     hf_tokenizer = None
     if tokenizer:
+        if offline:
+            enable_hf_offline_env()
         from transformers import AutoTokenizer
 
-        hf_tokenizer = AutoTokenizer.from_pretrained(tokenizer, trust_remote_code=True)
+        hf_tokenizer = AutoTokenizer.from_pretrained(
+            tokenizer, trust_remote_code=True, local_files_only=offline
+        )
 
     model_hint = f"{model_name} {model_path}"
     resolved_tpl = resolve_chat_template(
@@ -1346,6 +1536,14 @@ def cache_save(
         str | None,
         typer.Option(help="Optional path to a LoRA adapter file."),
     ] = None,
+    offline: Annotated[
+        bool,
+        typer.Option(
+            "--offline/--no-offline",
+            envvar="RKLLM_OFFLINE",
+            help="Force offline mode (HF_HUB_OFFLINE/TRANSFORMERS_OFFLINE and local_files_only).",
+        ),
+    ] = False,
     json_output: Annotated[
         bool,
         typer.Option("--json", help="Print machine-readable JSON output."),
@@ -1353,8 +1551,12 @@ def cache_save(
 ):
     """Prefill a prompt or system+tools prefix and save it to a `.bin` prompt cache."""
     from rkllm.config import ConfigError
+    from rkllm.config import enable_hf_offline_env
     from rkllm.config import load_serve_config
     import json
+
+    if offline:
+        enable_hf_offline_env()
 
     raw_prompt = prompt
     if prompt_file:
@@ -1395,7 +1597,7 @@ def cache_save(
             )
         prof = file_cfg.models[selected_name]
         resolved_path, _ = resolve_model_path(
-            prof.model_path, model_file=prof.model_file
+            prof.model_path, model_file=prof.model_file, offline=offline
         )
         eff_model_name = selected_name
         eff_tpl = prof.chat_template
@@ -1414,7 +1616,9 @@ def cache_save(
             raise typer.BadParameter(
                 "Provide a MODEL path/repo or pass --config <rkllm.toml>."
             )
-        resolved_path, is_local = resolve_model_path(model, model_file=model_file)
+        resolved_path, is_local = resolve_model_path(
+            model, model_file=model_file, offline=offline
+        )
         eff_model_name = model_name or derive_model_name(model, resolved_path, is_local)
         eff_tpl = chat_template
         eff_tok = tokenizer
@@ -1446,6 +1650,7 @@ def cache_save(
             label=label,
             prompt_cache_key=prompt_cache_key,
             pinned=pinned,
+            offline=offline,
         )
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
@@ -2024,6 +2229,192 @@ def describe(
 
     if had_error:
         raise typer.Exit(code=1)
+
+
+@cli.command(name="prefetch")
+def prefetch(
+    model: Annotated[
+        str | None,
+        typer.Argument(
+            help="Optional local .rkllm path or Hugging Face repo ID to prefetch."
+        ),
+    ] = None,
+    config: Annotated[
+        str | None,
+        typer.Option(
+            "-c",
+            "--config",
+            envvar="RKLLM_CONFIG",
+            help="TOML or JSON serve config file whose models, tokenizers, and caches to prefetch.",
+        ),
+    ] = None,
+    models_dir: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_MODELS_DIR",
+            help="Directory of .rkllm models to inspect when --config is not provided.",
+        ),
+    ] = None,
+    model_file: Annotated[
+        str | None,
+        typer.Option(
+            help="Specific .rkllm filename when prefetching a Hugging Face repo."
+        ),
+    ] = None,
+    tokenizer: Annotated[
+        str | None,
+        typer.Option(
+            help="Optional Hugging Face tokenizer repo ID or path to prefetch."
+        ),
+    ] = None,
+    vision_model: Annotated[
+        str | None,
+        typer.Option(help="Optional .rknn vision encoder path to verify."),
+    ] = None,
+    pyodide: Annotated[
+        bool,
+        typer.Option(
+            "--pyodide/--no-pyodide",
+            help="Prefetch Pyodide core runtime and wheels for offline browser Python WASM.",
+        ),
+    ] = True,
+    pyodide_cache_dir: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_PYODIDE_CACHE_DIR",
+            help="Disk cache directory for Pyodide assets/wheels.",
+        ),
+    ] = None,
+    pyodide_wheels: Annotated[
+        str,
+        typer.Option(
+            help="Pyodide wheel preset ('basic', 'none') or comma-separated package names.",
+        ),
+    ] = "basic",
+    pyodide_max_cache_mb: Annotated[
+        int,
+        typer.Option(help="Maximum disk quota (MiB) for the Pyodide cache."),
+    ] = 500,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Print machine-readable JSON summary."),
+    ] = False,
+):
+    """Prefetch models, tokenizers, and Pyodide WASM assets for air-gapped offline use."""
+    from rkllm.config import ConfigError
+    from rkllm.config import discover_models_dir
+    from rkllm.config import load_serve_config
+    from rkllm.pyodide_cache import BASIC_PYODIDE_PACKAGES
+    from rkllm.pyodide_cache import PyodideAssetCache
+    from rkllm.pyodide_cache import PyodideCacheError
+    import json
+
+    if not config and not model and not models_dir and not pyodide:
+        raise typer.BadParameter("Provide --config, MODEL, --models-dir, or --pyodide.")
+
+    eff_pyodide_dir = pyodide_cache_dir
+    eff_pyodide_max_mb = pyodide_max_cache_mb
+    profiles = []
+
+    if config:
+        try:
+            file_cfg = load_serve_config(config)
+        except ConfigError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        profiles.extend(file_cfg.models.values())
+        if eff_pyodide_dir is None and file_cfg.pyodide_cache_dir:
+            eff_pyodide_dir = file_cfg.pyodide_cache_dir
+        if file_cfg.pyodide_max_cache_mb is not None:
+            eff_pyodide_max_mb = file_cfg.pyodide_max_cache_mb
+    elif models_dir:
+        try:
+            profiles.extend(discover_models_dir(models_dir).values())
+        except ConfigError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+
+    if model:
+        from rkllm.config import ModelProfile
+
+        profiles.append(
+            ModelProfile(
+                model_name=model,
+                model_path=model,
+                model_file=model_file,
+                tokenizer=tokenizer,
+                vision_model_path=vision_model,
+            )
+        )
+
+    prefetched_models: list[dict] = []
+    prefetched_tokenizers: list[str] = []
+
+    for prof in profiles:
+        resolved_model, is_local = resolve_model_path(
+            prof.model_path, model_file=prof.model_file, offline=False
+        )
+        entry: dict[str, object] = {
+            "model": prof.model_name,
+            "model_path": resolved_model,
+            "source": "local" if is_local else "huggingface",
+        }
+        if prof.vision_model_path:
+            vp = Path(os.path.expanduser(prof.vision_model_path))
+            if not vp.is_file():
+                raise typer.BadParameter(
+                    f"Vision model not found for '{prof.model_name}': '{vp}'"
+                )
+            entry["vision_model_path"] = str(vp)
+        prefetched_models.append(entry)
+
+        if prof.tokenizer and prof.tokenizer not in prefetched_tokenizers:
+            from transformers import AutoTokenizer
+
+            AutoTokenizer.from_pretrained(prof.tokenizer, trust_remote_code=True)
+            prefetched_tokenizers.append(prof.tokenizer)
+
+    pyodide_summary: dict | None = None
+    if pyodide:
+        raw_wheels = (pyodide_wheels or "").strip()
+        if not raw_wheels or raw_wheels.lower() == "none":
+            wheel_list: list[str] = []
+        elif raw_wheels.lower() == "basic":
+            wheel_list = list(BASIC_PYODIDE_PACKAGES)
+        else:
+            wheel_list = [w.strip() for w in raw_wheels.split(",") if w.strip()]
+
+        cache = PyodideAssetCache(
+            cache_dir=eff_pyodide_dir,
+            max_cache_bytes=max(1, eff_pyodide_max_mb) * 1024 * 1024,
+            offline=False,
+        )
+        try:
+            pyodide_summary = cache.prefetch(wheels=wheel_list, include_core=True)
+        except PyodideCacheError as exc:
+            print(f"[error] Pyodide prefetch failed: {exc.message}", file=sys.stderr)
+            raise typer.Exit(code=1) from exc
+
+    summary = {
+        "models": prefetched_models,
+        "tokenizers": prefetched_tokenizers,
+        "pyodide": pyodide_summary,
+    }
+    if json_output:
+        print(json.dumps(summary, indent=2))
+    else:
+        print(
+            f"Prefetched {len(prefetched_models)} model(s), {len(prefetched_tokenizers)} tokenizer(s)."
+        )
+        if pyodide_summary is not None:
+            print(
+                f"Pyodide {pyodide_summary['version']} cached in {pyodide_summary['cache_dir']}: "
+                f"{len(pyodide_summary['core_files'])} core files, "
+                f"{len(pyodide_summary['packages'])} packages."
+            )
+            if pyodide_summary.get("missing"):
+                print(
+                    f"[warn] Packages not in pyodide-lock.json: {', '.join(pyodide_summary['missing'])}",
+                    file=sys.stderr,
+                )
 
 
 def main():

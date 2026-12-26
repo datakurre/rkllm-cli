@@ -9,6 +9,65 @@ import os
 import tomllib
 
 
+def enable_hf_offline_env() -> None:
+    """Enforce Hugging Face / Transformers offline environment variables."""
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
+
+def discover_models_dir(models_dir: str | Path) -> dict[str, "ModelProfile"]:
+    """Auto-discover `.rkllm` models in a directory and pair matching `*-vision*.rknn` encoders."""
+    root = Path(os.path.expanduser(str(models_dir))).resolve()
+    if not root.is_dir():
+        raise ConfigError(f"Models directory not found: '{root}'")
+
+    rkllm_files = sorted(
+        p for p in root.iterdir() if p.is_file() and p.suffix == ".rkllm"
+    )
+    if not rkllm_files:
+        raise ConfigError(f"No .rkllm model files found in '{root}'")
+
+    rknn_files = sorted(
+        p for p in root.iterdir() if p.is_file() and p.suffix == ".rknn"
+    )
+
+    def _match_vision(rkllm_path: Path) -> str | None:
+        stem = rkllm_path.stem.lower()
+        # Try exact prefix matches first: <stem>-vision*.rknn or <stem>*.rknn
+        for rknn in rknn_files:
+            r_low = rknn.stem.lower()
+            if r_low.startswith(f"{stem}-vision") or r_low.startswith(f"{stem}_vision"):
+                return str(rknn)
+        for rknn in rknn_files:
+            r_low = rknn.stem.lower()
+            if r_low.startswith(stem):
+                return str(rknn)
+        # Fallback: match longest shared prefix token (e.g. qwen3.5-4b-w4a16 -> qwen3.5-4b-vision.rknn)
+        prefix = stem.split("-")[0]
+        if prefix:
+            candidates = [
+                rknn
+                for rknn in rknn_files
+                if "vision" in rknn.stem.lower()
+                and rknn.stem.lower().startswith(prefix)
+            ]
+            if len(candidates) == 1:
+                return str(candidates[0])
+        return None
+
+    profiles: dict[str, ModelProfile] = {}
+    for rkllm_path in rkllm_files:
+        model_id = rkllm_path.stem
+        if model_id in profiles:
+            continue
+        profiles[model_id] = ModelProfile(
+            model_name=model_id,
+            model_path=str(rkllm_path),
+            vision_model_path=_match_vision(rkllm_path),
+        )
+    return profiles
+
+
 def resolve_checkpoint_enabled(requested: bool | None, model_hint: str) -> bool:
     """Resolve effective in-memory prefix checkpointing setting.
 
@@ -140,6 +199,9 @@ class ServeFileConfig:
     jobs_max_count: int | None = None
     jobs_ttl_seconds: int | None = None
     max_queued_jobs: int | None = None
+    offline: bool | None = None
+    tls_cert: str | None = None
+    tls_key: str | None = None
     perf: bool | None = None
     log_level: str | None = None
     trace_file: str | None = None
@@ -418,6 +480,9 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
             if "max_queued_jobs" in server_sec
             else None
         ),
+        offline=bool(server_sec["offline"]) if "offline" in server_sec else None,
+        tls_cert=_resolve_path_value(server_sec.get("tls_cert"), base_dir),
+        tls_key=_resolve_path_value(server_sec.get("tls_key"), base_dir),
         perf=bool(server_sec["perf"]) if "perf" in server_sec else None,
         log_level=str(server_sec["log_level"]) if "log_level" in server_sec else None,
         trace_file=_resolve_path_value(server_sec.get("trace_file"), base_dir),

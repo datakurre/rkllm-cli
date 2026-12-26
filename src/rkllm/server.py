@@ -24,6 +24,7 @@ from rkllm.chat import OutputStreamParser
 from rkllm.chat import prepare_chat_prompt
 from rkllm.chat import prepare_prompt_prefix
 from rkllm.chat import resolve_chat_template
+from rkllm.config import enable_hf_offline_env
 from rkllm.config import ModelProfile
 from rkllm.config import resolve_checkpoint_enabled
 from rkllm.jobs import ChatJob
@@ -66,6 +67,7 @@ import sys
 import threading
 import time
 import uuid
+
 
 logger = logging.getLogger("rkllm.server")
 
@@ -125,6 +127,7 @@ class ServerConfig:
     jobs_ttl_seconds: int = DEFAULT_JOBS_TTL_SECONDS
     max_queued_jobs: int = DEFAULT_MAX_QUEUED_JOBS
     persist_jobs: bool = True
+    offline: bool = False
     show_perf: bool = False
     trace_file: str | None = None
     models: dict[str, ModelProfile] | None = None
@@ -427,6 +430,9 @@ class RKLLMServerEngine:
         job_manager: ChatJobManager | None = None,
     ):
         self.config = config
+        if self.config.offline:
+            enable_hf_offline_env()
+            self.config.enable_web_fetch = False
         self._external_model = model is not None
         self._external_vision = vision_encoder is not None
         self._external_hf_tokenizer = hf_tokenizer is not None
@@ -804,7 +810,9 @@ class RKLLMServerEngine:
             from rkllm.cli import resolve_model_path
 
             resolved_path, _is_local = resolve_model_path(
-                profile.model_path, model_file=profile.model_file
+                profile.model_path,
+                model_file=profile.model_file,
+                offline=self.config.offline,
             )
             return resolved_path
         return profile.model_path
@@ -824,10 +832,14 @@ class RKLLMServerEngine:
         self._apply_profile_metadata(profile)
 
         if self.hf_tokenizer is None and profile.tokenizer:
+            if self.config.offline:
+                enable_hf_offline_env()
             from transformers import AutoTokenizer
 
             self.hf_tokenizer = AutoTokenizer.from_pretrained(
-                profile.tokenizer, trust_remote_code=True
+                profile.tokenizer,
+                trust_remote_code=True,
+                local_files_only=self.config.offline,
             )
             self.chat_template = resolve_chat_template(
                 profile.chat_template,
@@ -2212,6 +2224,7 @@ def create_app(
                 bundled_lock if (bundled_lock and bundled_lock.is_file()) else None
             ),
             max_cache_bytes=max(1, engine.config.pyodide_max_cache_mb) * 1024 * 1024,
+            offline=engine.config.offline,
         )
 
     quickjs_available = (
@@ -2244,9 +2257,15 @@ def create_app(
             "prompt_cache": cache_summary,
             "webui": webui_root is not None,
             "webui_title": ((engine.config.webui_title or "").strip() or "RKLLM Chat"),
+            "offline": engine.config.offline,
             "web_fetch": engine.config.enable_web_fetch,
             "quickjs": quickjs_available,
             "pyodide": resolved_pyodide_cache is not None,
+            "pyodide_cache_mode": (
+                resolved_pyodide_cache.mode
+                if resolved_pyodide_cache is not None
+                else "disabled"
+            ),
             "docs": docs_available,
             "vision": engine.has_vision,
             "stats": engine.get_stats_snapshot(),
@@ -2420,6 +2439,18 @@ def create_app(
         except WebFetchError as exc:
             return _openai_error(exc.status_code, exc.message)
         return result.to_dict()
+
+    @app.get(
+        "/vendor/pyodide/available",
+        include_in_schema=False,
+        dependencies=[Depends(verify_harness_auth)],
+    )
+    async def vendor_pyodide_available():
+        if resolved_pyodide_cache is None:
+            raise HTTPException(
+                status_code=404, detail="Pyodide asset cache is disabled."
+            )
+        return await asyncio.to_thread(resolved_pyodide_cache.list_available)
 
     @app.get(
         "/vendor/pyodide/{filename}",
@@ -4341,7 +4372,8 @@ def create_app(
             asset_path = webui_root / "manifest.webmanifest"
             if not asset_path.is_file():
                 raise HTTPException(
-                    status_code=404, detail="WebUI asset 'manifest.webmanifest' not found"
+                    status_code=404,
+                    detail="WebUI asset 'manifest.webmanifest' not found",
                 )
             try:
                 manifest_data = json.loads(asset_path.read_text(encoding="utf-8"))

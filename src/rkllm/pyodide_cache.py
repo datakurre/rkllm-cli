@@ -6,6 +6,7 @@ import re
 import threading
 import urllib.request
 
+
 PYODIDE_VERSION = "314.0.8"
 PYODIDE_UPSTREAM_BASE = f"https://cdn.jsdelivr.net/pyodide/v{PYODIDE_VERSION}/full/"
 
@@ -22,6 +23,15 @@ PYODIDE_CORE_SHA256: dict[str, str] = {
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,180}$")
 
 DEFAULT_MAX_CACHE_BYTES = 500 * 1024 * 1024  # 500 MiB
+
+BASIC_PYODIDE_PACKAGES: tuple[str, ...] = (
+    "numpy",
+    "scipy",
+    "pandas",
+    "matplotlib",
+    "pillow",
+    "pypdf",
+)
 
 
 class PyodideCacheError(Exception):
@@ -62,6 +72,7 @@ class PyodideAssetCache:
         max_cache_bytes: int = DEFAULT_MAX_CACHE_BYTES,
         core_hashes: dict[str, str] | None = None,
         fetcher=None,
+        offline: bool = False,
     ):
         self.cache_dir = Path(cache_dir) if cache_dir else default_pyodide_cache_dir()
         self.lockfile_path = Path(lockfile_path) if lockfile_path else None
@@ -69,10 +80,15 @@ class PyodideAssetCache:
         self.max_cache_bytes = max_cache_bytes
         self.core_hashes = dict(core_hashes or PYODIDE_CORE_SHA256)
         self._fetcher = fetcher or self._default_fetch
+        self.offline = bool(offline)
         self._meta_lock = threading.Lock()
         self._file_locks: dict[str, threading.Lock] = {}
         self._verified_stat: dict[Path, tuple[int, int, str]] = {}
         self._wheel_hashes: dict[str, str] | None = None
+
+    @property
+    def mode(self) -> str:
+        return "cache-only" if self.offline else "pull-through"
 
     def _lock_for(self, filename: str) -> threading.Lock:
         with self._meta_lock:
@@ -162,6 +178,14 @@ class PyodideAssetCache:
         expected = self.core_hashes["pyodide-lock.json"]
         if self.lockfile_path and self._verify_file(self.lockfile_path, expected):
             return self.lockfile_path
+        cached_lock = self.cache_dir / "pyodide-lock.json"
+        if self._verify_file(cached_lock, expected):
+            return cached_lock
+        if self.offline:
+            raise PyodideCacheError(
+                "Pyodide lockfile 'pyodide-lock.json' is not cached (offline mode).",
+                status_code=404,
+            )
         with self._lock_for("pyodide-lock.json"):
             return self._fetch_and_store("pyodide-lock.json", expected)
 
@@ -205,7 +229,20 @@ class PyodideAssetCache:
         if self._verify_file(target, expected_sha256):
             return target
 
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        if self.offline:
+            raise PyodideCacheError(
+                f"Pyodide asset '{filename}' is not cached (offline mode).",
+                status_code=404,
+            )
+
+        try:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise PyodideCacheError(
+                f"Pyodide cache directory '{self.cache_dir}' is not writable: {exc}",
+                status_code=503,
+            ) from exc
+
         url = self.upstream_base + filename
         try:
             data = self._fetcher(url, self.max_cache_bytes)
@@ -233,6 +270,12 @@ class PyodideAssetCache:
             try:
                 tmp.write_bytes(data)
                 os.replace(tmp, target)
+            except OSError as exc:
+                tmp.unlink(missing_ok=True)
+                raise PyodideCacheError(
+                    f"Pyodide cache directory '{self.cache_dir}' is not writable: {exc}",
+                    status_code=503,
+                ) from exc
             except Exception:
                 tmp.unlink(missing_ok=True)
                 raise
@@ -261,3 +304,148 @@ class PyodideAssetCache:
         with self._lock_for(filename):
             path = self._fetch_and_store(filename, expected)
             return path, guess_pyodide_media_type(filename)
+
+    def _load_lockfile_packages(self) -> dict[str, dict]:
+        lock_file = self._get_lockfile_path()
+        try:
+            data = json.loads(lock_file.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise PyodideCacheError(
+                f"Invalid pyodide-lock.json: {exc}", status_code=500
+            ) from exc
+        raw_pkgs = data.get("packages")
+        return raw_pkgs if isinstance(raw_pkgs, dict) else {}
+
+    def resolve_wheel_closure(
+        self, package_names: list[str]
+    ) -> tuple[list[tuple[str, str, str]], list[str]]:
+        """Resolve requested packages and their transitive dependencies from pyodide-lock.json.
+
+        Returns `(resolved, missing)` where `resolved` is a list of `(pkg_name, file_name, sha256)`.
+        """
+        raw_pkgs = self._load_lockfile_packages()
+        by_lower = {
+            str(k).lower(): (str(k), v)
+            for k, v in raw_pkgs.items()
+            if isinstance(v, dict)
+        }
+        queue: list[str] = [p.strip() for p in package_names if p.strip()]
+        seen: set[str] = set()
+        resolved: list[tuple[str, str, str]] = []
+        missing: list[str] = []
+
+        while queue:
+            req = queue.pop(0)
+            req_l = req.lower()
+            if req_l in seen:
+                continue
+            seen.add(req_l)
+            match = by_lower.get(req_l)
+            if match is None:
+                missing.append(req)
+                continue
+            canon_name, info = match
+            fname = info.get("file_name")
+            sha = info.get("sha256")
+            if (
+                isinstance(fname, str)
+                and isinstance(sha, str)
+                and _SAFE_FILENAME_RE.match(fname)
+            ):
+                resolved.append((canon_name, fname, sha.lower()))
+            for dep in info.get("depends") or []:
+                if isinstance(dep, str) and dep.lower() not in seen:
+                    queue.append(dep)
+        return resolved, missing
+
+    def prefetch(
+        self,
+        wheels: list[str] | None = None,
+        *,
+        include_core: bool = True,
+    ) -> dict[str, object]:
+        """Download and verify Pyodide core assets and requested wheel closure into cache_dir."""
+        if self.offline:
+            raise PyodideCacheError(
+                "Cannot prefetch Pyodide assets while offline=True.", status_code=400
+            )
+        core_files: list[str] = []
+        total_bytes = 0
+        if include_core:
+            for fname, expected in self.core_hashes.items():
+                with self._lock_for(fname):
+                    p = self._fetch_and_store(fname, expected)
+                core_files.append(fname)
+                total_bytes += p.stat().st_size
+
+        pkg_names: list[str] = []
+        missing: list[str] = []
+        if wheels:
+            resolved, missing = self.resolve_wheel_closure(wheels)
+            for canon_name, fname, expected in resolved:
+                with self._lock_for(fname):
+                    p = self._fetch_and_store(fname, expected)
+                pkg_names.append(canon_name)
+                total_bytes += p.stat().st_size
+
+        return {
+            "version": PYODIDE_VERSION,
+            "cache_dir": str(self.cache_dir),
+            "core_files": core_files,
+            "packages": sorted(set(pkg_names)),
+            "missing": missing,
+            "total_bytes": total_bytes,
+        }
+
+    def list_available(self) -> dict[str, object]:
+        """Return verified cached core files and available Python packages without network I/O."""
+        core_files: list[str] = []
+        for fname, expected in self.core_hashes.items():
+            if fname == "pyodide-lock.json":
+                if (
+                    self.lockfile_path
+                    and self._verify_file(self.lockfile_path, expected)
+                ) or self._verify_file(self.cache_dir / fname, expected):
+                    core_files.append(fname)
+            elif self._verify_file(self.cache_dir / fname, expected):
+                core_files.append(fname)
+
+        packages: list[str] = []
+        cached_files: list[str] = list(core_files)
+        raw_pkgs: dict[str, dict] = {}
+        expected_lock = self.core_hashes["pyodide-lock.json"]
+        lock_candidate: Path | None = None
+        if self.lockfile_path and self._verify_file(self.lockfile_path, expected_lock):
+            lock_candidate = self.lockfile_path
+        elif self._verify_file(self.cache_dir / "pyodide-lock.json", expected_lock):
+            lock_candidate = self.cache_dir / "pyodide-lock.json"
+        if lock_candidate is not None:
+            try:
+                data = json.loads(lock_candidate.read_text(encoding="utf-8"))
+                if isinstance(data.get("packages"), dict):
+                    raw_pkgs = data["packages"]
+            except Exception:
+                raw_pkgs = {}
+
+        for pkg_name, info in raw_pkgs.items():
+            if not isinstance(info, dict):
+                continue
+            fname = info.get("file_name")
+            sha = info.get("sha256")
+            if (
+                isinstance(fname, str)
+                and isinstance(sha, str)
+                and _SAFE_FILENAME_RE.match(fname)
+                and self._verify_file(self.cache_dir / fname, sha)
+            ):
+                packages.append(str(pkg_name))
+                cached_files.append(fname)
+
+        return {
+            "version": PYODIDE_VERSION,
+            "mode": self.mode,
+            "core_ready": len(core_files) == len(self.core_hashes),
+            "core_files": sorted(core_files),
+            "packages": sorted(set(packages)),
+            "files": sorted(set(cached_files)),
+        }

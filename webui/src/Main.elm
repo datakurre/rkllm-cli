@@ -276,6 +276,7 @@ type alias HealthInfo =
     , maxContextLen : Int
     , chatTemplate : String
     , checkpoint : Bool
+    , offline : Bool
     , webFetch : Bool
     , quickjs : Bool
     , pyodide : Bool
@@ -2889,7 +2890,7 @@ buildEnabledToolNames model =
         ( srvFetch, srvQjs, srvPy ) =
             case model.health of
                 HealthOk h ->
-                    ( h.webFetch, h.quickjs, h.pyodide )
+                    ( h.webFetch && not h.offline, h.quickjs, h.pyodide )
 
                 _ ->
                     ( True, True, True )
@@ -3041,7 +3042,7 @@ buildEnabledTools model =
         ( srvFetch, srvQjs, srvPy ) =
             case model.health of
                 HealthOk h ->
-                    ( h.webFetch, h.quickjs, h.pyodide )
+                    ( h.webFetch && not h.offline, h.quickjs, h.pyodide )
 
                 _ ->
                     ( True, True, True )
@@ -5564,6 +5565,7 @@ healthDecoder =
         |> andMap (Decode.field "max_context_len" Decode.int)
         |> andMap (Decode.field "chat_template" Decode.string)
         |> andMap (Decode.field "checkpoint" Decode.bool)
+        |> andMap (optionalField "offline" Decode.bool False)
         |> andMap (optionalField "web_fetch" Decode.bool False)
         |> andMap (optionalField "quickjs" Decode.bool False)
         |> andMap (optionalField "pyodide" Decode.bool False)

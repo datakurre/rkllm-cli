@@ -36,6 +36,7 @@ import socket
 import struct
 import time
 
+
 # --- SSRF & web_fetch tests ---
 
 
@@ -1114,3 +1115,216 @@ def test_server_multimodal_chat_completion_and_domain_id():
         "<image|>",
         "<|image|>",
     )
+
+
+# --- Phase 0 & 1: Offline mode, read-only Pyodide cache, prefetch, models-dir ---
+
+
+def test_pyodide_cache_offline_readonly_and_prefetch(tmp_path):
+    core_wasm = b"\x00asm-core"
+    dep_whl = b"PK-dep-wheel"
+    main_whl = b"PK-main-wheel"
+    lock_obj = {
+        "packages": {
+            "dep_pkg": {
+                "file_name": "dep_pkg-1.0-wasm32.whl",
+                "sha256": hashlib.sha256(dep_whl).hexdigest(),
+                "depends": [],
+            },
+            "main_pkg": {
+                "file_name": "main_pkg-2.0-wasm32.whl",
+                "sha256": hashlib.sha256(main_whl).hexdigest(),
+                "depends": ["dep_pkg"],
+            },
+        }
+    }
+    lock_bytes = json.dumps(lock_obj).encode("utf-8")
+    core_hashes = {
+        "pyodide-lock.json": hashlib.sha256(lock_bytes).hexdigest(),
+        "pyodide.asm.wasm": hashlib.sha256(core_wasm).hexdigest(),
+    }
+
+    def fake_fetch(url: str, _max_bytes: int) -> bytes:
+        if url.endswith("pyodide-lock.json"):
+            return lock_bytes
+        if url.endswith("pyodide.asm.wasm"):
+            return core_wasm
+        if url.endswith("dep_pkg-1.0-wasm32.whl"):
+            return dep_whl
+        if url.endswith("main_pkg-2.0-wasm32.whl"):
+            return main_whl
+        raise AssertionError(f"Unexpected fetch URL: {url}")
+
+    cache_dir = tmp_path / "pyodide-cache"
+    online_cache = PyodideAssetCache(
+        cache_dir=cache_dir,
+        core_hashes=core_hashes,
+        fetcher=fake_fetch,
+        offline=False,
+    )
+    summary = online_cache.prefetch(wheels=["main_pkg", "unknown_pkg"])
+    assert summary["packages"] == ["dep_pkg", "main_pkg"]
+    assert summary["missing"] == ["unknown_pkg"]
+    assert set(summary["core_files"]) == {"pyodide-lock.json", "pyodide.asm.wasm"}
+
+    # Make cache_dir read-only and verify offline cache serves without writes or network calls
+    cache_dir.chmod(0o555)
+    try:
+
+        def fail_fetch(_url: str, _max_bytes: int) -> bytes:
+            raise AssertionError("Network fetch must not be called in offline mode")
+
+        offline_cache = PyodideAssetCache(
+            cache_dir=cache_dir,
+            core_hashes=core_hashes,
+            fetcher=fail_fetch,
+            offline=True,
+        )
+        assert offline_cache.mode == "cache-only"
+        avail = offline_cache.list_available()
+        assert avail["mode"] == "cache-only"
+        assert avail["core_ready"] is True
+        assert avail["packages"] == ["dep_pkg", "main_pkg"]
+
+        p, _ = offline_cache.get_asset("main_pkg-2.0-wasm32.whl")
+        assert p.read_bytes() == main_whl
+
+        with pytest.raises(PyodideCacheError) as exc:
+            offline_cache.get_asset("pyodide.js")
+        assert exc.value.status_code == 404
+    finally:
+        cache_dir.chmod(0o755)
+
+
+def test_server_offline_mode_and_pyodide_available(tmp_path, monkeypatch):
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.delenv("TRANSFORMERS_OFFLINE", raising=False)
+
+    wasm_bytes = b"\x00asm-offline"
+    whl_bytes = b"PK-numpy-wheel"
+    lock_bytes = json.dumps(
+        {
+            "packages": {
+                "numpy": {
+                    "file_name": "numpy-2.0.0-wasm32.whl",
+                    "sha256": hashlib.sha256(whl_bytes).hexdigest(),
+                    "depends": [],
+                }
+            }
+        }
+    ).encode("utf-8")
+    core_hashes = {
+        "pyodide-lock.json": hashlib.sha256(lock_bytes).hexdigest(),
+        "pyodide.asm.wasm": hashlib.sha256(wasm_bytes).hexdigest(),
+    }
+    cache_dir = tmp_path / "py-offline"
+    cache_dir.mkdir()
+    (cache_dir / "pyodide-lock.json").write_bytes(lock_bytes)
+    (cache_dir / "pyodide.asm.wasm").write_bytes(wasm_bytes)
+    (cache_dir / "numpy-2.0.0-wasm32.whl").write_bytes(whl_bytes)
+
+    py_cache = PyodideAssetCache(
+        cache_dir=cache_dir,
+        core_hashes=core_hashes,
+        offline=True,
+        fetcher=lambda *_args: (_ for _ in ()).throw(AssertionError("no network")),
+    )
+    cfg = ServerConfig(
+        model_path="/models/Qwen3.5-4B.rkllm",
+        model_name="qwen3.5-4b",
+        api_key="tok-offline",
+        enable_web_fetch=True,
+        offline=True,
+    )
+    engine = RKLLMServerEngine(cfg, rkllm_lib=MockStreamingRKLLMLib())
+    assert engine.config.enable_web_fetch is False
+    app = create_app(engine, pyodide_cache=py_cache)
+    auth_hdr = {"Authorization": "Bearer tok-offline"}
+
+    async def scenario(_unused):
+        s_h, _, b_h = await asgi_request(app, "GET", "/health")
+        assert s_h == 200
+        h = json.loads(b_h)
+        assert h["offline"] is True
+        assert h["web_fetch"] is False
+        assert h["pyodide_cache_mode"] == "cache-only"
+
+        s_wf, _, _ = await asgi_request(
+            app,
+            "POST",
+            "/v1/tools/fetch",
+            headers=auth_hdr,
+            json_body={"url": "https://example.com"},
+        )
+        assert s_wf == 403
+
+        s_av, _, b_av = await asgi_request(
+            app, "GET", "/vendor/pyodide/available", headers=auth_hdr
+        )
+        assert s_av == 200
+        av = json.loads(b_av)
+        assert av["mode"] == "cache-only"
+        assert av["core_ready"] is True
+        assert av["packages"] == ["numpy"]
+
+        s_miss, _, _ = await asgi_request(
+            app, "GET", "/vendor/pyodide/pyodide.js", headers=auth_hdr
+        )
+        assert s_miss == 404
+
+    run_with_engine(engine, scenario)
+
+
+def test_discover_models_dir_and_config_offline(tmp_path):
+    from rkllm.config import discover_models_dir
+    from rkllm.config import load_serve_config
+
+    mdir = tmp_path / "models"
+    mdir.mkdir()
+    (mdir / "qwen3.5-4b.rkllm").write_bytes(b"rkllm")
+    (mdir / "qwen3.5-4b-vision.rknn").write_bytes(b"rknn")
+    (mdir / "llama3-8b.rkllm").write_bytes(b"rkllm2")
+
+    discovered = discover_models_dir(mdir)
+    assert list(discovered.keys()) == ["llama3-8b", "qwen3.5-4b"]
+    assert discovered["qwen3.5-4b"].vision_model_path == str(
+        mdir / "qwen3.5-4b-vision.rknn"
+    )
+    assert discovered["llama3-8b"].vision_model_path is None
+
+    cfg_path = tmp_path / "rkllm.toml"
+    cfg_path.write_text(
+        "[server]\noffline = true\n\n[models.qwen]\nmodel = 'models/qwen3.5-4b.rkllm'\n",
+        encoding="utf-8",
+    )
+    loaded = load_serve_config(cfg_path)
+    assert loaded.offline is True
+    assert loaded.models["qwen"].model_path == str(
+        (mdir / "qwen3.5-4b.rkllm").resolve()
+    )
+
+
+def test_cli_prefetch_local_no_pyodide(tmp_path):
+    mfile = tmp_path / "demo.rkllm"
+    mfile.write_bytes(b"rkllm")
+    vfile = tmp_path / "demo-vision.rknn"
+    vfile.write_bytes(b"rknn")
+
+    runner = CliRunner()
+    res = runner.invoke(
+        cli,
+        [
+            "prefetch",
+            str(mfile),
+            "--vision-model",
+            str(vfile),
+            "--no-pyodide",
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.stdout)
+    assert len(data["models"]) == 1
+    assert data["models"][0]["model_path"] == str(mfile)
+    assert data["models"][0]["vision_model_path"] == str(vfile)
+    assert data["pyodide"] is None

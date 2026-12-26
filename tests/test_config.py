@@ -413,3 +413,42 @@ model = "./qwen35-4b.rkllm"
     )
     cfg = load_serve_config(cfg_file)
     assert cfg.webui_title == "Mind2 Assistant"
+
+
+def test_serve_config_and_cli_tls_options(tmp_path):
+    cert = tmp_path / "certs" / "server.pem"
+    key = tmp_path / "certs" / "server-key.pem"
+    cert.parent.mkdir()
+    cert.write_text("CERT", encoding="utf-8")
+    key.write_text("KEY", encoding="utf-8")
+
+    cfg_file = tmp_path / "rkllm.toml"
+    cfg_file.write_text(
+        """
+[server]
+tls_cert = "certs/server.pem"
+tls_key = "certs/server-key.pem"
+
+[models.demo]
+model = "./demo.rkllm"
+""",
+        encoding="utf-8",
+    )
+    cfg = load_serve_config(cfg_file)
+    assert cfg.tls_cert == str(cert.resolve())
+    assert cfg.tls_key == str(key.resolve())
+
+    runner = CliRunner()
+    res_help = runner.invoke(cli, ["serve", "--help"], env={"COLUMNS": "140"})
+    assert res_help.exit_code == 0
+    assert "--tls-cert" in res_help.output
+    assert "--tls-key" in res_help.output
+    assert "--offline" in res_help.output
+    assert "--models-dir" in res_help.output
+
+    # Providing only --tls-cert without --tls-key fails fast
+    mfile = tmp_path / "demo.rkllm"
+    mfile.write_bytes(b"rkllm")
+    res_err = runner.invoke(cli, ["serve", str(mfile), "--tls-cert", str(cert)])
+    assert res_err.exit_code != 0
+    assert "Both --tls-cert and --tls-key must be provided together." in res_err.output
