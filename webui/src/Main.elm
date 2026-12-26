@@ -1297,9 +1297,9 @@ update msg model =
                                         , toolRound = 0
                                     }
 
-                                    activeConv =
-                                        activeConversation updated
-                                in
+                                activeConv =
+                                    activeConversation updated
+                            in
                                 case activeConv.pendingJob of
                                     Just pj ->
                                         let
