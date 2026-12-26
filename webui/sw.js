@@ -1,4 +1,4 @@
-const CACHE_NAME = "rkllm-pwa-v12";
+const CACHE_NAME = "rkllm-pwa-v13";
 const CORE_STATIC_ASSETS = [
   "/",
   "/index.html",
@@ -34,33 +34,16 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
-  // Always bypass API, health, no-store, and authenticated requests so SSE streams and auth are never cached.
+  // Always bypass API, health, Pyodide cache, no-store, and authenticated requests so SSE streams and server caches are never buffered.
   if (
     event.request.method !== "GET" ||
     event.request.cache === "no-store" ||
     url.pathname.startsWith("/v1/") ||
     url.pathname === "/health" ||
+    url.pathname.startsWith("/vendor/pyodide/") ||
     event.request.headers.has("Authorization") ||
     event.request.headers.has("X-RKLLM-Harness-Token")
   ) {
-    return;
-  }
-
-  // Only versioned Pyodide wheel filenames are cache-first immutable;
-  // unversioned core/QuickJS assets use network-first so upgrades never serve stale code.
-  if (url.pathname.startsWith("/vendor/pyodide/") && url.pathname.toLowerCase().endsWith(".whl")) {
-    event.respondWith(
-      caches.match(event.request).then((cached) => {
-        if (cached) return cached;
-        return fetch(event.request).then((response) => {
-          if (response.ok && url.origin === self.location.origin) {
-            const copy = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
-          }
-          return response;
-        });
-      })
-    );
     return;
   }
 
@@ -75,4 +58,14 @@ self.addEventListener("fetch", (event) => {
       })
       .catch(() => caches.match(event.request))
   );
+});
+
+self.addEventListener("sync", (event) => {
+  if (event.tag === "rkllm-outbox") {
+    event.waitUntil(
+      self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
+        clients.forEach((client) => client.postMessage({ type: "rkllm-outbox-sync" }));
+      })
+    );
+  }
 });
