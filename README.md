@@ -605,3 +605,27 @@ opencode -m mind2/Qwen/Qwen3.5-4B
    - **API Key:** `-` (or your `RKLLM_API_KEY`)
    - **Model ID:** `ornith-ai/Ornith-1.5-9B` (or `Qwen/Qwen3.5-9B` / `Qwen/Qwen3.5-4B`, matching `/v1/models`)
 3. Because RK3588 prompt prefill on long contexts can take several seconds and concurrent requests are queued FIFO on the NPU, configure a generous HTTP timeout (180–300s) if your client exposes one.
+
+### Offline Mode, Prefetch & Local Hotspot HTTPS
+
+For air-gapped travel or local Wi-Fi hotspots without internet access:
+
+1. **Prefetch models, tokenizers, and Pyodide wheels while online:**
+   ```bash
+   rkllm prefetch --config rkllm.toml --pyodide-wheels basic
+   ```
+2. **Start in strict `--offline` mode** (`HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, `local_files_only=True`, `--no-web-fetch`, and cache-only `/vendor/pyodide/*`):
+   ```bash
+   rkllm serve --config rkllm.toml --offline
+   # or auto-discover *.rkllm + *-vision*.rknn in a directory:
+   rkllm serve --models-dir /models --offline
+   ```
+3. **Local LAN/Hotspot HTTPS + mDNS (`rkllm.local`)** so mobile browsers get a Secure Context (`https://`) for `+ Photo` camera access (`getUserMedia`) and Service Workers offline:
+   ```bash
+   # Generate a local CA & cert (e.g. with mkcert) and advertise via Avahi/mDNS:
+   mkcert -install
+   mkcert rkllm.local 192.168.4.1
+   rkllm serve --config rkllm.toml --offline --port 8443 \
+     --tls-cert ./rkllm.local+1.pem --tls-key ./rkllm.local+1-key.pem
+   ```
+

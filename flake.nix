@@ -82,7 +82,121 @@
                 mainProgram = "rkllm";
               };
             });
+        rkllm-cli-offline = self.packages.aarch64-linux.rkllm-cli.overrideAttrs (old: {
+          pname = "rkllm-cli-offline";
+          postInstall = (old.postInstall or "") + ''
+            wrapProgram $out/bin/rkllm \
+              --set-default RKLLM_OFFLINE 1
+          '';
+        });
         default = self.packages.aarch64-linux.rkllm-cli;
       };
+
+      nixosModules.default =
+        {
+          config,
+          lib,
+          pkgs,
+          ...
+        }:
+        let
+          cfg = config.services.rkllm-serve;
+        in
+        {
+          options.services.rkllm-serve = {
+            enable = lib.mkEnableOption "rkllm serve local NPU inference server";
+            package = lib.mkOption {
+              type = lib.types.package;
+              default = self.packages.${pkgs.stdenv.hostPlatform.system}.rkllm-cli;
+              description = "rkllm-cli package to run.";
+            };
+            configFile = lib.mkOption {
+              type = lib.types.nullOr lib.types.path;
+              default = null;
+              description = "Path to rkllm.toml serve configuration file.";
+            };
+            modelsDir = lib.mkOption {
+              type = lib.types.nullOr lib.types.path;
+              default = null;
+              description = "Directory of .rkllm and *-vision*.rknn models to auto-discover.";
+            };
+            offline = lib.mkOption {
+              type = lib.types.bool;
+              default = true;
+              description = "Run in air-gapped --offline mode.";
+            };
+            host = lib.mkOption {
+              type = lib.types.str;
+              default = "0.0.0.0";
+              description = "Bind address.";
+            };
+            port = lib.mkOption {
+              type = lib.types.port;
+              default = 8080;
+              description = "Listen port.";
+            };
+            tlsCert = lib.mkOption {
+              type = lib.types.nullOr lib.types.path;
+              default = null;
+              description = "Optional TLS certificate PEM path for HTTPS.";
+            };
+            tlsKey = lib.mkOption {
+              type = lib.types.nullOr lib.types.path;
+              default = null;
+              description = "Optional TLS private key PEM path for HTTPS.";
+            };
+            pyodideCacheDir = lib.mkOption {
+              type = lib.types.nullOr lib.types.path;
+              default = null;
+              description = "Optional pre-warmed Pyodide cache directory.";
+            };
+          };
+
+          config = lib.mkIf cfg.enable {
+            systemd.services.rkllm-serve = {
+              description = "RKLLM NPU OpenAI-compatible Server";
+              after = [ "network.target" ];
+              wantedBy = [ "multi-user.target" ];
+              environment =
+                lib.optionalAttrs cfg.offline {
+                  RKLLM_OFFLINE = "1";
+                  HF_HUB_OFFLINE = "1";
+                  TRANSFORMERS_OFFLINE = "1";
+                }
+                // lib.optionalAttrs (cfg.pyodideCacheDir != null) {
+                  RKLLM_PYODIDE_CACHE_DIR = toString cfg.pyodideCacheDir;
+                };
+              serviceConfig = {
+                ExecStart = lib.concatStringsSep " " (
+                  [
+                    "${lib.getExe cfg.package}"
+                    "serve"
+                    "--host"
+                    cfg.host
+                    "--port"
+                    (toString cfg.port)
+                  ]
+                  ++ lib.optionals (cfg.configFile != null) [
+                    "--config"
+                    (toString cfg.configFile)
+                  ]
+                  ++ lib.optionals (cfg.modelsDir != null) [
+                    "--models-dir"
+                    (toString cfg.modelsDir)
+                  ]
+                  ++ lib.optionals cfg.offline [ "--offline" ]
+                  ++ lib.optionals (cfg.tlsCert != null && cfg.tlsKey != null) [
+                    "--tls-cert"
+                    (toString cfg.tlsCert)
+                    "--tls-key"
+                    (toString cfg.tlsKey)
+                  ]
+                );
+                Restart = "on-failure";
+                RestartSec = "5s";
+              };
+            };
+          };
+        };
     };
 }

@@ -496,6 +496,7 @@ type Msg
     | UpdateEditQueuedText String
     | SaveEditQueuedPrompt
     | CancelEditQueuedPrompt
+    | MoveQueuedPrompt Int Int
     | ForceQueuedPrompt Int
     | StreamEventReceived Decode.Value
     | JobEventReceived Decode.Value
@@ -823,6 +824,48 @@ update msg model =
 
         CancelEditQueuedPrompt ->
             ( { model | editingQueuedId = Nothing, editingQueuedText = "" }, Cmd.none )
+
+        MoveQueuedPrompt qpId delta ->
+            let
+                reorder list =
+                    let
+                        indexed =
+                            List.indexedMap Tuple.pair list
+
+                        currentIdx =
+                            indexed
+                                |> List.filter (\( _, q ) -> q.id == qpId)
+                                |> List.head
+                                |> Maybe.map Tuple.first
+                    in
+                    case currentIdx of
+                        Nothing ->
+                            list
+
+                        Just idx ->
+                            let
+                                targetIdx =
+                                    clamp 0 (max 0 (List.length list - 1)) (idx + delta)
+                            in
+                            if targetIdx == idx then
+                                list
+
+                            else
+                                case List.filter (\q -> q.id == qpId) list |> List.head of
+                                    Nothing ->
+                                        list
+
+                                    Just target ->
+                                        let
+                                            without =
+                                                List.filter (\q -> q.id /= qpId) list
+                                        in
+                                        List.take targetIdx without ++ [ target ] ++ List.drop targetIdx without
+
+                updated =
+                    updateActiveQueuedPrompts reorder model
+            in
+            ( updated, persist updated )
 
         ForceQueuedPrompt qpId ->
             let
@@ -3946,18 +3989,28 @@ viewTopbar model =
                     ( "status-dot", "Connecting…" )
 
                 HealthError _ ->
-                    ( "status-dot err", "Offline — click to retry" )
+                    ( "status-dot err", "Server unreachable (Offline mode) — click to retry" )
 
                 HealthOk h ->
                     let
                         isSwitching =
                             model.switchingModel /= Nothing || h.switchingTo /= Nothing
+
+                        offlineSuffix =
+                            if h.offline then
+                                " · Internet offline"
+
+                            else
+                                ""
                     in
-                    if h.busy || isBusy model || isSwitching then
-                        ( "status-dot busy", h.model ++ " · Busy (click to refresh)" )
+                    if isSwitching then
+                        ( "status-dot busy", h.model ++ " · Switching model (+10s reload)" ++ offlineSuffix )
+
+                    else if h.busy || isBusy model then
+                        ( "status-dot busy", h.model ++ " · Busy" ++ offlineSuffix ++ " (click to refresh)" )
 
                     else
-                        ( "status-dot ok", h.model ++ " · Ready (click to refresh)" )
+                        ( "status-dot ok", h.model ++ " · Ready" ++ offlineSuffix ++ " (click to refresh)" )
 
         openTabs =
             model.openTabIds
@@ -5140,6 +5193,22 @@ viewQueuedItem model idx qp =
             , photoLabel
             , div [ Attr.class "queued-actions" ]
                 [ button
+                    [ Attr.class "btn-icon btn-icon-xs"
+                    , Attr.title "Move up in queue"
+                    , Attr.attribute "aria-label" "Move queued prompt up"
+                    , Attr.disabled (idx == 0)
+                    , Events.onClick (MoveQueuedPrompt qp.id -1)
+                    ]
+                    [ text "↑" ]
+                , button
+                    [ Attr.class "btn-icon btn-icon-xs"
+                    , Attr.title "Move down in queue"
+                    , Attr.attribute "aria-label" "Move queued prompt down"
+                    , Attr.disabled (idx >= List.length (activeConversation model).queuedPrompts - 1)
+                    , Events.onClick (MoveQueuedPrompt qp.id 1)
+                    ]
+                    [ text "↓" ]
+                , button
                     [ Attr.class "btn-icon btn-icon-xs"
                     , Attr.title "Force send now (stop current & send)"
                     , Attr.attribute "aria-label" "Force send queued prompt"
