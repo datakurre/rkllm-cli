@@ -2040,3 +2040,161 @@ def test_serve_cli_help_does_not_require_librkllmrt():
     assert "--webui-dir" in res.output
     assert "--no-webui" in res.output
     assert "--trace-file" in res.output
+
+
+def test_sqlite_job_manager_wal_persistence_events_and_restart(tmp_path):
+    from rkllm.jobs import ChatJobManager
+    import sqlite3
+
+    jobs_dir = tmp_path / "jobs-sqlite"
+    mgr1 = ChatJobManager(jobs_dir=jobs_dir, max_jobs=10)
+    db_path = jobs_dir / "jobs.db"
+    assert db_path.is_file()
+
+    job, created = mgr1.create_job(
+        model="qwen3.5-4b",
+        client_request_id="req-sqlite-1",
+        request_payload={
+            "model": "qwen3.5-4b",
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert created is True
+    mgr1.publish_status(job, "generating", persist=True)
+    mgr1.append_delta(job, content="Hello")
+    mgr1.append_delta(job, content=" world")
+    assert job.seq == 2
+
+    # Verify SQLite WAL + persisted job_events replay even if in-memory deque is cleared
+    job._events.clear()
+    needs_snap, replay = mgr1.get_replay_plan(job, 1)
+    assert needs_snap is False
+    assert len(replay) == 1
+    assert replay[0]["seq"] == 2
+    assert replay[0]["delta"]["content"] == " world"
+
+    conn = sqlite3.connect(str(db_path))
+    mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+    conn.close()
+    assert str(mode).lower() == "wal"
+    mgr1.close()
+
+    # Simulate server restart: orphaned non-terminal job transitions to failed
+    mgr2 = ChatJobManager(jobs_dir=jobs_dir, max_jobs=10)
+    reloaded = mgr2.get(job.job_id)
+    assert reloaded is not None
+    assert reloaded.status == "failed"
+    assert reloaded.error["code"] == "server_restarted"
+    mgr2.close()
+
+
+def test_async_job_tool_suspension_releases_npu_and_resumes(tmp_path):
+    fake = MockStreamingRKLLMLib(
+        responses=[
+            [
+                b"Running Python...",
+                b"<tool_call><function=run_python><parameter=code>print(6*7)</parameter></function></tool_call>",
+            ],
+            [b"Other job answer."],
+            [b"The result is 42."],
+        ]
+    )
+    cfg = ServerConfig(
+        model_path="/models/Qwen3.5-4B.rkllm",
+        model_name="qwen3.5-4b",
+        chat_template="chatml",
+        jobs_dir=str(tmp_path / "jobs"),
+        auto_prompt_cache=False,
+    )
+    engine = RKLLMServerEngine(cfg, rkllm_lib=fake)
+
+    async def scenario(app):
+        # 1. Submit job #1 with suspend_on_tool_call=True
+        s1, _, b1 = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/jobs",
+            json_body={
+                "model": "qwen3.5-4b",
+                "messages": [{"role": "user", "content": "Compute 6*7"}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "run_python",
+                            "parameters": {"type": "object"},
+                        },
+                    }
+                ],
+                "suspend_on_tool_call": True,
+                "client_request_id": "suspend-job-1",
+            },
+        )
+        assert s1 == 202
+        job1_id = json.loads(b1)["job_id"]
+
+        # Wait for job #1 to reach awaiting_client_tool
+        deadline = time.monotonic() + 3.0
+        j1_state = None
+        while time.monotonic() < deadline:
+            _, _, bj = await asgi_request(app, "GET", f"/v1/chat/jobs/{job1_id}")
+            j1_state = json.loads(bj)
+            if j1_state["status"] == "awaiting_client_tool":
+                break
+            await asyncio.sleep(0.02)
+        assert j1_state is not None
+        assert j1_state["status"] == "awaiting_client_tool"
+        assert len(j1_state["tool_calls"]) == 1
+        assert j1_state["tool_calls"][0]["function"]["name"] == "run_python"
+
+        # 2. While job #1 is suspended, NPU is free: job #2 executes and completes
+        s2, _, b2 = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/jobs",
+            json_body={
+                "model": "qwen3.5-4b",
+                "messages": [{"role": "user", "content": "Quick question"}],
+                "client_request_id": "other-job-2",
+            },
+        )
+        assert s2 == 202
+        job2_id = json.loads(b2)["job_id"]
+        deadline = time.monotonic() + 3.0
+        j2_state = None
+        while time.monotonic() < deadline:
+            _, _, bj2 = await asgi_request(app, "GET", f"/v1/chat/jobs/{job2_id}")
+            j2_state = json.loads(bj2)
+            if j2_state["status"] == "completed":
+                break
+            await asyncio.sleep(0.02)
+        assert j2_state is not None
+        assert j2_state["status"] == "completed"
+        assert j2_state["content"] == "Other job answer."
+
+        # 3. Submit client tool result to resume job #1
+        sr, _, br = await asgi_request(
+            app,
+            "POST",
+            f"/v1/chat/jobs/{job1_id}/tool_result",
+            json_body={"output": "42"},
+        )
+        assert sr == 202
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            _, _, bj = await asgi_request(app, "GET", f"/v1/chat/jobs/{job1_id}")
+            j1_state = json.loads(bj)
+            if j1_state["status"] == "completed":
+                break
+            await asyncio.sleep(0.02)
+        assert j1_state["status"] == "completed"
+        assert "The result is 42." in j1_state["content"]
+
+        # 4. SSE stream emits id: <seq> lines
+        s_ev, _, b_ev = await asgi_request(
+            app, "GET", f"/v1/chat/jobs/{job2_id}/events"
+        )
+        assert s_ev == 200
+        assert "id: " in b_ev.decode("utf-8")
+
+    run_with_engine(engine, scenario)

@@ -221,6 +221,24 @@ class ChatCompletionRequest(BaseModel):
     prompt_cache_key: str | None = None
     background: bool = False
     client_request_id: str | None = None
+    suspend_on_tool_call: bool = False
+
+
+class ToolResultItem(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    tool_call_id: str | None = None
+    name: str | None = None
+    content: str = ""
+
+
+class ToolResultRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    tool_call_id: str | None = None
+    name: str | None = None
+    output: str = ""
+    results: list[ToolResultItem] | None = None
 
 
 class CompletionRequest(BaseModel):
@@ -2039,7 +2057,11 @@ class _RequestLogContext:
 
 
 def _sse_line(payload: dict[str, Any]) -> str:
-    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    seq = payload.get("seq")
+    if seq is None and isinstance(payload.get("job"), dict):
+        seq = payload["job"].get("seq")
+    prefix = f"id: {seq}\n" if isinstance(seq, int) and seq > 0 else ""
+    return f"{prefix}data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
 _HARNESS_TOKEN_META_PLACEHOLDER = '<meta name="rkllm-harness-token" content="" />'
@@ -2808,11 +2830,18 @@ def create_app(
                     stats, max_new_tokens, has_tool_calls=(tool_index > 0)
                 )
                 req_log.on_finish(stats, finish_reason=reason, parser=parser)
-                engine.job_manager.finish_completed(
-                    job,
-                    finish_reason=reason,
-                    usage=_usage_payload(stats),
-                )
+                if tool_index > 0 and req.suspend_on_tool_call:
+                    engine.job_manager.suspend_for_tool(
+                        job,
+                        finish_reason=reason,
+                        usage=_usage_payload(stats),
+                    )
+                else:
+                    engine.job_manager.finish_completed(
+                        job,
+                        finish_reason=reason,
+                        usage=_usage_payload(stats),
+                    )
         except asyncio.CancelledError:
             if not job.is_terminal:
                 engine.job_manager.finish_cancelled(job)
@@ -2844,6 +2873,7 @@ def create_app(
                 model=target_model,
                 client_request_id=req.client_request_id,
                 has_images=bool(raw_images),
+                request_payload=req.model_dump(exclude_none=True),
             )
         except JobQueueFullError as exc:
             return _openai_error(
@@ -3071,6 +3101,109 @@ def create_app(
         if not removed:
             return _openai_error(404, f"Job '{job_id}' not found")
         return {"status": "deleted", "job_id": job_id}
+
+    @app.post(
+        "/v1/chat/jobs/{job_id}/tool_result",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def submit_chat_job_tool_result(job_id: str, body: ToolResultRequest):
+        job = engine.job_manager.get(job_id)
+        if job is None:
+            return _openai_error(404, f"Job '{job_id}' not found")
+        if job.status != "awaiting_client_tool":
+            return _openai_error(
+                409,
+                f"Job '{job_id}' is '{job.status}', not 'awaiting_client_tool'.",
+                code="invalid_job_state",
+            )
+        if not isinstance(job.request_payload, dict):
+            return _openai_error(
+                409,
+                f"Job '{job_id}' has no saved request payload for continuation.",
+                code="missing_request_payload",
+            )
+
+        updated_payload = dict(job.request_payload)
+        msgs = list(updated_payload.get("messages") or [])
+        assistant_msg: dict[str, Any] = {
+            "role": "assistant",
+            "content": job.content or "",
+        }
+        if job.tool_calls:
+            assistant_msg["tool_calls"] = list(job.tool_calls)
+        msgs.append(assistant_msg)
+
+        if body.results:
+            for item in body.results:
+                tool_msg: dict[str, Any] = {
+                    "role": "tool",
+                    "content": item.content,
+                }
+                if item.tool_call_id:
+                    tool_msg["tool_call_id"] = item.tool_call_id
+                if item.name:
+                    tool_msg["name"] = item.name
+                msgs.append(tool_msg)
+        else:
+            tool_msg = {
+                "role": "tool",
+                "content": body.output,
+            }
+            if body.tool_call_id:
+                tool_msg["tool_call_id"] = body.tool_call_id
+            elif job.tool_calls:
+                tc_id = job.tool_calls[0].get("id")
+                if isinstance(tc_id, str) and tc_id:
+                    tool_msg["tool_call_id"] = tc_id
+            if body.name:
+                tool_msg["name"] = body.name
+            elif job.tool_calls:
+                fn = job.tool_calls[0].get("function") or {}
+                if isinstance(fn.get("name"), str) and fn["name"]:
+                    tool_msg["name"] = fn["name"]
+            msgs.append(tool_msg)
+
+        updated_payload["messages"] = msgs
+        try:
+            cont_req = ChatCompletionRequest.model_validate(updated_payload)
+        except Exception as exc:
+            return _openai_error(400, f"Invalid continuation request: {exc}")
+
+        validated = _validate_chat_request(cont_req)
+        if isinstance(validated, JSONResponse):
+            return validated
+        (
+            target_model,
+            raw_messages,
+            raw_images,
+            max_new_tokens,
+            stop_sequences,
+            parse_tools,
+            eff_repeat_penalty,
+        ) = validated
+
+        job.request_payload = updated_payload
+        engine.job_manager.resume_from_tool(job)
+        job._task = asyncio.create_task(
+            _run_chat_job(
+                job,
+                cont_req,
+                target_model=target_model,
+                raw_messages=raw_messages,
+                raw_images=raw_images,
+                max_new_tokens=max_new_tokens,
+                stop_sequences=stop_sequences,
+                parse_tools=parse_tools,
+                eff_repeat_penalty=eff_repeat_penalty,
+            ),
+            name=f"rkllm-{job.job_id}-cont",
+        )
+        await asyncio.sleep(0)
+        return JSONResponse(
+            status_code=202,
+            content=_job_public_payload(job),
+            headers={"Location": f"/v1/chat/jobs/{job.job_id}"},
+        )
 
     @app.post("/v1/chat/completions", dependencies=[Depends(verify_auth)])
     async def chat_completions(req: ChatCompletionRequest, request: Request):

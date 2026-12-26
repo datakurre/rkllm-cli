@@ -7,9 +7,11 @@ import asyncio
 import json
 import logging
 import os
+import sqlite3
 import threading
 import time
 import uuid
+
 
 logger = logging.getLogger("rkllm.jobs")
 
@@ -53,6 +55,7 @@ class ChatJob:
     error: dict[str, Any] | None = None
     seq: int = 0
     has_images: bool = False
+    request_payload: dict[str, Any] | None = None
 
     # Runtime-only fields (never written to disk)
     _events: deque[tuple[int, dict[str, Any]]] = field(
@@ -94,6 +97,7 @@ class ChatJob:
             "error": self.error,
             "seq": self.seq,
             "has_images": self.has_images,
+            "request_payload": self.request_payload,
         }
 
     @classmethod
@@ -144,6 +148,11 @@ class ChatJob:
             error=raw.get("error") if isinstance(raw.get("error"), dict) else None,
             seq=int(raw.get("seq") or 0),
             has_images=bool(raw.get("has_images", False)),
+            request_payload=(
+                raw.get("request_payload")
+                if isinstance(raw.get("request_payload"), dict)
+                else None
+            ),
         )
 
     def to_summary_dict(
@@ -243,55 +252,218 @@ class ChatJobManager:
         self._lock = threading.RLock()
         self._jobs: dict[str, ChatJob] = {}
         self._by_client_req_id: dict[str, str] = {}
+        self._db: sqlite3.Connection | None = None
 
         if self.persist_to_disk:
+            self._init_db()
             self._load_from_disk()
 
-    def _job_file(self, job_id: str) -> Path:
-        return self.jobs_dir / f"{job_id}.json"
-
-    def _persist_job_locked(self, job: ChatJob) -> None:
-        if not self.persist_to_disk:
-            return
+    def _init_db(self) -> None:
         try:
             self.jobs_dir.mkdir(parents=True, exist_ok=True)
-            target = self._job_file(job.job_id)
-            tmp = self.jobs_dir / f".{job.job_id}.{uuid.uuid4().hex[:8]}.tmp"
-            payload = json.dumps(job.to_disk_dict(), ensure_ascii=False)
-            tmp.write_text(payload, encoding="utf-8")
-            os.replace(tmp, target)
+            db_path = self.jobs_dir / "jobs.db"
+            conn = sqlite3.connect(str(db_path), check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS jobs (
+                    job_id TEXT PRIMARY KEY,
+                    client_request_id TEXT UNIQUE,
+                    model TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    started_at REAL,
+                    first_token_at REAL,
+                    finished_at REAL,
+                    content TEXT NOT NULL DEFAULT '',
+                    reasoning_content TEXT NOT NULL DEFAULT '',
+                    tool_calls_json TEXT NOT NULL DEFAULT '[]',
+                    finish_reason TEXT,
+                    usage_json TEXT,
+                    error_json TEXT,
+                    seq INTEGER NOT NULL DEFAULT 0,
+                    has_images INTEGER NOT NULL DEFAULT 0,
+                    request_json TEXT
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS job_events (
+                    job_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    event_type TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (job_id, seq),
+                    FOREIGN KEY (job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
+                )
+                """
+            )
+            conn.commit()
+            self._db = conn
         except OSError:
             logger.warning(
-                "Failed to persist async job '%s' to %s",
-                job.job_id,
+                "Failed to initialize SQLite jobs.db in %s",
                 self.jobs_dir,
+                exc_info=True,
+            )
+            self._db = None
+
+    def close(self) -> None:
+        with self._lock:
+            if self._db is not None:
+                try:
+                    self._db.close()
+                except Exception:
+                    pass
+                self._db = None
+
+    def _persist_job_locked(self, job: ChatJob) -> None:
+        if not self.persist_to_disk or self._db is None:
+            return
+        try:
+            self._db.execute(
+                """
+                INSERT INTO jobs (
+                    job_id, client_request_id, model, status, created_at,
+                    started_at, first_token_at, finished_at, content,
+                    reasoning_content, tool_calls_json, finish_reason,
+                    usage_json, error_json, seq, has_images, request_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(job_id) DO UPDATE SET
+                    status=excluded.status,
+                    started_at=excluded.started_at,
+                    first_token_at=excluded.first_token_at,
+                    finished_at=excluded.finished_at,
+                    content=excluded.content,
+                    reasoning_content=excluded.reasoning_content,
+                    tool_calls_json=excluded.tool_calls_json,
+                    finish_reason=excluded.finish_reason,
+                    usage_json=excluded.usage_json,
+                    error_json=excluded.error_json,
+                    seq=excluded.seq,
+                    request_json=excluded.request_json
+                """,
+                (
+                    job.job_id,
+                    job.client_request_id,
+                    job.model,
+                    job.status,
+                    job.created_at,
+                    job.started_at,
+                    job.first_token_at,
+                    job.finished_at,
+                    job.content,
+                    job.reasoning_content,
+                    json.dumps(job.tool_calls, ensure_ascii=False),
+                    job.finish_reason,
+                    (
+                        json.dumps(job.usage, ensure_ascii=False)
+                        if job.usage is not None
+                        else None
+                    ),
+                    (
+                        json.dumps(job.error, ensure_ascii=False)
+                        if job.error is not None
+                        else None
+                    ),
+                    job.seq,
+                    1 if job.has_images else 0,
+                    (
+                        json.dumps(job.request_payload, ensure_ascii=False)
+                        if job.request_payload is not None
+                        else None
+                    ),
+                ),
+            )
+            self._db.commit()
+        except sqlite3.Error:
+            logger.warning(
+                "Failed to persist async job '%s' to SQLite",
+                job.job_id,
+                exc_info=True,
+            )
+
+    def _persist_event_locked(
+        self, job_id: str, seq: int, event_type: str, ev: dict[str, Any]
+    ) -> None:
+        if not self.persist_to_disk or self._db is None:
+            return
+        try:
+            self._db.execute(
+                """
+                INSERT OR REPLACE INTO job_events (job_id, seq, event_type, payload_json, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    seq,
+                    event_type,
+                    json.dumps(ev, ensure_ascii=False),
+                    time.time(),
+                ),
+            )
+            self._db.commit()
+        except sqlite3.Error:
+            logger.warning(
+                "Failed to persist event seq=%d for job '%s'",
+                seq,
+                job_id,
                 exc_info=True,
             )
 
     def _unlink_job_locked(self, job_id: str) -> None:
         if not self.persist_to_disk:
             return
+        if self._db is not None:
+            try:
+                self._db.execute("DELETE FROM jobs WHERE job_id = ?", (job_id,))
+                self._db.commit()
+            except sqlite3.Error:
+                pass
         try:
-            self._job_file(job_id).unlink(missing_ok=True)
+            (self.jobs_dir / f"{job_id}.json").unlink(missing_ok=True)
         except OSError:
             pass
 
+    @staticmethod
+    def _row_to_job(row: sqlite3.Row) -> ChatJob:
+        return ChatJob(
+            job_id=str(row["job_id"]),
+            client_request_id=row["client_request_id"],
+            model=str(row["model"]),
+            status=str(row["status"]),
+            created_at=float(row["created_at"]),
+            started_at=row["started_at"],
+            first_token_at=row["first_token_at"],
+            finished_at=row["finished_at"],
+            content=str(row["content"] or ""),
+            reasoning_content=str(row["reasoning_content"] or ""),
+            tool_calls=json.loads(row["tool_calls_json"] or "[]"),
+            finish_reason=row["finish_reason"],
+            usage=json.loads(row["usage_json"]) if row["usage_json"] else None,
+            error=json.loads(row["error_json"]) if row["error_json"] else None,
+            seq=int(row["seq"] or 0),
+            has_images=bool(row["has_images"]),
+            request_payload=(
+                json.loads(row["request_json"]) if row["request_json"] else None
+            ),
+        )
+
     def _load_from_disk(self) -> None:
-        if not self.jobs_dir.is_dir():
+        if self._db is None:
             return
         now = time.time()
         with self._lock:
-            for path in sorted(self.jobs_dir.glob("job_*.json")):
-                try:
-                    raw = json.loads(path.read_text(encoding="utf-8"))
-                except Exception:
-                    logger.warning("Ignoring corrupt job file %s", path)
-                    continue
-                if not isinstance(raw, dict):
-                    continue
-                job = ChatJob.from_disk_dict(raw)
-                if job is None:
-                    continue
+            rows = self._db.execute(
+                "SELECT * FROM jobs ORDER BY created_at ASC"
+            ).fetchall()
+            for row in rows:
+                job = self._row_to_job(row)
                 if not job.is_terminal:
                     job.status = "failed"
                     job.finished_at = now
@@ -304,6 +476,34 @@ class ChatJobManager:
                 self._jobs[job.job_id] = job
                 if job.client_request_id:
                     self._by_client_req_id[job.client_request_id] = job.job_id
+
+            # Migrate any legacy job_*.json files if present
+            if self.jobs_dir.is_dir():
+                for path in sorted(self.jobs_dir.glob("job_*.json")):
+                    try:
+                        raw = json.loads(path.read_text(encoding="utf-8"))
+                    except Exception:
+                        continue
+                    if not isinstance(raw, dict):
+                        continue
+                    job = ChatJob.from_disk_dict(raw)
+                    if job is None or job.job_id in self._jobs:
+                        path.unlink(missing_ok=True)
+                        continue
+                    if not job.is_terminal:
+                        job.status = "failed"
+                        job.finished_at = now
+                        job.error = {
+                            "message": "Server restarted before job completed.",
+                            "type": "server_error",
+                            "code": "server_restarted",
+                        }
+                    self._jobs[job.job_id] = job
+                    if job.client_request_id:
+                        self._by_client_req_id[job.client_request_id] = job.job_id
+                    self._persist_job_locked(job)
+                    path.unlink(missing_ok=True)
+
             self._prune_locked(now)
 
     def _prune_locked(self, now: float | None = None) -> None:
@@ -342,6 +542,7 @@ class ChatJobManager:
         model: str,
         client_request_id: str | None = None,
         has_images: bool = False,
+        request_payload: dict[str, Any] | None = None,
     ) -> tuple[ChatJob, bool]:
         """Create a new queued job or return an existing one for the same client_request_id."""
         norm_req_id = (
@@ -381,6 +582,7 @@ class ChatJobManager:
                 client_request_id=norm_req_id,
                 created_at=time.time(),
                 has_images=has_images,
+                request_payload=request_payload,
             )
             self._jobs[job.job_id] = job
             if norm_req_id is not None:
@@ -507,6 +709,61 @@ class ChatJobManager:
                 "delta": delta,
             }
             job._events.append((job.seq, ev))
+            self._persist_event_locked(job.job_id, job.seq, "delta", ev)
+            self._broadcast_locked(job, ev)
+
+    def suspend_for_tool(
+        self,
+        job: ChatJob,
+        *,
+        finish_reason: str = "tool_calls",
+        usage: dict[str, Any] | None = None,
+    ) -> None:
+        """Pause a job in awaiting_client_tool state and release the NPU worker."""
+        with self._lock:
+            if job.is_terminal:
+                return
+            job.status = "awaiting_client_tool"
+            job.finish_reason = finish_reason
+            if usage is not None:
+                job.usage = usage
+            job.seq += 1
+            ev = {
+                "type": "tool_call",
+                "job_id": job.job_id,
+                "seq": job.seq,
+                "status": "awaiting_client_tool",
+                "tool_calls": list(job.tool_calls),
+                "finish_reason": finish_reason,
+                "usage": job.usage,
+                "elapsed_ms": job.elapsed_ms(),
+            }
+            job._events.append((job.seq, ev))
+            self._persist_job_locked(job)
+            self._persist_event_locked(job.job_id, job.seq, "tool_call", ev)
+            self._broadcast_locked(job, ev)
+
+    def resume_from_tool(self, job: ChatJob) -> None:
+        """Re-enqueue a suspended job after client-side tool output is submitted."""
+        with self._lock:
+            if job.status != "awaiting_client_tool":
+                raise ValueError(
+                    f"Job '{job.job_id}' is '{job.status}', not 'awaiting_client_tool'."
+                )
+            job.status = "queued"
+            job.tool_calls = []
+            job.finish_reason = None
+            job.seq += 1
+            ev = {
+                "type": "status",
+                "job_id": job.job_id,
+                "seq": job.seq,
+                "status": "queued",
+                "elapsed_ms": job.elapsed_ms(),
+            }
+            job._events.append((job.seq, ev))
+            self._persist_job_locked(job)
+            self._persist_event_locked(job.job_id, job.seq, "status", ev)
             self._broadcast_locked(job, ev)
 
     def finish_completed(
@@ -612,13 +869,21 @@ class ChatJobManager:
                 return True, []
             if after_seq == job.seq:
                 return False, []
-            if after_seq > job.seq or not job._events:
+            if after_seq > job.seq:
                 return True, []
-            oldest_seq = job._events[0][0]
-            if after_seq + 1 < oldest_seq:
-                return True, []
-            replay = [ev for seq, ev in job._events if seq > after_seq]
-            return False, replay
+            if job._events:
+                oldest_seq = job._events[0][0]
+                if after_seq + 1 >= oldest_seq:
+                    replay = [ev for seq, ev in job._events if seq > after_seq]
+                    return False, replay
+            if self._db is not None:
+                rows = self._db.execute(
+                    "SELECT payload_json FROM job_events WHERE job_id = ? AND seq > ? ORDER BY seq ASC",
+                    (job.job_id, after_seq),
+                ).fetchall()
+                if rows:
+                    return False, [json.loads(r["payload_json"]) for r in rows]
+            return True, []
 
     def active_counts(self) -> tuple[int, int]:
         """Return (active_total, queued_only) among managed async jobs."""
