@@ -280,6 +280,7 @@ type alias HealthInfo =
     , webFetch : Bool
     , quickjs : Bool
     , pyodide : Bool
+    , pyodideCacheMode : String
     , docs : Bool
     , vision : Bool
     , webuiTitle : String
@@ -320,6 +321,7 @@ type alias Model =
     , draft : String
     , settings : Settings
     , health : HealthState
+    , pyodidePackages : Maybe (List String)
     , switchingModel : Maybe String
     , streaming : Bool
     , runningTool : Maybe ToolCall
@@ -447,6 +449,7 @@ init rawFlags =
             , draft = ""
             , settings = initState.settings
             , health = HealthLoading
+            , pyodidePackages = Nothing
             , switchingModel = Nothing
             , streaming = False
             , runningTool = Nothing
@@ -480,6 +483,7 @@ init rawFlags =
 
 type Msg
     = GotHealth (Result Http.Error HealthInfo)
+    | GotPyodideAvailable (Result Http.Error (List String))
     | HealthPolled Decode.Value
     | BrowserReconnected
     | RefreshHealth
@@ -604,15 +608,37 @@ update : Msg -> Model -> ( Model, Cmd Msg )
 update msg model =
     case msg of
         GotHealth (Ok info) ->
-            ( { model | health = HealthOk info }, Cmd.none )
+            let
+                pyCmd =
+                    if info.pyodide && model.pyodidePackages == Nothing then
+                        fetchPyodideAvailable model.settings.apiKey
+
+                    else
+                        Cmd.none
+            in
+            ( { model | health = HealthOk info }, pyCmd )
 
         GotHealth (Err _) ->
             ( { model | health = HealthError "Disconnected" }, Cmd.none )
 
+        GotPyodideAvailable (Ok pkgs) ->
+            ( { model | pyodidePackages = Just pkgs }, Cmd.none )
+
+        GotPyodideAvailable (Err _) ->
+            ( model, Cmd.none )
+
         HealthPolled rawVal ->
             case Decode.decodeValue healthPollDecoder rawVal of
                 Ok (Just info) ->
-                    ( { model | health = HealthOk info }, Cmd.none )
+                    let
+                        pyCmd =
+                            if info.pyodide && model.pyodidePackages == Nothing then
+                                fetchPyodideAvailable model.settings.apiKey
+
+                            else
+                                Cmd.none
+                    in
+                    ( { model | health = HealthOk info }, pyCmd )
 
                 Ok Nothing ->
                     ( { model | health = HealthError "Offline" }, Cmd.none )
@@ -3154,6 +3180,33 @@ buildEnabledTools model =
             else
                 []
 
+        isCacheOnly =
+            case model.health of
+                HealthOk h ->
+                    h.pyodideCacheMode == "cache-only"
+
+                _ ->
+                    False
+
+        pyDesc =
+            case model.pyodidePackages of
+                Just pkgs ->
+                    if isCacheOnly then
+                        if List.isEmpty pkgs then
+                            "Run Python inside an isolated Pyodide WebAssembly sandbox (no network, cache-only offline mode). Only Python standard library modules are currently cached (no third-party wheels). Attached files are available in FILES[filename] and /files/<filename>."
+
+                        else
+                            "Run Python inside an isolated Pyodide WebAssembly sandbox (no network, cache-only offline mode). Available pre-cached packages: " ++ String.join ", " pkgs ++ ". Attached files are available in FILES[filename] and /files/<filename>."
+
+                    else if List.isEmpty pkgs then
+                        "Run Python inside an isolated Pyodide WebAssembly sandbox (no network). Supports numpy, pandas, matplotlib (figures render inline). Attached files are available in FILES[filename] and /files/<filename>."
+
+                    else
+                        "Run Python inside an isolated Pyodide WebAssembly sandbox (no network). Supports numpy, pandas, matplotlib (figures render inline); pre-cached packages: " ++ String.join ", " pkgs ++ ". Attached files are available in FILES[filename] and /files/<filename>."
+
+                Nothing ->
+                    "Run Python inside an isolated Pyodide WebAssembly sandbox (no network). Supports numpy, pandas, matplotlib (figures render inline). Attached files are available in FILES[filename] and /files/<filename>."
+
         pyTool =
             if model.settings.enablePySandbox && srvPy then
                 [ Encode.object
@@ -3161,7 +3214,7 @@ buildEnabledTools model =
                     , ( "function"
                       , Encode.object
                             [ ( "name", Encode.string "run_python" )
-                            , ( "description", Encode.string "Run Python inside an isolated Pyodide WebAssembly sandbox (no network). Supports numpy, pandas, matplotlib (figures render inline). Attached files are available in FILES[filename] and /files/<filename>." )
+                            , ( "description", Encode.string pyDesc )
                             , ( "parameters"
                               , Encode.object
                                     [ ( "type", Encode.string "object" )
@@ -3288,6 +3341,32 @@ fetchHealth =
         }
 
 
+fetchPyodideAvailable : String -> Cmd Msg
+fetchPyodideAvailable apiKey =
+    let
+        headers =
+            if String.isEmpty (String.trim apiKey) then
+                []
+
+            else
+                [ Http.header "Authorization" ("Bearer " ++ String.trim apiKey) ]
+    in
+    Http.request
+        { method = "GET"
+        , headers = headers
+        , url = "/vendor/pyodide/available"
+        , body = Http.emptyBody
+        , expect = Http.expectJson GotPyodideAvailable pyodideAvailableDecoder
+        , timeout = Just 5000
+        , tracker = Nothing
+        }
+
+
+pyodideAvailableDecoder : Decoder (List String)
+pyodideAvailableDecoder =
+    optionalField "packages" (Decode.list Decode.string) []
+
+
 postSelectModel : String -> String -> Cmd Msg
 postSelectModel apiKey targetModel =
     let
@@ -3399,6 +3478,7 @@ type alias ServerCaps =
     { webFetch : Bool
     , quickjs : Bool
     , pyodide : Bool
+    , pyodideCacheMode : String
     , docs : Bool
     , vision : Bool
     }
@@ -3411,6 +3491,7 @@ serverCaps model =
             { webFetch = h.webFetch
             , quickjs = h.quickjs
             , pyodide = h.pyodide
+            , pyodideCacheMode = h.pyodideCacheMode
             , docs = h.docs
             , vision = h.vision
             }
@@ -3419,6 +3500,7 @@ serverCaps model =
             { webFetch = True
             , quickjs = True
             , pyodide = True
+            , pyodideCacheMode = "disabled"
             , docs = False
             , vision = False
             }
@@ -5638,6 +5720,7 @@ healthDecoder =
         |> andMap (optionalField "web_fetch" Decode.bool False)
         |> andMap (optionalField "quickjs" Decode.bool False)
         |> andMap (optionalField "pyodide" Decode.bool False)
+        |> andMap (optionalField "pyodide_cache_mode" Decode.string "disabled")
         |> andMap (optionalField "docs" Decode.bool False)
         |> andMap (optionalField "vision" Decode.bool False)
         |> andMap (optionalField "webui_title" Decode.string "RKLLM Chat")

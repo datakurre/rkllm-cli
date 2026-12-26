@@ -746,7 +746,12 @@ def test_cli_describe_help_and_workflows(tmp_path, monkeypatch):
         ],
     )
     assert res4.exit_code == 1
-    out_lines = [json.loads(line) for line in res4.stdout.strip().splitlines()]
+    assert "boom" in res4.output
+    out_lines = [
+        json.loads(line)
+        for line in res4.stdout.strip().splitlines()
+        if line.lstrip().startswith("{")
+    ]
     assert len(out_lines) == 2
     assert out_lines[0]["error"] == "boom"
     assert out_lines[1]["description"] == "Description of three.jpg"
