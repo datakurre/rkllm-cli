@@ -135,6 +135,7 @@ type alias Settings =
     , enablePySandbox : Bool
     , confirmWebFetch : Bool
     , autoTrimContext : Bool
+    , theme : String
     }
 
 
@@ -352,6 +353,7 @@ defaultSettings =
     , enablePySandbox = False
     , confirmWebFetch = True
     , autoTrimContext = True
+    , theme = "auto"
     }
 
 
@@ -527,6 +529,7 @@ type Msg
     | UpdateTemperature String
     | UpdateMaxTokens String
     | UpdateApiKey String
+    | UpdateTheme String
     | ClearKvCache
     | GotClearKvCache (Result Http.Error ())
     | CopyCode String String
@@ -1628,6 +1631,9 @@ update msg model =
 
         UpdateApiKey val ->
             updateSettings (\s -> { s | apiKey = val }) model
+
+        UpdateTheme val ->
+            updateSettings (\s -> { s | theme = val }) model
 
         ClearKvCache ->
             ( { model | statusNotice = Just "Clearing NPU KV cache..." }
@@ -3750,6 +3756,31 @@ viewDrawerSettings model caps =
                 ]
             ]
         , div [ Attr.class "field" ]
+            [ label [] [ text "Theme" ]
+            , div [ Attr.class "theme-seg", Attr.attribute "role" "radiogroup", Attr.attribute "aria-label" "Theme" ]
+                (List.map
+                    (\( val, lbl ) ->
+                        button
+                            [ Attr.type_ "button"
+                            , Attr.classList
+                                [ ( "theme-seg-btn", True )
+                                , ( "active", model.settings.theme == val )
+                                ]
+                            , Attr.attribute "aria-pressed"
+                                (if model.settings.theme == val then
+                                    "true"
+
+                                 else
+                                    "false"
+                                )
+                            , Events.onClick (UpdateTheme val)
+                            ]
+                            [ text lbl ]
+                    )
+                    [ ( "auto", "Auto" ), ( "light", "Light" ), ( "dark", "Dark" ) ]
+                )
+            ]
+        , div [ Attr.class "field" ]
             [ label [] [ text "API Key" ]
             , input
                 [ Attr.type_ "password"
@@ -5395,6 +5426,7 @@ settingsDecoder =
         |> andMap (optionalField "enablePySandbox" Decode.bool defaultSettings.enablePySandbox)
         |> andMap (optionalField "confirmWebFetch" Decode.bool defaultSettings.confirmWebFetch)
         |> andMap (optionalField "autoTrimContext" Decode.bool defaultSettings.autoTrimContext)
+        |> andMap (optionalField "theme" Decode.string defaultSettings.theme)
 
 
 andMap : Decoder a -> Decoder (a -> b) -> Decoder b
@@ -5855,6 +5887,7 @@ encodeSettings s =
         , ( "enablePySandbox", Encode.bool s.enablePySandbox )
         , ( "confirmWebFetch", Encode.bool s.confirmWebFetch )
         , ( "autoTrimContext", Encode.bool s.autoTrimContext )
+        , ( "theme", Encode.string s.theme )
         ]
 
 

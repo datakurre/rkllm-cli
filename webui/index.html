@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="auto">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
@@ -33,6 +33,23 @@
       --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     }
 
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --bg: #f6f8fa;
+      --bg-elev: #ffffff;
+      --bg-card: #f0f3f7;
+      --bg-user: #dbeafe;
+      --border: #d0d7de;
+      --text: #1f2328;
+      --text-muted: #59636e;
+      --accent: #0284c7;
+      --accent-strong: #0369a1;
+      --danger: #dc2626;
+      --ok: #059669;
+      --warn: #d97706;
+      --code-bg: #eaeef2;
+    }
+
     @media (prefers-color-scheme: light) {
       :root[data-theme="auto"] {
         color-scheme: light;
@@ -50,6 +67,39 @@
         --warn: #d97706;
         --code-bg: #eaeef2;
       }
+    }
+
+    .theme-seg {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 4px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 3px;
+    }
+
+    .theme-seg-btn {
+      background: transparent;
+      color: var(--text-muted);
+      border: none;
+      border-radius: 6px;
+      padding: 5px 8px;
+      font: inherit;
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .theme-seg-btn:hover {
+      color: var(--text);
+    }
+
+    .theme-seg-btn.active {
+      background: var(--bg-card);
+      color: var(--text);
+      font-weight: 600;
     }
 
     * { box-sizing: border-box; }
@@ -1728,6 +1778,25 @@
         saved = null;
       }
 
+      const colorSchemeMedia = window.matchMedia ? window.matchMedia("(prefers-color-scheme: light)") : null;
+      function applyTheme(themeVal) {
+        const mode = (themeVal === "light" || themeVal === "dark" || themeVal === "auto") ? themeVal : "auto";
+        document.documentElement.setAttribute("data-theme", mode);
+        const isLight = mode === "light" || (mode === "auto" && colorSchemeMedia && colorSchemeMedia.matches);
+        const metaTheme = document.querySelector('meta[name="theme-color"]');
+        if (metaTheme) {
+          metaTheme.setAttribute("content", isLight ? "#f6f8fa" : "#0d1117");
+        }
+      }
+      applyTheme(saved && saved.settings && saved.settings.theme);
+      if (colorSchemeMedia && colorSchemeMedia.addEventListener) {
+        colorSchemeMedia.addEventListener("change", () => {
+          if ((document.documentElement.getAttribute("data-theme") || "auto") === "auto") {
+            applyTheme("auto");
+          }
+        });
+      }
+
       const MAX_EVENT_LOG = 300;
       const eventLog = [];
       function recordEvent(level, args) {
@@ -2600,8 +2669,11 @@
 
       if (app.ports.saveState) {
         app.ports.saveState.subscribe((state) => {
-          if (state && state.settings && typeof state.settings.apiKey === "string") {
-            currentApiKey = state.settings.apiKey;
+          if (state && state.settings) {
+            if (typeof state.settings.apiKey === "string") {
+              currentApiKey = state.settings.apiKey;
+            }
+            applyTheme(state.settings.theme);
           }
           try {
             localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
