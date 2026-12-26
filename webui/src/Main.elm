@@ -374,7 +374,7 @@ init rawFlags =
             Decode.decodeValue flagsDecoder rawFlags
                 |> Result.withDefault { savedState = Nothing, nowMs = 1 }
 
-        ( convs, activeId, openTabIds, settings ) =
+        initState =
             case flags.savedState of
                 Just saved ->
                     if List.isEmpty saved.conversations then
@@ -382,7 +382,7 @@ init rawFlags =
                             first =
                                 newConversation ("chat-" ++ String.fromInt flags.nowMs)
                         in
-                        ( [ first ], first.id, [ first.id ], saved.settings )
+                        { conversations = [ first ], activeId = first.id, openTabIds = [ first.id ], settings = saved.settings }
 
                     else
                         let
@@ -413,24 +413,24 @@ init rawFlags =
                                 else
                                     validOpenTabs ++ [ validActive ]
                         in
-                        ( saved.conversations, validActive, finalOpenTabs, saved.settings )
+                        { conversations = saved.conversations, activeId = validActive, openTabIds = finalOpenTabs, settings = saved.settings }
 
                 Nothing ->
                     let
                         first =
                             newConversation ("chat-" ++ String.fromInt flags.nowMs)
                     in
-                    ( [ first ], first.id, [ first.id ], defaultSettings )
+                    { conversations = [ first ], activeId = first.id, openTabIds = [ first.id ], settings = defaultSettings }
 
         maxMsgId =
             max
-                (convs
+                (initState.conversations
                     |> List.concatMap .messages
                     |> List.map .id
                     |> List.maximum
                     |> Maybe.withDefault 0
                 )
-                (convs
+                (initState.conversations
                     |> List.concatMap .queuedPrompts
                     |> List.map .id
                     |> List.maximum
@@ -438,13 +438,13 @@ init rawFlags =
                 )
 
         model =
-            { conversations = convs
-            , activeId = activeId
-            , openTabIds = openTabIds
+            { conversations = initState.conversations
+            , activeId = initState.activeId
+            , openTabIds = initState.openTabIds
             , nextMsgId = maxMsgId + 1
             , nextConvSeq = flags.nowMs + 1
             , draft = ""
-            , settings = settings
+            , settings = initState.settings
             , health = HealthLoading
             , switchingModel = Nothing
             , streaming = False
@@ -3357,7 +3357,6 @@ type alias ServerCaps =
     , pyodide : Bool
     , docs : Bool
     , vision : Bool
-    , webuiTitle : String
     }
 
 
