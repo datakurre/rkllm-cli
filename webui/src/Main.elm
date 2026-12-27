@@ -185,6 +185,14 @@ type Role
     | ToolRole
 
 
+type alias GeneratedFile =
+    { name : String
+    , mime : String
+    , size : Int
+    , dataUrl : String
+    }
+
+
 type alias ChatMessage =
     { id : Int
     , role : Role
@@ -196,6 +204,7 @@ type alias ChatMessage =
     , toolName : Maybe String
     , toolOk : Bool
     , images : List String
+    , generatedFiles : List GeneratedFile
     }
 
 
@@ -1111,6 +1120,7 @@ update msg model =
                                 , ok = False
                                 , output = deniedText
                                 , images = []
+                                , generatedFiles = []
                                 }
                                 { model | pendingApproval = Nothing }
                     in
@@ -1131,6 +1141,9 @@ update msg model =
                             safeImages =
                                 List.filter isSafePngDataUrl res.images
 
+                            safeFiles =
+                                List.filter (\f -> isSafeDataFileUrl f.dataUrl && not (String.isEmpty f.name)) res.generatedFiles
+
                             withResult =
                                 appendToolResultMessage
                                     { callId = res.callId
@@ -1138,6 +1151,7 @@ update msg model =
                                     , ok = res.ok
                                     , output = res.output
                                     , images = safeImages
+                                    , generatedFiles = safeFiles
                                     }
                                     { model | runningTool = Nothing }
                         in
@@ -1814,6 +1828,7 @@ sendPreparedPrompt effectiveContent photos model =
             , toolName = Nothing
             , toolOk = True
             , images = photoUrls
+            , generatedFiles = []
             }
 
         assistantMsg =
@@ -1924,6 +1939,7 @@ emptyAssistantMessage msgId =
     , toolName = Nothing
     , toolOk = True
     , images = []
+    , generatedFiles = []
     }
 
 
@@ -2909,7 +2925,7 @@ continueAfterToolResult model =
 
 
 appendToolResultMessage :
-    { callId : String, name : String, ok : Bool, output : String, images : List String }
+    { callId : String, name : String, ok : Bool, output : String, images : List String, generatedFiles : List GeneratedFile }
     -> Model
     -> Model
 appendToolResultMessage res model =
@@ -2925,6 +2941,7 @@ appendToolResultMessage res model =
             , toolName = Just res.name
             , toolOk = res.ok
             , images = res.images
+            , generatedFiles = res.generatedFiles
             }
 
         updatedConvs =
@@ -3032,6 +3049,23 @@ isSafeDataImageUrl url =
     String.startsWith "data:image/png;base64," url
         || String.startsWith "data:image/jpeg;base64," url
         || String.startsWith "data:image/webp;base64," url
+
+
+isSafeDataFileUrl : String -> Bool
+isSafeDataFileUrl url =
+    String.startsWith "data:" url && String.contains ";base64," url
+
+
+formatGeneratedFileSize : Int -> String
+formatGeneratedFileSize bytes =
+    if bytes < 1024 then
+        String.fromInt bytes ++ " B"
+
+    else if bytes < 1024 * 1024 then
+        String.fromInt (bytes // 1024) ++ " KB"
+
+    else
+        String.fromFloat (toFloat ((bytes * 10) // (1024 * 1024)) / 10) ++ " MB"
 
 
 promptContainsExactUrl : String -> String -> Bool
@@ -3225,13 +3259,13 @@ buildEnabledTools model =
                             "Run Python inside an isolated Pyodide WebAssembly sandbox (no network, cache-only offline mode). Available pre-cached packages: " ++ String.join ", " pkgs ++ ". Attached files are available in FILES[filename] and /files/<filename>."
 
                     else if List.isEmpty pkgs then
-                        "Run Python inside an isolated Pyodide WebAssembly sandbox (no network). Supports numpy, pandas, matplotlib (figures render inline). Attached files are available in FILES[filename] and /files/<filename>."
+                        "Run Python inside an isolated Pyodide WebAssembly sandbox (no network). Supports numpy, pandas, matplotlib (figures render inline), pillow, openpyxl, xlsxwriter, python-docx, python-pptx, pypdf, fpdf2, tabulate, markdown, csv, zipfile. Attached files are available in FILES[filename] and /files/<filename>. Files saved to the working directory (or /output/) are automatically offered to the user for download."
 
                     else
-                        "Run Python inside an isolated Pyodide WebAssembly sandbox (no network). Supports numpy, pandas, matplotlib (figures render inline); pre-cached packages: " ++ String.join ", " pkgs ++ ". Attached files are available in FILES[filename] and /files/<filename>."
+                        "Run Python inside an isolated Pyodide WebAssembly sandbox (no network). Supports numpy, pandas, matplotlib (figures render inline), pillow, openpyxl, xlsxwriter, python-docx, python-pptx, pypdf, fpdf2, tabulate, markdown, csv, zipfile; pre-cached packages: " ++ String.join ", " pkgs ++ ". Attached files are available in FILES[filename] and /files/<filename>. Files saved to the working directory (or /output/) are automatically offered to the user for download."
 
                 Nothing ->
-                    "Run Python inside an isolated Pyodide WebAssembly sandbox (no network). Supports numpy, pandas, matplotlib (figures render inline). Attached files are available in FILES[filename] and /files/<filename>."
+                    "Run Python inside an isolated Pyodide WebAssembly sandbox (no network). Supports numpy, pandas, matplotlib (figures render inline), pillow, openpyxl, xlsxwriter, python-docx, python-pptx, pypdf, fpdf2, tabulate, markdown, csv, zipfile. Attached files are available in FILES[filename] and /files/<filename>. Files saved to the working directory (or /output/) are automatically offered to the user for download."
 
         pyTool =
             if model.settings.enablePySandbox && srvPy then
@@ -4939,6 +4973,28 @@ viewMessage copiedBlockId isActiveStream maybePendingJob message =
                                 (\srcUrl -> img [ Attr.src srcUrl, Attr.alt "Chart output" ] [])
                                 safeImgs
                             )
+                    , let
+                        safeOutFiles =
+                            List.filter (\f -> isSafeDataFileUrl f.dataUrl && not (String.isEmpty f.name)) message.generatedFiles
+                      in
+                      if List.isEmpty safeOutFiles then
+                        text ""
+
+                      else
+                        div [ Attr.class "tool-files" ]
+                            (List.map
+                                (\f ->
+                                    a
+                                        [ Attr.class "tool-file-link"
+                                        , Attr.href f.dataUrl
+                                        , Attr.download f.name
+                                        ]
+                                        [ Icons.download 14
+                                        , text (f.name ++ " (" ++ formatGeneratedFileSize f.size ++ ")")
+                                        ]
+                                )
+                                safeOutFiles
+                            )
                     ]
                 ]
 
@@ -5793,6 +5849,7 @@ messageDecoder =
         |> andMap (optionalField "toolName" (Decode.nullable Decode.string) Nothing)
         |> andMap (optionalField "toolOk" Decode.bool True)
         |> andMap (optionalField "images" (Decode.list Decode.string) [])
+        |> andMap (optionalField "generatedFiles" (Decode.list generatedFileDecoder) [])
 
 
 roleDecoder : Decoder Role
@@ -6150,16 +6207,27 @@ type alias ToolResultPayload =
     , ok : Bool
     , output : String
     , images : List String
+    , generatedFiles : List GeneratedFile
     }
+
+
+generatedFileDecoder : Decoder GeneratedFile
+generatedFileDecoder =
+    Decode.map4 GeneratedFile
+        (Decode.field "name" Decode.string)
+        (optionalField "mime" Decode.string "application/octet-stream")
+        (optionalField "size" Decode.int 0)
+        (Decode.field "dataUrl" Decode.string)
 
 
 toolResultDecoder : Decoder ToolResultPayload
 toolResultDecoder =
-    Decode.map4 ToolResultPayload
+    Decode.map5 ToolResultPayload
         (Decode.field "callId" Decode.string)
         (Decode.field "ok" Decode.bool)
         (Decode.field "output" Decode.string)
         (optionalField "images" (Decode.list Decode.string) [])
+        (optionalField "files" (Decode.list generatedFileDecoder) [])
 
 
 attachedFileDecoder : Decoder AttachedFile
@@ -6411,6 +6479,7 @@ encodeMessage m =
         , ( "toolOk", Encode.bool m.toolOk )
         -- Omit large base64 PNGs from localStorage so chats/settings never hit the 5 MB quota
         , ( "images", Encode.list Encode.string [] )
+        , ( "generatedFiles", Encode.list Encode.string [] )
         , ( "stats"
           , case m.stats of
                 Just st ->

@@ -256,6 +256,70 @@
       origImportScripts(...urls);
     };
 
+    const MAX_OUTPUT_FILES = 6;
+    const MAX_OUTPUT_FILE_BYTES = 10 * 1024 * 1024;
+    const EXTRA_WHEELS = {
+      "et-xmlfile": { file: "et_xmlfile-2.0.0-py3-none-any.whl", lockDeps: [], extraDeps: [] },
+      "openpyxl": { file: "openpyxl-3.1.5-py2.py3-none-any.whl", lockDeps: [], extraDeps: ["et-xmlfile"] },
+      "xlsxwriter": { file: "xlsxwriter-3.3.7-py3-none-any.whl", lockDeps: [], extraDeps: [] },
+      "python-docx": { file: "python_docx-1.2.0-py3-none-any.whl", lockDeps: ["lxml", "typing-extensions"], extraDeps: [] },
+      "python-pptx": { file: "python_pptx-1.0.2-py3-none-any.whl", lockDeps: ["pillow", "lxml", "typing-extensions"], extraDeps: ["xlsxwriter"] },
+      "pypdf": { file: "pypdf-7.4.2-py3-none-any.whl", lockDeps: [], extraDeps: [] },
+      "defusedxml": { file: "defusedxml-0.7.1-py2.py3-none-any.whl", lockDeps: [], extraDeps: [] },
+      "fpdf2": { file: "fpdf2-2.9.0-py3-none-any.whl", lockDeps: ["pillow", "fonttools"], extraDeps: ["defusedxml"] },
+      "tabulate": { file: "tabulate-0.10.0-py3-none-any.whl", lockDeps: [], extraDeps: [] },
+      "markdown": { file: "markdown-3.11.5-py3-none-any.whl", lockDeps: [], extraDeps: [] }
+    };
+    const EXTRA_ALIASES = {
+      "et_xmlfile": "et-xmlfile",
+      "et-xmlfile": "et-xmlfile",
+      "openpyxl": "openpyxl",
+      "xlsxwriter": "xlsxwriter",
+      "docx": "python-docx",
+      "python-docx": "python-docx",
+      "python_docx": "python-docx",
+      "pptx": "python-pptx",
+      "python-pptx": "python-pptx",
+      "python_pptx": "python-pptx",
+      "pypdf": "pypdf",
+      "defusedxml": "defusedxml",
+      "fpdf": "fpdf2",
+      "fpdf2": "fpdf2",
+      "tabulate": "tabulate",
+      "markdown": "markdown"
+    };
+
+    function resolvePyodidePackages(requested, codeStr) {
+      const lockSet = new Set();
+      const extraOrder = [];
+      const extraSeen = new Set();
+      const addExtra = (canon) => {
+        if (extraSeen.has(canon)) return;
+        const spec = EXTRA_WHEELS[canon];
+        if (!spec) return;
+        extraSeen.add(canon);
+        for (const ld of spec.lockDeps) lockSet.add(ld);
+        for (const ed of spec.extraDeps) addExtra(ed);
+        extraOrder.push(PY_ORIGIN + spec.file);
+      };
+      if (Array.isArray(requested)) {
+        for (const raw of requested) {
+          const key = String(raw || "").trim();
+          if (!key) continue;
+          const canon = EXTRA_ALIASES[key.toLowerCase()];
+          if (canon) addExtra(canon);
+          else lockSet.add(key);
+        }
+      }
+      const importRe = /(?:^|\\n)\\s*(?:import|from)\\s+([A-Za-z0-9_]+)/g;
+      let m;
+      while ((m = importRe.exec(codeStr)) !== null) {
+        const canon = EXTRA_ALIASES[m[1].toLowerCase()];
+        if (canon) addExtra(canon);
+      }
+      return { lockPkgs: Array.from(lockSet), wheelUrls: extraOrder };
+    }
+
     async function ensurePyodide(assets) {
       if (pyodide) return pyodide;
       if (!assets || !assets["pyodide.js"] || !assets["pyodide.asm.mjs"]) {
@@ -329,8 +393,12 @@
       const codeStr = typeof code === "string" ? code : String(code ?? "");
       try {
         const py = await ensurePyodide(assets);
-        if (Array.isArray(packages) && packages.length > 0) {
-          await py.loadPackage(packages);
+        const { lockPkgs, wheelUrls } = resolvePyodidePackages(packages, codeStr);
+        if (lockPkgs.length > 0) {
+          await py.loadPackage(lockPkgs);
+        }
+        if (wheelUrls.length > 0) {
+          await py.loadPackage(wheelUrls);
         }
         try {
           await py.loadPackagesFromImports(codeStr);
@@ -374,14 +442,22 @@
           "            __safe__ = pathlib.Path(str(__bname__)).name",
           "            if __safe__ and __safe__ not in ('.', '..'):",
           "                (__fdir__ / __safe__).write_bytes(bytes(__bview__.to_py()))",
+          "    __odir__ = pathlib.Path('/output')",
+          "    __odir__.mkdir(exist_ok=True)",
+          "    for __p__ in __odir__.iterdir():",
+          "        if __p__.is_file(): __p__.unlink()",
           "    __stdout__, __stderr__ = io.StringIO(), io.StringIO()",
-          "    __ns__ = {'FILES': dict(__files__)}",
+          "    __ns__ = {'FILES': dict(__files__), 'OUTPUT_DIR': '/output'}",
           "    __err__ = None",
+          "    __prev_cwd__ = os.getcwd()",
+          "    os.chdir('/output')",
           "    with contextlib.redirect_stdout(__stdout__), contextlib.redirect_stderr(__stderr__):",
           "        try:",
           "            exec(compile(__code__, 'sandbox.py', 'exec'), __ns__)",
           "        except (Exception, SystemExit):",
           "            __err__ = traceback.format_exc()",
+          "        finally:",
+          "            os.chdir(__prev_cwd__)",
           "    __imgs__ = []",
           "    if 'matplotlib.pyplot' in sys.modules:",
           "        import matplotlib.pyplot as __plt__",
@@ -391,7 +467,38 @@
           "            __fig__.savefig(__buf__, format='png', bbox_inches='tight', dpi=120)",
           "            __imgs__.append('data:image/png;base64,' + _b64encode(__buf__.getvalue()).decode('ascii'))",
           "        __plt__.close('all')",
-          "    return _dumps({'ok': __err__ is None, 'stdout': _cap(__stdout__.getvalue()), 'stderr': _cap(__stderr__.getvalue()), 'error': _cap(__err__) if __err__ else '', 'images': __imgs__})",
+          "    _mime_map = {",
+          "        '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',",
+          "        '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',",
+          "        '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',",
+          "        '.pdf': 'application/pdf',",
+          "        '.csv': 'text/csv;charset=utf-8',",
+          "        '.tsv': 'text/tab-separated-values;charset=utf-8',",
+          "        '.json': 'application/json;charset=utf-8',",
+          "        '.txt': 'text/plain;charset=utf-8',",
+          "        '.md': 'text/markdown;charset=utf-8',",
+          "        '.html': 'text/html;charset=utf-8',",
+          "        '.svg': 'image/svg+xml',",
+          "        '.png': 'image/png',",
+          "        '.jpg': 'image/jpeg',",
+          "        '.jpeg': 'image/jpeg',",
+          "        '.webp': 'image/webp',",
+          "        '.zip': 'application/zip'",
+          "    }",
+          "    __out_files__ = []",
+          "    __total_bytes__ = 0",
+          "    for __p__ in sorted(__odir__.iterdir(), key=lambda p: p.name):",
+          "        if not __p__.is_file() or __p__.name.startswith('.'):",
+          "            continue",
+          "        __raw__ = __p__.read_bytes()",
+          "        if not __raw__ or (__total_bytes__ + len(__raw__)) > " + MAX_OUTPUT_FILE_BYTES + ":",
+          "            continue",
+          "        __total_bytes__ += len(__raw__)",
+          "        __mime__ = _mime_map.get(__p__.suffix.lower(), 'application/octet-stream')",
+          "        __out_files__.append({'name': __p__.name, 'mime': __mime__, 'size': len(__raw__), 'dataUrl': 'data:' + __mime__ + ';base64,' + _b64encode(__raw__).decode('ascii')})",
+          "        if len(__out_files__) >= " + MAX_OUTPUT_FILES + ":",
+          "            break",
+          "    return _dumps({'ok': __err__ is None, 'stdout': _cap(__stdout__.getvalue()), 'stderr': _cap(__stderr__.getvalue()), 'error': _cap(__err__) if __err__ else '', 'images': __imgs__, 'files': __out_files__})",
           "__rkllm_run__(__rkllm_code__, __rkllm_files_json__, __rkllm_bin_files__)"
         ].join("\\n");
 
@@ -405,6 +512,7 @@
           result: "",
           error: parsed.error || "",
           images: Array.isArray(parsed.images) ? parsed.images : [],
+          files: Array.isArray(parsed.files) ? parsed.files : [],
           pyodideReady: Boolean(pyodide)
         });
       } catch (err) {
@@ -415,6 +523,7 @@
           stderr: "",
           error: (err && err.message) ? err.message : String(err),
           images: [],
+          files: [],
           pyodideReady: Boolean(pyodide)
         });
       }

@@ -450,6 +450,85 @@ def test_pyodide_cache_verifies_sha256_caches_and_enforces_quota(tmp_path):
     assert (cache_dir / "pyodide.asm.wasm").exists()
 
 
+def test_pyodide_cache_pinned_extra_office_wheels(tmp_path):
+    from rkllm.pyodide_cache import EXTRA_PYODIDE_PACKAGES
+    from rkllm.pyodide_cache import PYODIDE_CORE_SHA256
+
+    lock_payload = {
+        "packages": {
+            "lxml": {
+                "file_name": "lxml-6.1.3-wasm32.whl",
+                "sha256": hashlib.sha256(b"lxml").hexdigest(),
+                "depends": [],
+            },
+            "typing-extensions": {
+                "file_name": "typing_extensions-4.0-py3-none-any.whl",
+                "sha256": hashlib.sha256(b"te").hexdigest(),
+                "depends": [],
+            },
+            "pillow": {
+                "file_name": "pillow-12.2.0-wasm32.whl",
+                "sha256": hashlib.sha256(b"pillow").hexdigest(),
+                "depends": [],
+            },
+            "fonttools": {
+                "file_name": "fonttools-4.0-py3-none-any.whl",
+                "sha256": hashlib.sha256(b"fonttools").hexdigest(),
+                "depends": [],
+            },
+        }
+    }
+    lock_bytes = json.dumps(lock_payload).encode("utf-8")
+    lock_file = tmp_path / "pyodide-lock.json"
+    lock_file.write_bytes(lock_bytes)
+
+    core_hashes = dict(PYODIDE_CORE_SHA256)
+    core_hashes["pyodide-lock.json"] = hashlib.sha256(lock_bytes).hexdigest()
+
+    fetched_urls = []
+    xlsx_info = EXTRA_PYODIDE_PACKAGES["xlsxwriter"]
+
+    def fake_fetcher(url, max_bytes):
+        fetched_urls.append(url)
+        return b"not-used"
+
+    cache = PyodideAssetCache(
+        cache_dir=tmp_path / "cache",
+        lockfile_path=lock_file,
+        core_hashes=core_hashes,
+        fetcher=fake_fetcher,
+    )
+
+    # Extra wheel filename is recognized and expected_sha256 returns its pinned hash
+    assert cache.expected_sha256(str(xlsx_info["file_name"])) == str(
+        xlsx_info["sha256"]
+    )
+
+    # Closure resolution includes transitive deps across extra + lockfile packages
+    resolved, missing = cache.resolve_wheel_closure(
+        ["openpyxl", "python-pptx", "fpdf2"]
+    )
+    assert missing == []
+    resolved_names = {name for name, _fn, _sha in resolved}
+    assert {
+        "openpyxl",
+        "et-xmlfile",
+        "python-pptx",
+        "xlsxwriter",
+        "pillow",
+        "lxml",
+        "typing-extensions",
+        "fpdf2",
+        "defusedxml",
+        "fonttools",
+    }.issubset(resolved_names)
+
+    # Fetching an extra wheel uses its pinned files.pythonhosted.org URL
+    with pytest.raises(PyodideCacheError):
+        cache.get_asset(str(xlsx_info["file_name"]))
+    assert fetched_urls == [str(xlsx_info["url"])]
+
+
 # --- FastAPI integration tests for /v1/tools/fetch, /sandbox.html, /vendor/* ---
 
 

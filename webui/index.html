@@ -1281,6 +1281,32 @@
       background: #ffffff;
     }
 
+    .tool-files {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 8px;
+    }
+
+    .tool-file-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      font-size: 13px;
+      font-weight: 500;
+      text-decoration: none;
+    }
+
+    .tool-file-link:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
     .user-images {
       display: flex;
       flex-wrap: wrap;
@@ -2203,6 +2229,25 @@
         return safe;
       }
 
+      const DATA_FILE_RE = /^data:[a-z0-9.+/-]+(?:;[a-z0-9.+-]+=[^;,]+)*;base64,[A-Za-z0-9+/=]+$/i;
+      function sanitizeGeneratedFiles(list) {
+        if (!Array.isArray(list)) return [];
+        const safe = [];
+        for (const item of list) {
+          if (safe.length >= 6) break;
+          if (!item || typeof item !== "object") continue;
+          const name = typeof item.name === "string" ? item.name.trim() : "";
+          const dataUrl = typeof item.dataUrl === "string" ? item.dataUrl : "";
+          const mime = typeof item.mime === "string" ? item.mime : "application/octet-stream";
+          const size = Number(item.size) || 0;
+          if (!name || !DATA_FILE_RE.test(dataUrl) || dataUrl.length > 14 * 1024 * 1024) {
+            continue;
+          }
+          safe.push({ name, mime, size, dataUrl });
+        }
+        return safe;
+      }
+
       function authHeaders(apiKeyOverride) {
         const key = (typeof apiKeyOverride === "string" ? apiKeyOverride : currentApiKey || "").trim();
         return key ? { "Authorization": "Bearer " + key } : {};
@@ -2594,6 +2639,10 @@
         if (res.error && res.error.trim()) parts.push("Error: " + res.error.trim());
         if (res.images && res.images.length > 0) {
           parts.push("[" + res.images.length + " chart image(s) rendered inline]");
+        }
+        if (res.files && res.files.length > 0) {
+          const names = res.files.map((f) => (f && f.name) ? f.name : "file").join(", ");
+          parts.push("[Generated files ready for download: " + names + "]");
         }
         const joined = parts.length > 0 ? parts.join("\n\n") : "(no output)";
         if (typeof maxChars === "number" && maxChars >= 500 && joined.length > maxChars) {
@@ -3232,17 +3281,19 @@
             filesCount: files ? Object.keys(files).length : 0,
             url: name === "web_fetch" ? (parsedArgs.url || "") : undefined
           });
-          const sendToolResult = (ok, output, images) => {
+          const sendToolResult = (ok, output, images, filesOut) => {
             const safeImages = sanitizeToolImages(images);
+            const safeFiles = sanitizeGeneratedFiles(filesOut);
             log("tool done", {
               callId,
               name,
               ok,
               ms: Math.round(performance.now() - t0),
               outputChars: output ? output.length : 0,
-              images: safeImages.length
+              images: safeImages.length,
+              files: safeFiles.length
             });
-            app.ports.onToolResult.send({ callId, ok, output, images: safeImages });
+            app.ports.onToolResult.send({ callId, ok, output, images: safeImages, files: safeFiles });
           };
           const coerceCode = (val) => {
             if (typeof val === "string") return val;
@@ -3359,7 +3410,12 @@
               if (res.pyodideReady) {
                 pyodideWorkerInitialized = true;
               }
-              sendToolResult(Boolean(res.ok), formatSandboxOutput(res, sandboxMaxChars), res.images || []);
+              sendToolResult(
+                Boolean(res.ok),
+                formatSandboxOutput(res, sandboxMaxChars),
+                res.images || [],
+                res.files || []
+              );
               return;
             }
 

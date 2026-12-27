@@ -31,7 +31,84 @@ BASIC_PYODIDE_PACKAGES: tuple[str, ...] = (
     "matplotlib",
     "pillow",
     "pypdf",
+    "openpyxl",
+    "xlsxwriter",
+    "python-docx",
+    "python-pptx",
+    "fpdf2",
+    "tabulate",
+    "markdown",
 )
+
+# Pinned pure-Python PyPI wheels not present in Pyodide's upstream pyodide-lock.json
+# (office, PDF, XML, markdown, and table manipulation).
+EXTRA_PYODIDE_PACKAGES: dict[str, dict[str, object]] = {
+    "et-xmlfile": {
+        "file_name": "et_xmlfile-2.0.0-py3-none-any.whl",
+        "sha256": "7a91720bc756843502c3b7504c77b8fe44217c85c537d85037f0f536151b2caa",
+        "url": "https://files.pythonhosted.org/packages/c1/8b/5fe2cc11fee489817272089c4203e679c63b570a5aaeb18d852ae3cbba6a/et_xmlfile-2.0.0-py3-none-any.whl",
+        "depends": [],
+    },
+    "openpyxl": {
+        "file_name": "openpyxl-3.1.5-py2.py3-none-any.whl",
+        "sha256": "5282c12b107bffeef825f4617dc029afaf41d0ea60823bbb665ef3079dc79de2",
+        "url": "https://files.pythonhosted.org/packages/c0/da/977ded879c29cbd04de313843e76868e6e13408a94ed6b987245dc7c8506/openpyxl-3.1.5-py2.py3-none-any.whl",
+        "depends": ["et-xmlfile"],
+    },
+    "xlsxwriter": {
+        "file_name": "xlsxwriter-3.3.7-py3-none-any.whl",
+        "sha256": "84de3a3305e003b4d5a8dfaa48af9b62dc0f3c8a216bda967d032e9e6ec738ae",
+        "url": "https://files.pythonhosted.org/packages/ec/ae/fff452ce6310e87e8b94ea9b941123320b0b1567367466afab7c9ef8d60c/xlsxwriter-3.3.7-py3-none-any.whl",
+        "depends": [],
+    },
+    "python-docx": {
+        "file_name": "python_docx-1.2.0-py3-none-any.whl",
+        "sha256": "3fd478f3250fbbbfd3b94fe1e985955737c145627498896a8a6bf81f4baf66c7",
+        "url": "https://files.pythonhosted.org/packages/d0/00/1e03a4989fa5795da308cd774f05b704ace555a70f9bf9d3be057b680bcf/python_docx-1.2.0-py3-none-any.whl",
+        "depends": ["lxml", "typing-extensions"],
+    },
+    "python-pptx": {
+        "file_name": "python_pptx-1.0.2-py3-none-any.whl",
+        "sha256": "160838e0b8565a8b1f67947675886e9fea18aa5e795db7ae531606d68e785cba",
+        "url": "https://files.pythonhosted.org/packages/d9/4f/00be2196329ebbff56ce564aa94efb0fbc828d00de250b1980de1a34ab49/python_pptx-1.0.2-py3-none-any.whl",
+        "depends": ["pillow", "xlsxwriter", "lxml", "typing-extensions"],
+    },
+    "pypdf": {
+        "file_name": "pypdf-7.4.2-py3-none-any.whl",
+        "sha256": "50c057d2928b337757944aff50d9da4f72666381f9f94f3684f490f1380bd3f7",
+        "url": "https://files.pythonhosted.org/packages/22/9e/d1dfa9f3fe72390050fff365c34137aab93f9d46771046fdd33ba0281ada/pypdf-7.4.2-py3-none-any.whl",
+        "depends": [],
+    },
+    "defusedxml": {
+        "file_name": "defusedxml-0.7.1-py2.py3-none-any.whl",
+        "sha256": "a352e7e428770286cc899e2542b6cdaedb2b4953ff269a210103ec58f6198a61",
+        "url": "https://files.pythonhosted.org/packages/07/6c/aa3f2f849e01cb6a001cd8554a88d4c77c5c1a31c95bdf1cf9301e6d9ef4/defusedxml-0.7.1-py2.py3-none-any.whl",
+        "depends": [],
+    },
+    "fpdf2": {
+        "file_name": "fpdf2-2.9.0-py3-none-any.whl",
+        "sha256": "e57f9eb183a61bbfc1a16ccb3eb68654f9ef3de0d9a78e37015a0df2eb29ab89",
+        "url": "https://files.pythonhosted.org/packages/2f/b0/f0e770163d0e635c81e8ba117686e31c6b172715e1185ff00ea2eb0b2f3d/fpdf2-2.9.0-py3-none-any.whl",
+        "depends": ["pillow", "fonttools", "defusedxml"],
+    },
+    "tabulate": {
+        "file_name": "tabulate-0.10.0-py3-none-any.whl",
+        "sha256": "f0b0622e567335c8fabaaa659f1b33bcb6ddfe2e496071b743aa113f8774f2d3",
+        "url": "https://files.pythonhosted.org/packages/99/55/db07de81b5c630da5cbf5c7df646580ca26dfaefa593667fc6f2fe016d2e/tabulate-0.10.0-py3-none-any.whl",
+        "depends": [],
+    },
+    "markdown": {
+        "file_name": "markdown-3.11.5-py3-none-any.whl",
+        "sha256": "4bf779938bcae68e41a4dafe94d1162e15ceb29ef2812d2507642c82bc608151",
+        "url": "https://files.pythonhosted.org/packages/90/c6/a60b9c563fac91489ec9c90b325ae2c375716dc84b84702bfad71c35d85a/markdown-3.11.5-py3-none-any.whl",
+        "depends": [],
+    },
+}
+
+_EXTRA_BY_FILENAME: dict[str, tuple[str, str]] = {
+    str(info["file_name"]): (str(info["sha256"]).lower(), str(info["url"]))
+    for info in EXTRA_PYODIDE_PACKAGES.values()
+}
 
 
 class PyodideCacheError(Exception):
@@ -194,6 +271,9 @@ class PyodideAssetCache:
             return None
         if filename in self.core_hashes:
             return self.core_hashes[filename]
+        extra = _EXTRA_BY_FILENAME.get(filename)
+        if extra is not None:
+            return extra[0]
         wheel_hashes = self._load_wheel_hashes()
         return wheel_hashes.get(filename)
 
@@ -243,7 +323,8 @@ class PyodideAssetCache:
                 status_code=503,
             ) from exc
 
-        url = self.upstream_base + filename
+        extra = _EXTRA_BY_FILENAME.get(filename)
+        url = extra[1] if extra is not None else (self.upstream_base + filename)
         try:
             data = self._fetcher(url, self.max_cache_bytes)
         except PyodideCacheError:
@@ -314,7 +395,10 @@ class PyodideAssetCache:
                 f"Invalid pyodide-lock.json: {exc}", status_code=500
             ) from exc
         raw_pkgs = data.get("packages")
-        return raw_pkgs if isinstance(raw_pkgs, dict) else {}
+        merged: dict[str, dict] = dict(raw_pkgs) if isinstance(raw_pkgs, dict) else {}
+        for k, v in EXTRA_PYODIDE_PACKAGES.items():
+            merged.setdefault(k, v)
+        return merged
 
     def resolve_wheel_closure(
         self, package_names: list[str]
@@ -423,9 +507,11 @@ class PyodideAssetCache:
             try:
                 data = json.loads(lock_candidate.read_text(encoding="utf-8"))
                 if isinstance(data.get("packages"), dict):
-                    raw_pkgs = data["packages"]
+                    raw_pkgs = dict(data["packages"])
             except Exception:
                 raw_pkgs = {}
+        for k, v in EXTRA_PYODIDE_PACKAGES.items():
+            raw_pkgs.setdefault(k, v)
 
         for pkg_name, info in raw_pkgs.items():
             if not isinstance(info, dict):
