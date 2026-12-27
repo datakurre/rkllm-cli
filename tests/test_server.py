@@ -1850,6 +1850,83 @@ def test_stream_parser_incremental_xml_tag_boundary_splits():
     assert rebuilt[2]["name"] == "read"
     assert json.loads(rebuilt[2]["args"]) == {"path": "b.py"}
 
+    # 3. Dropped leading `<` on `function=...>` / `parameter=...>` (observed on W4A8 9B),
+    #    both buffered and streamed 1-char-at-a-time, without corrupting literal content.
+    dropped_lt = (
+        "<tool_call>\n"
+        "function=bash>\n"
+        "<parameter=command>\n"
+        "pwd\n"
+        "</parameter>\n"
+        "</function>\n"
+        "function=read>\n"
+        "parameter=path>\n"
+        "notes.txt\n"
+        "</parameter>\n"
+        "parameter=offset>\n"
+        "5\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>"
+    )
+    for stream_mode in (False, True):
+        p_drop = OutputStreamParser(
+            parse_tools=True,
+            tool_schemas=tools,
+            stream_xml_tool_calls=stream_mode,
+        )
+        rebuilt_drop: dict[int, dict[str, str]] = {}
+        for ch in dropped_lt:
+            for td in p_drop.feed(ch).tool_call_deltas:
+                entry = rebuilt_drop.setdefault(td.index, {"name": "", "args": ""})
+                if td.name:
+                    entry["name"] = td.name
+                entry["args"] += td.arguments_delta
+        for td in p_drop.finish().tool_call_deltas:
+            entry = rebuilt_drop.setdefault(td.index, {"name": "", "args": ""})
+            if td.name:
+                entry["name"] = td.name
+            entry["args"] += td.arguments_delta
+
+        assert len(p_drop.tool_calls) == 2
+        assert p_drop.tool_calls[0].name == "bash"
+        assert json.loads(p_drop.tool_calls[0].arguments) == {"command": "pwd"}
+        assert json.loads(rebuilt_drop[0]["args"]) == {"command": "pwd"}
+        assert p_drop.tool_calls[1].name == "read"
+        assert json.loads(p_drop.tool_calls[1].arguments) == {
+            "path": "notes.txt",
+            "offset": 5,
+        }
+        assert json.loads(rebuilt_drop[1]["args"]) == {
+            "path": "notes.txt",
+            "offset": 5,
+        }
+
+    # Literal `function=fake>` / `parameter=fake>` inside parameter content must stay untouched
+    literal_inside = (
+        "<tool_call>\n"
+        "<function=bash>\n"
+        "<parameter=command>\n"
+        "printf 'function=fake>\\nparameter=fake>'\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>"
+    )
+    for stream_mode in (False, True):
+        p_lit = OutputStreamParser(
+            parse_tools=True,
+            tool_schemas=tools,
+            stream_xml_tool_calls=stream_mode,
+        )
+        for ch in literal_inside:
+            p_lit.feed(ch)
+        p_lit.finish()
+        assert len(p_lit.tool_calls) == 1
+        assert p_lit.tool_calls[0].name == "bash"
+        assert json.loads(p_lit.tool_calls[0].arguments) == {
+            "command": "printf 'function=fake>\\nparameter=fake>'"
+        }
+
 
 def test_chat_completions_streaming_incremental_xml_tool_calls_and_parallel_limit():
     fake = MockStreamingRKLLMLib(

@@ -22,9 +22,17 @@ _XML_FUNC_OPEN_RE = re.compile(
     r"<function(?:\s*=\s*|\s+name\s*=\s*)[\"']?([^>\"'\s]+)[\"']?[^>]*>",
     re.IGNORECASE,
 )
+_XML_FUNC_OPEN_LENIENT_RE = re.compile(
+    r"<?function(?:\s*=\s*|\s+name\s*=\s*)[\"']?([^>\"'\s]+)[\"']?[^>]*>",
+    re.IGNORECASE,
+)
 _XML_FUNC_CLOSE_RE = re.compile(r"</function\s*>", re.IGNORECASE)
 _XML_PARAM_OPEN_RE = re.compile(
     r"<parameter(?:\s*=\s*|\s+name\s*=\s*)[\"']?([^>\"'\s]+)[\"']?[^>]*>",
+    re.IGNORECASE,
+)
+_XML_PARAM_OPEN_LENIENT_RE = re.compile(
+    r"<?parameter(?:\s*=\s*|\s+name\s*=\s*)[\"']?([^>\"'\s]+)[\"']?[^>]*>",
     re.IGNORECASE,
 )
 _XML_PARAM_CLOSE_RE = re.compile(r"</parameter\s*>", re.IGNORECASE)
@@ -800,8 +808,33 @@ def _parse_json_tool_call_obj(obj: dict[str, Any]) -> ParsedToolCall | None:
     return ParsedToolCall(id=_make_tool_call_id(), name=name, arguments=args_str)
 
 
+def _find_xml_open_tags(
+    text: str,
+    strict_re: re.Pattern[str],
+    lenient_re: re.Pattern[str],
+    close_re: re.Pattern[str],
+) -> list[re.Match[str]]:
+    """Find XML open tags, also tolerating a dropped leading '<' at block start or after a closing tag."""
+    matches = list(strict_re.finditer(text))
+    covered = {(m.start(), m.end()) for m in matches}
+
+    probe_positions = [0] + [cm.end() for cm in close_re.finditer(text)]
+    for pos in probe_positions:
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        m = lenient_re.match(text, pos)
+        if m is not None and (m.start(), m.end()) not in covered:
+            matches.append(m)
+            covered.add((m.start(), m.end()))
+
+    matches.sort(key=lambda m: m.start())
+    return matches
+
+
 def _parse_xml_function_args(inner: str) -> dict[str, Any]:
-    param_matches = list(_XML_PARAM_OPEN_RE.finditer(inner))
+    param_matches = _find_xml_open_tags(
+        inner, _XML_PARAM_OPEN_RE, _XML_PARAM_OPEN_LENIENT_RE, _XML_PARAM_CLOSE_RE
+    )
     if param_matches:
         args: dict[str, Any] = {}
         for idx, match in enumerate(param_matches):
@@ -857,7 +890,9 @@ def parse_tool_calls(body: str) -> list[ParsedToolCall]:
             return calls
 
     # 2. XML tool call(s): one or more <function=name>...</function> blocks
-    fn_matches = list(_XML_FUNC_OPEN_RE.finditer(text))
+    fn_matches = _find_xml_open_tags(
+        text, _XML_FUNC_OPEN_RE, _XML_FUNC_OPEN_LENIENT_RE, _XML_FUNC_CLOSE_RE
+    )
     if fn_matches:
         calls: list[ParsedToolCall] = []
         for idx, fn_match in enumerate(fn_matches):
@@ -1223,15 +1258,21 @@ class OutputStreamParser:
                     delta.content += raw
                     return True
 
-                # Only stream native <function=...> / <function name=...> blocks.
+                # Only stream native <function=...> / <function name=...> blocks
+                # (also tolerating a dropped leading '<' like `function=bash>` from W4A8 models).
                 # JSON objects/arrays and <function-name> variants fall back to buffered parsing.
-                if lower.startswith("<function"):
-                    if len(stripped) < len("<function="):
+                fn_prefix = (
+                    "<function"
+                    if lower.startswith("<function")
+                    else ("function" if lower.startswith("function") else None)
+                )
+                if fn_prefix is not None:
+                    if len(stripped) < len(fn_prefix) + 1:
                         if final:
                             self._xml_state = "buffered"
                             return True
                         return False
-                    next_ch = lower[len("<function")]
+                    next_ch = lower[len(fn_prefix)]
                     if next_ch not in ("=", " ", "\t", "\n", "\r"):
                         self._xml_state = "buffered"
                         return True
@@ -1241,7 +1282,7 @@ class OutputStreamParser:
                             self._xml_state = "buffered"
                             return True
                         return False
-                    m = _XML_FUNC_OPEN_RE.match(stripped)
+                    m = _XML_FUNC_OPEN_LENIENT_RE.match(stripped)
                     if not m:
                         self._xml_state = "buffered"
                         return True
@@ -1267,7 +1308,9 @@ class OutputStreamParser:
                     self._xml_state = "in_func"
                     continue
 
-                if "<function".startswith(lower) and not final:
+                if (
+                    "<function".startswith(lower) or "function".startswith(lower)
+                ) and not final:
                     return False
 
                 # Not an XML <function=...> call (e.g. JSON {...} or [...]); buffer normally.
@@ -1315,8 +1358,13 @@ class OutputStreamParser:
                     self._buf = stripped
                     return False
 
-                # Check <parameter=...>
-                if lower.startswith("<parameter"):
+                # Check <parameter=...> (also tolerating dropped leading '<' like `parameter=command>`)
+                param_prefix = (
+                    "<parameter"
+                    if lower.startswith("<parameter")
+                    else ("parameter" if lower.startswith("parameter") else None)
+                )
+                if param_prefix is not None:
                     gt_pos = stripped.find(">")
                     if gt_pos == -1:
                         if final:
@@ -1327,7 +1375,7 @@ class OutputStreamParser:
                             return False
                         self._buf = stripped
                         return False
-                    m_param = _XML_PARAM_OPEN_RE.match(stripped)
+                    m_param = _XML_PARAM_OPEN_LENIENT_RE.match(stripped)
                     if m_param:
                         key = m_param.group(1).strip()
                         self._buf = stripped[m_param.end() :]
@@ -1354,7 +1402,9 @@ class OutputStreamParser:
                         self._xml_param_buf = []
                         self._xml_state = "in_func_fallback"
                         continue
-                elif "<parameter".startswith(lower) and not final:
+                elif (
+                    "<parameter".startswith(lower) or "parameter".startswith(lower)
+                ) and not final:
                     self._buf = stripped
                     return False
 
@@ -1564,7 +1614,13 @@ class OutputStreamParser:
                     return False
 
                 # Another <function=...> block inside the same <tool_call>
-                if lower.startswith("<function"):
+                # (also tolerating dropped leading '<' like `function=bash>`)
+                fn_prefix = (
+                    "<function"
+                    if lower.startswith("<function")
+                    else ("function" if lower.startswith("function") else None)
+                )
+                if fn_prefix is not None:
                     gt_pos = stripped.find(">")
                     if gt_pos == -1:
                         if final:
@@ -1574,7 +1630,7 @@ class OutputStreamParser:
                             return False
                         self._buf = stripped
                         return False
-                    m = _XML_FUNC_OPEN_RE.match(stripped)
+                    m = _XML_FUNC_OPEN_LENIENT_RE.match(stripped)
                     if m and m.group(1).strip():
                         fn_name = m.group(1).strip()
                         self._buf = stripped[m.end() :]
@@ -1594,7 +1650,9 @@ class OutputStreamParser:
                         )
                         self._xml_state = "in_func"
                         continue
-                elif "<function".startswith(lower) and not final:
+                elif (
+                    "<function".startswith(lower) or "function".startswith(lower)
+                ) and not final:
                     self._buf = stripped
                     return False
 
