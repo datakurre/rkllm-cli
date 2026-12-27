@@ -41,6 +41,25 @@
     return safe;
   }
 
+  const DATA_FILE_RE = /^data:[a-z0-9.+/-]+(?:;[a-z0-9.+-]+=[^;,]+)*;base64,[A-Za-z0-9+/=]+$/i;
+  function sanitizeFiles(list) {
+    if (!Array.isArray(list)) return [];
+    const safe = [];
+    for (const item of list) {
+      if (safe.length >= 6) break;
+      if (!item || typeof item !== "object") continue;
+      const name = typeof item.name === "string" ? item.name.trim() : "";
+      const dataUrl = typeof item.dataUrl === "string" ? item.dataUrl : "";
+      const mime = typeof item.mime === "string" ? item.mime : "application/octet-stream";
+      const size = Number(item.size) || 0;
+      if (!name || !DATA_FILE_RE.test(dataUrl) || dataUrl.length > 14 * 1024 * 1024) {
+        continue;
+      }
+      safe.push({ name, mime, size, dataUrl });
+    }
+    return safe;
+  }
+
   const QUICKJS_WORKER_SRC = `
     "use strict";
     let qjsModule = null;
@@ -706,7 +725,8 @@
       clearTimeout(job.timer);
       activeJobs.delete(data.id);
       const safeImgs = sanitizeImages(data.images);
-      slog("run-python done", { id: data.id, ok: Boolean(data.ok), images: safeImgs.length, ms: Math.round(performance.now() - job.t0) });
+      const safeFiles = sanitizeFiles(data.files);
+      slog("run-python done", { id: data.id, ok: Boolean(data.ok), images: safeImgs.length, files: safeFiles.length, ms: Math.round(performance.now() - job.t0) });
       window.parent.postMessage({
         type: "sandbox-result",
         id: data.id,
@@ -716,6 +736,7 @@
         result: capText(data.result, job.maxOutputChars),
         error: capText(data.error, job.maxOutputChars),
         images: safeImgs,
+        files: safeFiles,
         pyodideReady: Boolean(data.pyodideReady)
       }, "*");
     };
