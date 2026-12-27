@@ -163,7 +163,29 @@
           initFiles.value.dispose();
 
           const codeStr = typeof code === "string" ? code : String(code ?? "");
-          const result = vm.evalCode(codeStr, "sandbox.js");
+          let result = vm.evalCode(codeStr, "sandbox.js");
+          if (result.error) {
+            const firstErr = vm.dump(result.error);
+            result.error.dispose();
+            if (
+              firstErr &&
+              firstErr.name === "SyntaxError" &&
+              typeof firstErr.message === "string" &&
+              firstErr.message.includes("return")
+            ) {
+              result = vm.evalCode("(function(){" + codeStr + "\\n})()", "sandbox.js");
+            } else {
+              self.postMessage({
+                id,
+                ok: false,
+                stdout: stdoutBuf.text,
+                stderr: stderrBuf.text,
+                error: safeStringify(firstErr),
+                images: []
+              });
+              return;
+            }
+          }
           if (result.error) {
             const errVal = vm.dump(result.error);
             result.error.dispose();
