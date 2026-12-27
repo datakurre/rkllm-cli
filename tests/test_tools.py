@@ -77,13 +77,29 @@ def test_is_public_ip_allows_global(ip_str):
         "ftp://example.com/a",
         "http://user:pass@example.com/",
         "http://localhost/health",
+        "http://sub.localhost/health",
+        "http://localhost.localdomain/",
+        "http://mind2/",
+        "http://router/",
         "https://mind2.my-tailnet.ts.net/v1/models",
         "http://foo.local/",
+        "http://nas.lan/",
+        "http://box.home.arpa/",
+        "http://svc.internal/",
+        "http://app.corp/",
+        "http://1.0.0.127.in-addr.arpa/",
+        "http://93.184.216.34/",
+        "https://1.1.1.1/",
+        "https://[2606:2800:220:1::1]/",
         "http://93.184.216.34:8080/",
         "https://93.184.216.34:8443/",
         "http://100.64.0.5/",
         "http://169.254.169.254/latest/meta-data/",
         "http://[::ffff:127.0.0.1]/",
+        "http://2130706433/",
+        "http://0x7f.0.0.1/",
+        "http://0177.0.0.1/",
+        "http://127.1/",
     ],
 )
 def test_validate_url_blocks_ssrf_schemes_ports_and_hosts(bad_url):
@@ -329,18 +345,10 @@ def test_safe_web_fetch_ipv6_host_dualstack_fallback_encoding_and_escaping():
     assert "&lt;/untrusted_web_content&gt;" in res.wrapped_content
     assert "&quot;1&quot;" in res.wrapped_content
 
-    # Literal IPv6 URL formats bracketed Host header
-    ipv6_seen = []
-
-    def ipv6_factory(scheme, host, pinned_ip, port, timeout):
-        assert pinned_ip == "2606:2800:220:1::1"
-        return _FakeConn(
-            _FakeHTTPResponse(200, {"Content-Type": "text/plain"}, b"ok"),
-            ipv6_seen,
-        )
-
-    safe_web_fetch("https://[2606:2800:220:1::1]/", connection_factory=ipv6_factory)
-    assert ipv6_seen[0][2]["Host"] == "[2606:2800:220:1::1]"
+    # Direct IPv6 literal URLs must be blocked (domain name required)
+    with pytest.raises(WebFetchError) as exc_ip:
+        safe_web_fetch("https://[2606:2800:220:1::1]/")
+    assert exc_ip.value.status_code == 403
 
 
 def test_safe_web_fetch_enforces_total_deadline():

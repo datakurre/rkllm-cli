@@ -1,5 +1,12 @@
 from dataclasses import dataclass
 from pathlib import Path
+from rkllm.file_convert import FileConvertError
+from rkllm.file_convert import run_isolated_subprocess
+from rkllm.web_fetch import DEFAULT_MAX_CHARS
+from rkllm.web_fetch import DEFAULT_MAX_REDIRECTS
+from rkllm.web_fetch import DEFAULT_TIMEOUT_S
+from rkllm.web_fetch import fetch_public_bytes
+from rkllm.web_fetch import WebFetchError
 from typing import Any
 import base64
 import binascii
@@ -9,12 +16,6 @@ import socket
 import subprocess
 import tempfile
 import zlib
-
-from rkllm.web_fetch import DEFAULT_MAX_CHARS
-from rkllm.web_fetch import DEFAULT_MAX_REDIRECTS
-from rkllm.web_fetch import DEFAULT_TIMEOUT_S
-from rkllm.web_fetch import fetch_public_bytes
-from rkllm.web_fetch import WebFetchError
 
 
 DEFAULT_MAX_PDF_BYTES = 10_000_000
@@ -710,23 +711,30 @@ def _extract_pages_pdftotext(
     if not pdftotext_bin:
         raise PdfExtractError("pdftotext binary not found on PATH.", status_code=500)
 
-    with tempfile.NamedTemporaryFile(suffix=".pdf") as tmp:
-        tmp.write(raw)
-        tmp.flush()
+    with tempfile.TemporaryDirectory(prefix="rkllm-pdf-") as tmpdir:
+        pdf_path = Path(tmpdir) / "input.pdf"
+        pdf_path.write_bytes(raw)
 
         cmd = [pdftotext_bin, "-enc", "UTF-8"]
         if start_page is not None:
             cmd.extend(["-f", str(max(1, start_page))])
         if end_page is not None:
             cmd.extend(["-l", str(max(1, end_page))])
-        cmd.extend([tmp.name, "-"])
+        cmd.extend([str(pdf_path), "-"])
 
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            timeout=30,
-            check=False,
-        )
+        try:
+            proc = run_isolated_subprocess(
+                cmd,
+                timeout=30.0,
+                cwd=tmpdir,
+                work_dir=tmpdir,
+                use_tini=True,
+                kill_pg_on_exit=True,
+            )
+        except FileConvertError as exc:
+            raise PdfExtractError(exc.message, status_code=exc.status_code) from exc
+        if proc.timed_out:
+            raise PdfExtractError("pdftotext timed out after 30s.", status_code=504)
         if proc.returncode != 0:
             err = proc.stderr.decode("utf-8", errors="replace").strip()
             raise PdfExtractError(

@@ -2,6 +2,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from rkllm.describe import format_xmp
 from rkllm.describe import ImageDescriptionResult
+from rkllm.file_convert import choose_libreoffice_target_format
+from rkllm.file_convert import convert_document_with_libreoffice
+from rkllm.file_convert import FileConvertError
+from rkllm.file_convert import find_libreoffice_binary
+from rkllm.file_convert import is_libreoffice_convertible
+from rkllm.file_convert import sniff_file_format
+from rkllm.file_convert import SniffedFile
 from rkllm.pdf_extract import PdfExtractError
 from rkllm.pdf_extract import safe_pdf_extract
 from rkllm.web_fetch import extract_readable_text
@@ -220,6 +227,58 @@ def _extract_office_zip_text(raw_bytes: bytes, suffix: str) -> str:
         return "\n\n".join(sections).strip()
 
 
+def _extract_document_text_via_libreoffice(
+    raw_bytes: bytes,
+    *,
+    filename: str,
+    sniffed: SniffedFile,
+    max_chars: int,
+) -> str:
+    """Convert legacy/complex Office documents via headless LibreOffice and extract text."""
+    target = choose_libreoffice_target_format(filename, sniffed)
+    try:
+        converted_bytes, out_name = convert_document_with_libreoffice(
+            raw_bytes,
+            filename=filename,
+            target_format=target,
+        )
+    except FileConvertError as exc:
+        raise BatchError(exc.message, status_code=exc.status_code) from exc
+
+    out_ext = Path(out_name).suffix.lower()
+    if out_ext in (".docx", ".pptx", ".xlsx", ".odt", ".ods", ".odp"):
+        text = _extract_office_zip_text(converted_bytes, out_ext)
+        if text:
+            return text[:max_chars]
+    elif out_ext == ".pdf" or converted_bytes[:5] == b"%PDF-":
+        try:
+            b64 = base64.b64encode(converted_bytes).decode("ascii")
+            res = safe_pdf_extract(data_base64=b64, max_chars=max_chars)
+            if res.text.strip():
+                return res.text.strip()[:max_chars]
+        except PdfExtractError as exc:
+            raise BatchError(exc.message, status_code=exc.status_code) from exc
+    else:
+        text = converted_bytes.decode("utf-8", errors="replace").lstrip("\ufeff").strip()
+        if text:
+            return text[:max_chars]
+
+    # Secondary fallback: convert to PDF and extract via pdftotext/builtin PDF extractor
+    if target != "pdf":
+        try:
+            pdf_bytes, _pdf_name = convert_document_with_libreoffice(
+                raw_bytes,
+                filename=filename,
+                target_format="pdf",
+            )
+            b64 = base64.b64encode(pdf_bytes).decode("ascii")
+            res = safe_pdf_extract(data_base64=b64, max_chars=max_chars)
+            return res.text.strip()[:max_chars]
+        except (FileConvertError, PdfExtractError):
+            pass
+    return ""
+
+
 def extract_document_text_from_bytes(
     raw_bytes: bytes,
     *,
@@ -227,11 +286,14 @@ def extract_document_text_from_bytes(
     mime_type: str | None = None,
     max_chars: int = 200_000,
 ) -> str:
-    """Extract clean text from PDF, Office/OpenDocument, HTML, or plain text bytes."""
-    suffix = Path(filename).suffix.lower()
-    mt = (mime_type or "").lower()
+    """Extract clean text from PDF, Office/OpenDocument (including legacy .doc/.xls/.ppt/.rtf), HTML, or plain text bytes."""
+    sniffed = sniff_file_format(
+        raw_bytes,
+        filename=filename,
+        mime_type=mime_type or "",
+    )
 
-    if suffix == ".pdf" or mt == "application/pdf" or raw_bytes[:5] == b"%PDF-":
+    if sniffed.format == "pdf":
         try:
             b64 = base64.b64encode(raw_bytes).decode("ascii")
             res = safe_pdf_extract(data_base64=b64, max_chars=max_chars)
@@ -239,13 +301,52 @@ def extract_document_text_from_bytes(
         except PdfExtractError as exc:
             raise BatchError(exc.message, status_code=exc.status_code) from exc
 
-    if suffix in (".docx", ".pptx", ".xlsx", ".odt", ".ods", ".odp"):
-        text = _extract_office_zip_text(raw_bytes, suffix)
-        return text[:max_chars]
+    if sniffed.kind == "document" and sniffed.format in (
+        "docx",
+        "pptx",
+        "xlsx",
+        "odt",
+        "ods",
+        "odp",
+    ):
+        zip_err: BatchError | None = None
+        try:
+            text = _extract_office_zip_text(raw_bytes, f".{sniffed.format}")
+            if text:
+                return text[:max_chars]
+        except BatchError as exc:
+            zip_err = exc
+        if find_libreoffice_binary() is not None:
+            lo_text = _extract_document_text_via_libreoffice(
+                raw_bytes,
+                filename=filename,
+                sniffed=sniffed,
+                max_chars=max_chars,
+            )
+            if lo_text:
+                return lo_text
+        if zip_err is not None:
+            raise zip_err
+        return ""
 
-    if suffix in (".html", ".htm") or "text/html" in mt:
+    if is_libreoffice_convertible(filename, sniffed):
+        return _extract_document_text_via_libreoffice(
+            raw_bytes,
+            filename=filename,
+            sniffed=sniffed,
+            max_chars=max_chars,
+        )
+
+    if sniffed.format == "html":
         _title, readable = extract_readable_text(raw_bytes, content_type="text/html")
         return readable.strip()[:max_chars]
+
+    if sniffed.kind in ("image", "audio", "binary") and sniffed.format != "empty":
+        raise BatchError(
+            f"Unsupported binary file '{filename}' (detected {sniffed.kind}/{sniffed.format}) for text extraction.",
+            status_code=415,
+        )
+
     text = raw_bytes.decode("utf-8", errors="replace")
     return text.strip()[:max_chars]
 

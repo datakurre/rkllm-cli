@@ -1,6 +1,8 @@
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
+from rkllm.file_convert import convert_image_bytes_to_png
+from rkllm.file_convert import FileConvertError
 import base64
 import ctypes
 import hashlib
@@ -46,7 +48,7 @@ DEFAULT_MAX_IMAGE_PIXELS = 40_000_000  # 40 MP decompression-bomb limit
 DEFAULT_MAX_IMAGES_PER_REQUEST = 4
 
 _DATA_IMAGE_URL_RE = re.compile(
-    r"^data:image/(jpeg|jpg|png|webp|gif);base64,([A-Za-z0-9+/=\s]+)$",
+    r"^data:image/(jpeg|jpg|png|webp|gif|avif|heic|heif|jxl|bmp|tiff);base64,([A-Za-z0-9+/=\s]+)$",
     re.IGNORECASE,
 )
 
@@ -219,7 +221,7 @@ def decode_data_image_url(
     m = _DATA_IMAGE_URL_RE.match(stripped)
     if not m:
         raise VisionError(
-            "Only base64 data:image/(jpeg|png|webp|gif) URLs are accepted; remote image URLs are blocked.",
+            "Only base64 data:image/(jpeg|png|webp|gif|avif|heic|heif|jxl|bmp|tiff) URLs are accepted; remote image URLs and SVG are blocked.",
             status_code=400,
         )
     b64_data = re.sub(r"\s+", "", m.group(2))
@@ -250,14 +252,16 @@ def preprocess_image_bytes(
     *,
     background_rgb: tuple[int, int, int] = (127, 127, 127),
 ) -> bytes:
-    """Decode image, apply EXIF orientation, expand2square with gray padding, and resize to RGB NHWC uint8."""
+    """Decode image, apply EXIF orientation, expand2square with gray padding, and resize to RGB NHWC uint8.
+
+    Falls back to hardened ImageMagick transcoding when Pillow cannot identify
+    modern or misnamed raster formats (e.g. JPEG XL, AVIF, HEIC, TIFF, RAW).
+    """
     from PIL import Image
     from PIL import ImageOps
 
-    prev_limit = Image.MAX_IMAGE_PIXELS
-    Image.MAX_IMAGE_PIXELS = DEFAULT_MAX_IMAGE_PIXELS
-    try:
-        with Image.open(io.BytesIO(image_bytes)) as img:
+    def _decode_pil(raw_data: bytes) -> bytes:
+        with Image.open(io.BytesIO(raw_data)) as img:
             img = ImageOps.exif_transpose(img)
             rgb = img.convert("RGB")
             w, h = rgb.size
@@ -282,6 +286,28 @@ def preprocess_image_bytes(
                     status_code=500,
                 )
             return raw
+
+    prev_limit = Image.MAX_IMAGE_PIXELS
+    Image.MAX_IMAGE_PIXELS = DEFAULT_MAX_IMAGE_PIXELS
+    try:
+        try:
+            return _decode_pil(image_bytes)
+        except Image.DecompressionBombError:
+            raise
+        except VisionError:
+            raise
+        except OSError as pil_exc:
+            try:
+                transcoded_png = convert_image_bytes_to_png(
+                    image_bytes,
+                    max_dim=max(width, height, 448) * 2,
+                )
+            except FileConvertError as conv_exc:
+                raise VisionError(
+                    f"Failed to decode image: {pil_exc} ({conv_exc.message})",
+                    status_code=conv_exc.status_code,
+                ) from conv_exc
+            return _decode_pil(transcoded_png)
     except VisionError:
         raise
     except Image.DecompressionBombError as exc:

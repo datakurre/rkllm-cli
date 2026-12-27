@@ -60,6 +60,7 @@ from rkllm.config import enable_hf_offline_env
 from rkllm.config import ModelProfile
 from rkllm.config import resolve_checkpoint_enabled
 from rkllm.describe import parse_structured_response
+from rkllm.file_convert import is_supported_raster_image
 from rkllm.jobs import ChatJob
 from rkllm.jobs import ChatJobManager
 from rkllm.jobs import DEFAULT_JOBS_MAX_COUNT
@@ -1546,14 +1547,10 @@ class RKLLMServerEngine:
             instruction = (
                 custom_prompt or "Extract the requested fields from this item."
             )
-            is_image = mime_type.startswith("image/") or Path(
-                filename
-            ).suffix.lower() in (
-                ".jpg",
-                ".jpeg",
-                ".png",
-                ".webp",
-                ".gif",
+            is_image = is_supported_raster_image(
+                raw_bytes,
+                filename=filename,
+                mime_type=mime_type,
             )
             if is_image:
                 text, stats = await self._run_batch_chat_turn(
@@ -1683,12 +1680,10 @@ class RKLLMServerEngine:
             return
 
         # Default: "custom" preset (works on images, docs, or plain text)
-        is_image = mime_type.startswith("image/") or Path(filename).suffix.lower() in (
-            ".jpg",
-            ".jpeg",
-            ".png",
-            ".webp",
-            ".gif",
+        is_image = is_supported_raster_image(
+            raw_bytes,
+            filename=filename,
+            mime_type=mime_type,
         )
         sys_prompt = f"Respond accurately in language '{lang}'."
         if schema_fields:

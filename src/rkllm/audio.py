@@ -4,6 +4,8 @@ from dataclasses import field
 from pathlib import Path
 from rkllm.chat import is_gemma4_model
 from rkllm.chat import is_qwen3_asr_model
+from rkllm.file_convert import FileConvertError
+from rkllm.file_convert import run_isolated_subprocess
 from rkllm.vision import configure_rknn_lib
 from rkllm.vision import get_rknn_lib
 from rkllm.vision import RKNN_NPU_CORE_0
@@ -334,36 +336,9 @@ def decode_audio_to_pcm16k(
 
     # Try pipe:0 first (fast zero-temp-file path per asr-parakeet-api.md),
     # then fall back to a temp file for seekable containers such as M4A/MP4.
-    proc = subprocess.run(
-        [
-            ffmpeg_bin,
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            "pipe:0",
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            str(DEFAULT_ASR_SAMPLE_RATE),
-            "-f",
-            "f32le",
-            "pipe:1",
-        ],
-        input=raw_bytes,
-        capture_output=True,
-        timeout=120,
-    )
-    if proc.returncode != 0 or not proc.stdout:
-        suffix = Path(filename).suffix if filename else ".bin"
-        if not suffix or len(suffix) > 12:
-            suffix = ".bin"
-        with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as tmp:
-            tmp.write(raw_bytes)
-            tmp.flush()
-            proc = subprocess.run(
+    try:
+        with tempfile.TemporaryDirectory(prefix="rkllm-ff-") as tmpdir:
+            proc = run_isolated_subprocess(
                 [
                     ffmpeg_bin,
                     "-nostdin",
@@ -371,7 +346,7 @@ def decode_audio_to_pcm16k(
                     "-loglevel",
                     "error",
                     "-i",
-                    tmp.name,
+                    "pipe:0",
                     "-vn",
                     "-ac",
                     "1",
@@ -381,9 +356,53 @@ def decode_audio_to_pcm16k(
                     "f32le",
                     "pipe:1",
                 ],
-                capture_output=True,
-                timeout=120,
+                input_bytes=raw_bytes,
+                timeout=120.0,
+                cwd=tmpdir,
+                work_dir=tmpdir,
+                use_tini=True,
+                kill_pg_on_exit=True,
             )
+            if proc.timed_out:
+                raise AudioError(
+                    "ffmpeg audio decoding timed out after 120s.", status_code=504
+                )
+            if proc.returncode != 0 or not proc.stdout:
+                suffix = Path(filename).suffix if filename else ".bin"
+                if not suffix or len(suffix) > 12:
+                    suffix = ".bin"
+                in_path = Path(tmpdir) / f"input{suffix}"
+                in_path.write_bytes(raw_bytes)
+                proc = run_isolated_subprocess(
+                    [
+                        ffmpeg_bin,
+                        "-nostdin",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-i",
+                        str(in_path),
+                        "-vn",
+                        "-ac",
+                        "1",
+                        "-ar",
+                        str(DEFAULT_ASR_SAMPLE_RATE),
+                        "-f",
+                        "f32le",
+                        "pipe:1",
+                    ],
+                    timeout=120.0,
+                    cwd=tmpdir,
+                    work_dir=tmpdir,
+                    use_tini=True,
+                    kill_pg_on_exit=True,
+                )
+                if proc.timed_out:
+                    raise AudioError(
+                        "ffmpeg audio decoding timed out after 120s.", status_code=504
+                    )
+    except FileConvertError as exc:
+        raise AudioError(exc.message, status_code=exc.status_code) from exc
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
         raise AudioError(

@@ -2134,16 +2134,16 @@ update msg model =
                 acceptStr =
                     case model.batchForm.preset of
                         "describe_images" ->
-                            "image/jpeg,image/png,image/webp,image/gif"
+                            "image/*,.jpg,.jpeg,.png,.webp,.gif,.avif,.heic,.heif,.jxl,.tif,.tiff,.bmp"
 
                         "transcribe_audio" ->
                             "audio/*,.wav,.mp3,.m4a,.ogg,.opus,.flac,.webm"
 
                         "summarize_docs" ->
-                            ".pdf,.docx,.pptx,.xlsx,.odt,.ods,.odp,.txt,.md,.html,.csv,.json"
+                            ".pdf,.docx,.doc,.pptx,.ppt,.xlsx,.xls,.odt,.ods,.odp,.rtf,.txt,.md,.html,.csv,.json"
 
                         _ ->
-                            "image/*,.pdf,.docx,.pptx,.xlsx,.odt,.ods,.odp,.txt,.md,.html,.csv,.json,audio/*"
+                            "image/*,.avif,.heic,.heif,.jxl,.tif,.tiff,.bmp,.pdf,.docx,.doc,.pptx,.ppt,.xlsx,.xls,.odt,.ods,.odp,.rtf,.txt,.md,.html,.csv,.json,audio/*"
             in
             ( model
             , batchAction

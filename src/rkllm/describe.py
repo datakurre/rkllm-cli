@@ -1,6 +1,8 @@
 from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
+from rkllm.file_convert import convert_image_bytes_to_png
+from rkllm.file_convert import FileConvertError
 from typing import Any
 from typing import Callable
 from xml.sax.saxutils import escape as xml_escape
@@ -209,8 +211,24 @@ def encode_image_for_api(
     if not raw_file_bytes:
         raise DescribeError(f"Image file is empty: '{image_path}'")
 
+    def _open_pil_image(data: bytes):
+        try:
+            return Image.open(io.BytesIO(data)), data
+        except OSError as pil_exc:
+            try:
+                png_bytes = convert_image_bytes_to_png(
+                    data,
+                    max_dim=max_size if max_size > 0 else None,
+                )
+            except FileConvertError as conv_exc:
+                raise DescribeError(
+                    f"Failed to decode image '{image_path}': {pil_exc} ({conv_exc.message})"
+                ) from conv_exc
+            return Image.open(io.BytesIO(png_bytes)), png_bytes
+
     try:
-        with Image.open(io.BytesIO(raw_file_bytes)) as img:
+        opened_img, source_bytes = _open_pil_image(raw_file_bytes)
+        with opened_img as img:
             orig_format = (img.format or "").upper()
             exif = img.getexif()
             orientation = exif.get(0x0112) if exif else None
@@ -222,11 +240,11 @@ def encode_image_for_api(
             if (
                 max_size <= 0
                 and orig_format in _RAW_SUPPORTED_PIL_FORMATS
-                and len(raw_file_bytes) <= MAX_SERVER_IMAGE_BYTES
+                and len(source_bytes) <= MAX_SERVER_IMAGE_BYTES
                 and orientation in (None, 1)
             ):
                 mime_sub = _RAW_SUPPORTED_PIL_FORMATS[orig_format]
-                b64 = base64.b64encode(raw_file_bytes).decode("ascii")
+                b64 = base64.b64encode(source_bytes).decode("ascii")
                 return f"data:image/{mime_sub};base64,{b64}", orig_w, orig_h
 
             work = oriented

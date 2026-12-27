@@ -34,7 +34,8 @@ src/rkllm/
   config.py         # TOML/JSON multi-model serve config loader (ModelProfile, ServeFileConfig, models-dir discovery)
   prompt_cache.py   # Bounded LRU disk prompt cache manager & longest-prefix matcher
   server.py         # RKLLMServerEngine (FIFO NPU lock, CPU ASR semaphore, batch worker, model switching) & FastAPI app/routes
-  web_fetch.py      # SSRF-hardened HTTP(S) fetcher (fetch_public_bytes, safe_web_fetch) + HTML-to-Markdown extractor
+  web_fetch.py      # SSRF-hardened HTTP(S) fetcher (domain-only, DNS-pinned, safe_web_fetch) + HTML-to-Markdown extractor
+  file_convert.py   # Tiered bwrap/firejail/tini/rlimit sandbox runner, magic-byte sniffer, hardened ImageMagick & LibreOffice converters
   pdf_extract.py    # Server-side PDF text extractor (pdftotext or pure-Python fallback + SSRF-checked URL fetch)
   pyodide_cache.py  # SHA-256 verified /vendor/pyodide/* pull-through disk cache & offline prefetch
   monitor.py        # rkllm top collectors (/proc, /sys/kernel/debug/rknpu, devfreq, thermal)
@@ -63,6 +64,7 @@ tests/
   test_jobs.py          # Persistent async chat jobs (/v1/chat/jobs/*) & offline SSE replay
   test_batches_asr.py   # Interactive model gating, Parakeet TDT + Silero VAD, WS /v1/audio/stream, RKNN/CLI ASR, NVMe batches
   test_tools.py         # SSRF web_fetch, Pyodide SHA-256 cache, offline mode, sandbox CSP, RKNN vision encoder
+  test_file_convert.py  # Magic-byte sniffing, tini/process-group cleanup, hardened ImageMagick & LibreOffice conversion
   test_pdf_extract.py   # Server-side PDF text extraction (/v1/tools/pdf) & SSRF URL guards
   test_describe.py      # rkllm describe client, formats, XMP sidecars, lossless JPEG/PNG/WebP EXIF & CLI
   test_tonttu.py        # tonttu client CLI subcommands & config handling
@@ -78,12 +80,12 @@ overrides.nix       # uv2nix package build overrides (torch/cuda/hatchling/trans
 ### 1. Native Runtime & ASR Layer (`types.py`, `RKLLM.py`, `vision.py`, `audio.py`)
 
 - **RKLLM (`librkllmrt.so`)**: loaded lazily via `LIBRKLLMRT_PATH` (default `/lib/librkllmrt.so`). `RKLLM` configures `argtypes`/`restype`, resolves `max_new_tokens <= 0` to `max_context_len`, maps `enabled_cpus_order` to both CPU order array and bitmask, supports `multimodal_image` and `multimodal_audio` in `RKLLM_INPUT_MULTIMODAL`, and keeps all Python/ctypes buffers alive for the duration of `rkllm_run` / `rkllm_run_async`.
-- **RKNN Vision (`librknnrt.so`)**: loaded lazily via `LIBRKNNRT_PATH` (default `/lib/librknnrt.so`). `RKNNImageEncoder` decodes only base64 `data:image/(jpeg|png|webp|gif)` URIs (blocking remote URLs and SVG), applies EXIF orientation, pads to square (`expand2square`, gray `(127, 127, 127)`), resizes bilinearly to the encoder's RGB NHWC uint8 input shape, runs NPU inference, interleaves DeepStack multi-output float32 tensors in token order, and caches embeddings in a SHA-256 LRU cache (default 8 entries). Supports `--no-vision-keep-loaded` to load/unload on demand.
+- **RKNN Vision (`librknnrt.so`)**: loaded lazily via `LIBRKNNRT_PATH` (default `/lib/librknnrt.so`). `RKNNImageEncoder` decodes only base64 `data:image/(jpeg|png|webp|gif|avif|heic|heif|jxl|bmp|tiff)` URIs (blocking remote URLs and SVG), falls back to hardened ImageMagick transcoding (`file_convert.py`, restrictive `policy.xml` + `tini` subreaper) when Pillow cannot identify modern/misnamed raster formats (e.g. JPEG XL, AVIF, HEIC), applies EXIF orientation, pads to square (`expand2square`, gray `(127, 127, 127)`), resizes bilinearly to the encoder's RGB NHWC uint8 input shape, runs NPU inference, interleaves DeepStack multi-output float32 tensors in token order, and caches embeddings in a SHA-256 LRU cache (default 8 entries). Supports `--no-vision-keep-loaded` to load/unload on demand.
 - **Speech-to-Text ASR (`audio.py`)**:
   - **`ParakeetASRBackend` (recommended default when `--asr-model-dir` is configured)**: runs **NVIDIA Parakeet TDT 0.6B v3 (`sherpa-onnx`, `model_type="nemo_transducer"`)** on Cortex-A76 CPU cores (`num_threads=4`) so the RK3588 NPU stays 100% free for RKLLM. Loads `OfflineRecognizer` once as a singleton, creates a **fresh per-request / per-WebSocket `VoiceActivityDetector`** (`silero_vad.onnx`, `vad.front` property, always calls `vad.flush()` at EOF) for audio `> 25s` and `WS /v1/audio/stream`, and reconstructs SentencePiece (`▁`) word-level timestamps (`tokens_to_words`).
   - **`RKNNAudioEncoder`**: lazy-loaded RKNN v2.0.0 audio encoder supporting 2-input Gemma 4 float16+mask and 1-input Whisper/Qwen3-ASR log-mel encoders with SHA-256 LRU cache.
   - **`ExternalCommandASRBackend`**: safe `shlex.split` CLI runner (no shell interpolation) with `{input}`, `{input_wav}`, `{output_dir}`, `{language}`, `{prompt}` placeholders.
-  - **Audio normalization**: built-in 16 kHz mono WAV reader/resampler + pipe-first `ffmpeg` (`-i pipe:0 -ac 1 -ar 16000 -f f32le pipe:1`, temp-file fallback for seekable containers); `flake.nix` bundles `ffmpeg-headless`, `poppler-utils`, and `exiftool` in `propagatedBuildInputs` and wrapped `PATH`.
+  - **Audio normalization**: built-in 16 kHz mono WAV reader/resampler + pipe-first `ffmpeg` (`-i pipe:0 -ac 1 -ar 16000 -f f32le pipe:1`, temp-file fallback for seekable containers) run via `run_isolated_subprocess`; `flake.nix` bundles `bubblewrap`, `tini`, `ffmpeg-headless`, `poppler-utils`, `exiftool`, `imagemagick`, and `libreoffice` in `propagatedBuildInputs` and wrapped `PATH`.
 - **RK3588 NPU domain isolation**: when a profile includes a `.rknn` vision or audio encoder, `RKLLMServerEngine` automatically sets `base_domain_id = 1` (unless overridden in config) so RKLLM and RKNN do not collide on NPU domain 0.
 
 ### 2. Chat Templating & Streaming Output Parser (`chat.py`)
@@ -108,7 +110,7 @@ overrides.nix       # uv2nix package build overrides (torch/cuda/hatchling/trans
 
 ### 4. Server-Side Tools & Asset Caching (`web_fetch.py`, `pdf_extract.py`, `pyodide_cache.py`)
 
-- **`web_fetch.py` (`POST /v1/tools/fetch`)**: blocks non-HTTP(S) schemes, embedded credentials, ports other than 80/443, internal hostnames/suffixes (`localhost`, `.local`, `.internal`, `.ts.net`, cloud metadata), and any resolved non-global IP (unwrapping IPv4-mapped IPv6 and explicitly blocking Tailscale CGNAT `100.64.0.0/10` and ULA `fd7a:115c:a1e0::/48`). Connects via DNS-pinned sockets with TLS SNI hostname verification, re-validates every redirect hop (max 4), enforces a total wall-clock deadline and 1.5 MB wire/decompressed gzip cap, extracts HTML to Markdown, and wraps output in `<untrusted_web_content url="...">` (escaping closing tags).
+- **`web_fetch.py` (`POST /v1/tools/fetch`)**: requires a valid public DNS domain name (rejecting direct IPv4/IPv6 literals, decimal/hex/octal/shorthand IPs, single-label hostnames, `localhost`, `.local`, `.lan`, `.home.arpa`, `.internal`, `.corp`, `.arpa`, `.ts.net`, cloud metadata), blocks non-HTTP(S) schemes, embedded credentials, ports other than 80/443, and any resolved non-global IP (unwrapping IPv4-mapped IPv6 and explicitly blocking Tailscale CGNAT `100.64.0.0/10` and ULA `fd7a:115c:a1e0::/48`). Connects via DNS-pinned sockets with TLS SNI hostname verification, re-validates every redirect hop (max 4), enforces a total wall-clock deadline and 1.5 MB wire/decompressed gzip cap, extracts HTML to Markdown, and wraps output in `<untrusted_web_content url="...">` (escaping closing tags).
 - **`pdf_extract.py` (`POST /v1/tools/pdf`)**: extracts text from base64 PDFs or SSRF-checked public HTTP(S) PDF URLs (via `fetch_public_bytes`, blocked in `--offline` mode) with page range selection using `pdftotext` when available or a pure-Python fallback.
 - **`pyodide_cache.py` (`/vendor/pyodide/{filename}`)**: pull-through disk cache for pinned Pyodide `314.0.8` (cache-only in `--offline` mode). Every core asset is checked against hardcoded `PYODIDE_CORE_SHA256`, and every wheel is checked against the verified `pyodide-lock.json` manifest (preferring the Nix-bundled lockfile in `webui/vendor/pyodide/`). Uses per-file locks, atomic temp-file renames, and mtime-based eviction under `--pyodide-max-cache-mb` (default 500 MiB, preserving core files).
 

@@ -27,15 +27,29 @@ ALLOWED_CONTENT_TYPES = (
 BLOCKED_HOSTNAMES = {
     "localhost",
     "localhost.localdomain",
+    "local",
     "metadata.google.internal",
     "metadata",
+    "wpad",
+    "isatap",
 }
 BLOCKED_SUFFIXES = (
     ".localhost",
     ".local",
+    ".localdomain",
     ".internal",
+    ".intranet",
+    ".lan",
+    ".home",
+    ".home.arpa",
+    ".corp",
+    ".private",
     ".ts.net",
+    ".invalid",
+    ".arpa",
 )
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_DNS_TLD_RE = re.compile(r"^(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$")
 _TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
 _TAILSCALE_ULA = ipaddress.ip_network("fd7a:115c:a1e0::/48")
 
@@ -147,6 +161,71 @@ def _format_host_header(scheme: str, hostname: str, port: int) -> str:
     return f"{host_display}:{port}"
 
 
+def _validate_public_domain_hostname(hostname: str) -> str:
+    """Ensure hostname is a valid non-local DNS domain name (rejects IPs, localhost, single-label & local domains)."""
+    if not hostname:
+        raise WebFetchError("URL is missing a hostname.")
+
+    # Reject IPv4/IPv6 literals (including zone-indexed IPv6 like fe80::1%eth0)
+    bare_ip = hostname.split("%", 1)[0]
+    try:
+        ipaddress.ip_address(bare_ip)
+    except ValueError:
+        pass
+    else:
+        raise WebFetchError(
+            f"Blocked direct IP address URL ('{hostname}'); use a public domain name.",
+            status_code=403,
+        )
+
+    if "%" in hostname or ":" in hostname:
+        raise WebFetchError(
+            f"Blocked non-domain hostname '{hostname}'.",
+            status_code=403,
+        )
+
+    # Convert internationalized domain names to canonical ASCII punycode before validation
+    try:
+        ascii_host = hostname.encode("idna").decode("ascii").lower().rstrip(".")
+    except UnicodeError as exc:
+        raise WebFetchError(
+            f"Invalid domain name '{hostname}': {exc}", status_code=400
+        ) from exc
+
+    if not ascii_host or len(ascii_host) > 253:
+        raise WebFetchError(f"Invalid domain name '{hostname}'.", status_code=400)
+
+    if ascii_host in BLOCKED_HOSTNAMES or any(
+        ascii_host.endswith(sfx) for sfx in BLOCKED_SUFFIXES
+    ):
+        raise WebFetchError(
+            f"Blocked internal hostname '{ascii_host}'.", status_code=403
+        )
+
+    labels = ascii_host.split(".")
+    if len(labels) < 2:
+        raise WebFetchError(
+            f"Blocked single-label hostname '{ascii_host}'; a public domain name is required.",
+            status_code=403,
+        )
+
+    for label in labels:
+        if not _DNS_LABEL_RE.fullmatch(label):
+            raise WebFetchError(
+                f"Invalid domain name '{ascii_host}'.", status_code=400
+            )
+
+    # RFC 1123 / ICANN TLDs are alphabetic or xn-- punycode; rejecting numeric/hex
+    # final labels also blocks dotted-octal, dotted-hex, and shorthand IPv4 literals.
+    if not _DNS_TLD_RE.fullmatch(labels[-1]):
+        raise WebFetchError(
+            f"Blocked direct IP address or non-domain hostname ('{ascii_host}').",
+            status_code=403,
+        )
+
+    return ascii_host
+
+
 def validate_url_and_resolve_all(
     url: str,
     *,
@@ -162,13 +241,8 @@ def validate_url_and_resolve_all(
     if parsed.username or parsed.password:
         raise WebFetchError("URLs with embedded credentials are not allowed.")
 
-    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not hostname:
-        raise WebFetchError("URL is missing a hostname.")
-    if hostname in BLOCKED_HOSTNAMES or any(
-        hostname.endswith(sfx) for sfx in BLOCKED_SUFFIXES
-    ):
-        raise WebFetchError(f"Blocked internal hostname '{hostname}'.", status_code=403)
+    raw_hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    hostname = _validate_public_domain_hostname(raw_hostname)
 
     try:
         port = parsed.port
@@ -182,22 +256,17 @@ def validate_url_and_resolve_all(
             status_code=403,
         )
 
-    # Check literal IP directly before DNS lookup
     try:
-        ipaddress.ip_address(hostname)
-        resolved_ips = [hostname]
-    except ValueError:
-        try:
-            addrinfos = resolver(hostname, port, type=socket.SOCK_STREAM)
-        except OSError as exc:
-            raise WebFetchError(
-                f"DNS resolution failed for '{hostname}': {exc}", status_code=502
-            ) from exc
-        resolved_ips = []
-        for _family, _socktype, _proto, _canonname, sockaddr in addrinfos:
-            ip_str = sockaddr[0]
-            if ip_str not in resolved_ips:
-                resolved_ips.append(ip_str)
+        addrinfos = resolver(hostname, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise WebFetchError(
+            f"DNS resolution failed for '{hostname}': {exc}", status_code=502
+        ) from exc
+    resolved_ips = []
+    for _family, _socktype, _proto, _canonname, sockaddr in addrinfos:
+        ip_str = sockaddr[0]
+        if ip_str not in resolved_ips:
+            resolved_ips.append(ip_str)
 
     if not resolved_ips:
         raise WebFetchError(

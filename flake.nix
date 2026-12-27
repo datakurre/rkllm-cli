@@ -69,9 +69,13 @@
             librkllmrt = pkgsAarch64.callPackage ./pkgs/librkllmrt.nix { };
             librknnrt = pkgsAarch64.callPackage ./pkgs/librknnrt.nix { };
             runtimeTools = [
+              pkgsAarch64.bubblewrap
+              pkgsAarch64.tini
               pkgsAarch64.ffmpeg-headless
               pkgsAarch64.poppler-utils
               pkgsAarch64.exiftool
+              pkgsAarch64.imagemagick
+              pkgsAarch64.libreoffice
             ];
             inherit (pkgsAarch64.callPackages pyproject-nix.build.util { }) mkApplication;
           in
