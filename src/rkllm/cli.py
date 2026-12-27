@@ -1149,6 +1149,7 @@ def serve(
         server_cfg = ServerConfig(
             model_path=selected_profile.model_path,
             model_name=selected_name,
+            bind_host=eff_host,
             chat_template=selected_profile.chat_template,
             tokenizer=selected_profile.tokenizer,
             max_context_len=selected_profile.max_context_len,
@@ -1254,6 +1255,7 @@ def serve(
         server_cfg = ServerConfig(
             model_path=selected_profile.model_path,
             model_name=selected_name,
+            bind_host=host,
             chat_template=chat_template,
             tokenizer=tokenizer,
             max_context_len=max_context_len,
@@ -1360,6 +1362,7 @@ def serve(
     server_cfg = ServerConfig(
         model_path=model_path,
         model_name=advertised_name,
+        bind_host=host,
         chat_template=chat_template,
         tokenizer=tokenizer,
         max_context_len=max_context_len,

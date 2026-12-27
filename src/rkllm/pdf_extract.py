@@ -21,6 +21,8 @@ import zlib
 DEFAULT_MAX_PDF_BYTES = 10_000_000
 MAX_DECOMPRESSED_STREAM_BYTES = 20_000_000
 MAX_TOTAL_DECOMPRESSED_BYTES = 50_000_000
+MAX_PDF_OBJECTS = 10_000
+MAX_TOTAL_CONTENT_STREAM_BYTES = 20_000_000
 ALLOWED_PDF_CONTENT_TYPES = (
     "application/pdf",
     "application/x-pdf",
@@ -32,6 +34,14 @@ _OBJ_RE = re.compile(rb"(?:^|[\r\n])\s*(\d+)\s+(\d+)\s+obj\b")
 _REF_RE = re.compile(rb"(\d+)\s+(\d+)\s+R\b")
 _TRAILER_ROOT_RE = re.compile(rb"/Root\s+(\d+)\s+(\d+)\s+R\b")
 _ENCRYPT_RE = re.compile(rb"/Encrypt\b")
+_PDF_DICT_REF_RE = re.compile(rb"(\d+\s+\d+\s+R)")
+_PDF_DICT_SCALAR_RE = re.compile(rb"([^\s/<>\[\]]+)")
+_PDF_NUM_RE = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)")
+_PDF_NAME_RE = re.compile(rb"/([^\s/<>\[\]()]+)")
+_PDF_TOK_RE = re.compile(rb"[^\s/<>\[\]()]+")
+_UNTRUSTED_PDF_TAG_RE = re.compile(
+    r"<(/?)untrusted_pdf_content\b([^>]*)>", flags=re.IGNORECASE
+)
 
 
 class PdfExtractError(Exception):
@@ -60,11 +70,8 @@ class PdfExtractResult:
             .replace("\r", "")
             .replace("\n", "")
         )
-        safe_content = re.sub(
-            r"</untrusted_pdf_content\s*>",
-            "&lt;/untrusted_pdf_content&gt;",
-            self.content,
-            flags=re.IGNORECASE,
+        safe_content = _UNTRUSTED_PDF_TAG_RE.sub(
+            r"&lt;\1untrusted_pdf_content\2&gt;", self.content
         )
         note = "\n\n[Truncated]" if self.truncated else ""
         return (
@@ -182,6 +189,11 @@ def _parse_indirect_objects(raw: bytes) -> dict[int, tuple[bytes, bytes | None]]
     """Parse top-level indirect objects into {obj_num: (header_bytes, stream_bytes_or_none)}."""
     objects: dict[int, tuple[bytes, bytes | None]] = {}
     matches = list(_OBJ_RE.finditer(raw))
+    if len(matches) > MAX_PDF_OBJECTS:
+        raise PdfExtractError(
+            f"PDF exceeds maximum object count ({MAX_PDF_OBJECTS}).",
+            status_code=413,
+        )
     total_decompressed = 0
 
     for idx, m in enumerate(matches):
@@ -208,8 +220,17 @@ def _parse_indirect_objects(raw: bytes) -> dict[int, tuple[bytes, bytes | None]]
 
             stream_data = stream_raw
             if b"/FlateDecode" in header or b"/Fl" in header:
+                remaining_budget = MAX_TOTAL_DECOMPRESSED_BYTES - total_decompressed
+                if remaining_budget <= 0:
+                    raise PdfExtractError(
+                        "PDF total decompressed stream size exceeds limit.",
+                        status_code=413,
+                    )
+                per_stream_cap = min(MAX_DECOMPRESSED_STREAM_BYTES, remaining_budget)
                 try:
-                    stream_data = _decompress_flate_bounded(stream_raw)
+                    stream_data = _decompress_flate_bounded(
+                        stream_raw, max_bytes=per_stream_cap
+                    )
                 except zlib.error:
                     stream_data = stream_raw
                 total_decompressed += len(stream_data)
@@ -222,7 +243,9 @@ def _parse_indirect_objects(raw: bytes) -> dict[int, tuple[bytes, bytes | None]]
         else:
             objects[obj_num] = (chunk.strip(), None)
 
-    # Expand /ObjStm (PDF 1.5+ compressed object streams)
+    # Expand /ObjStm (PDF 1.5+ compressed object streams) with strict monotonic-offset
+    # and cumulative byte/object bounds to prevent overlapping-slice OOM bombs.
+    objstm_copied_bytes = 0
     for _obj_num, (header, stream_data) in list(objects.items()):
         if stream_data is None or b"/ObjStm" not in header:
             continue
@@ -230,18 +253,32 @@ def _parse_indirect_objects(raw: bytes) -> dict[int, tuple[bytes, bytes | None]]
         first_match = re.search(rb"/First\s+(\d+)", header)
         if not n_match or not first_match:
             continue
-        n_count = int(n_match.group(1))
+        n_count = min(int(n_match.group(1)), MAX_PDF_OBJECTS)
         first_off = int(first_match.group(1))
-        if first_off > len(stream_data):
+        if first_off < 0 or first_off > len(stream_data):
             continue
         index_tokens = stream_data[:first_off].decode("latin-1", errors="ignore").split()
         pairs: list[tuple[int, int]] = []
+        prev_off = -1
         for i in range(0, min(len(index_tokens) - 1, n_count * 2), 2):
             try:
-                pairs.append((int(index_tokens[i]), int(index_tokens[i + 1])))
+                inner_num = int(index_tokens[i])
+                rel_off = int(index_tokens[i + 1])
             except ValueError:
                 break
+            if rel_off < 0 or rel_off < prev_off:
+                raise PdfExtractError(
+                    "Invalid non-monotonic /ObjStm offset table in PDF.",
+                    status_code=422,
+                )
+            prev_off = rel_off
+            pairs.append((inner_num, rel_off))
         for i, (inner_num, rel_off) in enumerate(pairs):
+            if len(objects) >= MAX_PDF_OBJECTS:
+                raise PdfExtractError(
+                    f"PDF exceeds maximum object count ({MAX_PDF_OBJECTS}).",
+                    status_code=413,
+                )
             start = first_off + rel_off
             end = (
                 first_off + pairs[i + 1][1]
@@ -249,6 +286,13 @@ def _parse_indirect_objects(raw: bytes) -> dict[int, tuple[bytes, bytes | None]]
                 else len(stream_data)
             )
             if 0 <= start <= end <= len(stream_data) and inner_num not in objects:
+                slice_len = end - start
+                objstm_copied_bytes += slice_len
+                if objstm_copied_bytes > MAX_DECOMPRESSED_STREAM_BYTES:
+                    raise PdfExtractError(
+                        "PDF /ObjStm expanded bytes exceed safety limit.",
+                        status_code=413,
+                    )
                 objects[inner_num] = (stream_data[start:end].strip(), None)
 
     return objects
@@ -283,11 +327,11 @@ def _extract_dict_entry(header: bytes, key: bytes) -> bytes | None:
                 continue
             j += 1
         return header[i:]
-    # Reference or scalar until next '/' or '>>'
-    m = re.match(rb"(\d+\s+\d+\s+R)", header[i:])
+    # Reference or scalar until next '/' or '>>' (zero-copy pos match)
+    m = _PDF_DICT_REF_RE.match(header, i)
     if m:
         return m.group(1)
-    m2 = re.match(rb"([^\s/<>\[\]]+)", header[i:])
+    m2 = _PDF_DICT_SCALAR_RE.match(header, i)
     return m2.group(1) if m2 else None
 
 
@@ -521,32 +565,32 @@ def _extract_text_from_content_stream(
                     arr.append(("hex", stream[i + 1 : end]))
                     i = end + 1
                 else:
-                    m_num = re.match(rb"[+-]?(?:\d+\.?\d*|\.\d+)", stream[i:])
+                    m_num = _PDF_NUM_RE.match(stream, i)
                     if m_num:
                         arr.append(("num", float(m_num.group(0))))
-                        i += m_num.end()
+                        i = m_num.end()
                     else:
                         i += 1
             operands.append(("arr", arr))
             continue
         if b == 0x2F:  # /Name
-            m_name = re.match(rb"/([^\s/<>\[\]()]+)", stream[i:])
+            m_name = _PDF_NAME_RE.match(stream, i)
             if m_name:
                 operands.append(("name", m_name.group(1).decode("latin-1", errors="ignore")))
-                i += m_name.end()
+                i = m_name.end()
             else:
                 i += 1
             continue
 
         # Number or operator token
-        m_tok = re.match(rb"[^\s/<>\[\]()]+", stream[i:])
+        m_tok = _PDF_TOK_RE.match(stream, i)
         if not m_tok:
             i += 1
             continue
         tok_bytes = m_tok.group(0)
-        i += m_tok.end()
+        i = m_tok.end()
 
-        if re.fullmatch(rb"[+-]?(?:\d+\.?\d*|\.\d+)", tok_bytes):
+        if _PDF_NUM_RE.fullmatch(tok_bytes):
             operands.append(("num", float(tok_bytes)))
             continue
 
@@ -658,6 +702,7 @@ def _extract_pages_builtin(
     *,
     start_page: int | None = None,
     end_page: int | None = None,
+    max_chars: int = 100_000,
 ) -> tuple[int, list[dict[str, Any]]]:
     if _ENCRYPT_RE.search(raw[:4096]) or _ENCRYPT_RE.search(raw[-4096:]):
         raise PdfExtractError(
@@ -680,22 +725,40 @@ def _extract_pages_builtin(
         )
 
     extracted_pages: list[dict[str, Any]] = []
+    total_stream_bytes = 0
+    total_extracted_chars = 0
+    char_budget = max(500, int(max_chars)) + 2048
     for page_idx in range(first, last + 1):
+        if total_extracted_chars >= char_budget:
+            break
         page_hdr, inherited_res = ordered_pages[page_idx - 1]
         fonts = _collect_page_fonts(page_hdr, inherited_res, objects)
         contents_entry = _extract_dict_entry(page_hdr, b"/Contents")
         page_chunks: list[str] = []
         if contents_entry:
+            seen_refs: set[int] = set()
             for ref_m in _REF_RE.finditer(contents_entry):
-                c_obj = objects.get(int(ref_m.group(1)))
+                ref_num = int(ref_m.group(1))
+                if ref_num in seen_refs:
+                    continue
+                seen_refs.add(ref_num)
+                c_obj = objects.get(ref_num)
                 if c_obj and c_obj[1] is not None:
+                    total_stream_bytes += len(c_obj[1])
+                    if total_stream_bytes > MAX_TOTAL_CONTENT_STREAM_BYTES:
+                        raise PdfExtractError(
+                            "PDF content streams exceed safety size limit.",
+                            status_code=413,
+                        )
                     txt = _extract_text_from_content_stream(c_obj[1], fonts)
                     if txt:
                         page_chunks.append(txt)
+        page_text = "\n".join(page_chunks).strip()
+        total_extracted_chars += len(page_text)
         extracted_pages.append(
             {
                 "page": page_idx,
-                "text": "\n".join(page_chunks).strip(),
+                "text": page_text,
             }
         )
     return total_pages, extracted_pages
@@ -729,6 +792,7 @@ def _extract_pages_pdftotext(
                 cwd=tmpdir,
                 work_dir=tmpdir,
                 use_tini=True,
+                max_stdout_bytes=10 * 1024 * 1024,
                 kill_pg_on_exit=True,
             )
         except FileConvertError as exc:
@@ -751,15 +815,29 @@ def _extract_pages_pdftotext(
             {"page": first + idx, "text": page_txt.strip()}
             for idx, page_txt in enumerate(raw_pages)
         ]
-        # Best-effort total page count via builtin tree if needed
+        # Obtain total page count via sandboxed pdfinfo when available (never parse
+        # untrusted PDF streams in-process on the pdftotext backend).
         total_pages = max(len(pages), (first + len(pages) - 1))
-        try:
-            objects = _parse_indirect_objects(raw)
-            ordered = _collect_ordered_pages(raw, objects)
-            if ordered:
-                total_pages = len(ordered)
-        except Exception:
-            pass
+        pdfinfo_bin = shutil.which("pdfinfo")
+        if pdfinfo_bin:
+            try:
+                info_proc = run_isolated_subprocess(
+                    [pdfinfo_bin, str(pdf_path)],
+                    timeout=10.0,
+                    cwd=tmpdir,
+                    work_dir=tmpdir,
+                    use_tini=True,
+                    max_stdout_bytes=256 * 1024,
+                    kill_pg_on_exit=True,
+                )
+                if info_proc.returncode == 0 and not info_proc.timed_out:
+                    m_pages = re.search(
+                        rb"^Pages:\s*(\d+)\b", info_proc.stdout, flags=re.MULTILINE
+                    )
+                    if m_pages:
+                        total_pages = max(total_pages, int(m_pages.group(1)))
+            except FileConvertError:
+                pass
         return total_pages, pages
 
 
@@ -795,7 +873,7 @@ def extract_pdf_from_bytes(
         )
     else:
         total_pages, pages = _extract_pages_builtin(
-            raw, start_page=start_page, end_page=end_page
+            raw, start_page=start_page, end_page=end_page, max_chars=clamped_chars
         )
 
     if len(pages) == 1:

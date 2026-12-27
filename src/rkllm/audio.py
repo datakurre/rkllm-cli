@@ -31,6 +31,7 @@ import json
 import math
 import numpy as np
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -51,6 +52,11 @@ DEFAULT_ASR_MAX_CONCURRENT = 1
 DEFAULT_ASR_TIMEOUT_SECONDS = 600
 DEFAULT_PARAKEET_MODEL_ID = "parakeet-tdt-0.6b-v3"
 DEFAULT_PARAKEET_DIRECT_MAX_SEC = 25.0
+DEFAULT_ASR_MIN_SAMPLE_RATE = 4000
+DEFAULT_ASR_MAX_SAMPLE_RATE = 384000
+_SAFE_AUDIO_SUFFIX_RE = re.compile(r"^\.[A-Za-z0-9]{1,10}$")
+_SAFE_ASR_LANG_RE = re.compile(r"^[A-Za-z0-9_-]{1,16}$")
+_ASR_PLACEHOLDER_RE = re.compile(r"\{(input|input_wav|output_dir|language|prompt)\}")
 
 # Gemma-4 audio preprocessing parameters (mirroring rknn-llm audio_utils.h)
 GEMMA4_SAMPLE_RATE = 16000
@@ -256,26 +262,63 @@ def default_audio_tags(model_name: str) -> tuple[str, str, str]:
     return ("<|audio_start|>", "<|audio_end|>", "<|audio_pad|>")
 
 
-def _resample_linear(pcm: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
+def _sanitize_audio_suffix(filename: str | None, default: str = ".bin") -> str:
+    suffix = Path(filename).suffix.lower() if filename else ""
+    if suffix and _SAFE_AUDIO_SUFFIX_RE.fullmatch(suffix):
+        return suffix
+    return default
+
+
+def _resample_linear(
+    pcm: np.ndarray,
+    src_rate: int,
+    dst_rate: int,
+    *,
+    max_duration_sec: float = DEFAULT_ASR_MAX_DURATION_SECONDS,
+) -> np.ndarray:
     if src_rate == dst_rate or pcm.size == 0:
         return pcm.astype(np.float32, copy=False)
     dst_len = max(1, int(round(pcm.size * (dst_rate / float(src_rate)))))
+    max_samples = int((max(1.0, float(max_duration_sec)) + 2.0) * dst_rate)
+    if dst_len > max_samples:
+        raise AudioError(
+            f"Resampled audio length ({dst_len} samples) exceeds maximum allowed duration ({max_duration_sec:.0f}s).",
+            status_code=413,
+        )
     src_x = np.linspace(0.0, float(pcm.size - 1), num=pcm.size, dtype=np.float64)
     dst_x = np.linspace(0.0, float(pcm.size - 1), num=dst_len, dtype=np.float64)
     return np.interp(dst_x, src_x, pcm.astype(np.float64)).astype(np.float32)
 
 
 def _decode_wav_bytes(
-    raw_bytes: bytes, target_rate: int = DEFAULT_ASR_SAMPLE_RATE
+    raw_bytes: bytes,
+    target_rate: int = DEFAULT_ASR_SAMPLE_RATE,
+    *,
+    max_duration_sec: float = DEFAULT_ASR_MAX_DURATION_SECONDS,
 ) -> np.ndarray:
     with wave.open(io.BytesIO(raw_bytes), "rb") as wf:
         n_channels = wf.getnchannels()
         sampwidth = wf.getsampwidth()
         framerate = wf.getframerate()
         n_frames = wf.getnframes()
+        if n_channels <= 0 or framerate <= 0:
+            raise AudioError("Invalid WAV header (channels or sample rate <= 0).")
+        if (
+            framerate < DEFAULT_ASR_MIN_SAMPLE_RATE
+            or framerate > DEFAULT_ASR_MAX_SAMPLE_RATE
+        ):
+            raise AudioError(
+                f"Unsupported WAV sample rate {framerate} Hz "
+                f"(expected {DEFAULT_ASR_MIN_SAMPLE_RATE}..{DEFAULT_ASR_MAX_SAMPLE_RATE} Hz)."
+            )
+        if n_frames > 0 and (float(n_frames) / float(framerate)) > (
+            max(1.0, float(max_duration_sec)) + 1.0
+        ):
+            raise AudioError(
+                f"Audio duration exceeds maximum allowed ({max_duration_sec:.0f}s).",
+                status_code=413,
+            )
         frames = wf.readframes(n_frames)
-    if n_channels <= 0 or framerate <= 0:
-        raise AudioError("Invalid WAV header (channels or sample rate <= 0).")
     if sampwidth == 1:
         arr = (np.frombuffer(frames, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
     elif sampwidth == 2:
@@ -297,7 +340,9 @@ def _decode_wav_bytes(
     if n_channels > 1:
         usable = (arr.size // n_channels) * n_channels
         arr = arr[:usable].reshape(-1, n_channels).mean(axis=1)
-    return _resample_linear(arr, framerate, target_rate)
+    return _resample_linear(
+        arr, framerate, target_rate, max_duration_sec=max_duration_sec
+    )
 
 
 def decode_audio_to_pcm16k(
@@ -305,6 +350,7 @@ def decode_audio_to_pcm16k(
     *,
     filename: str | None = None,
     max_bytes: int = DEFAULT_MAX_AUDIO_BYTES,
+    max_duration_sec: float = DEFAULT_ASR_MAX_DURATION_SECONDS,
 ) -> tuple[np.ndarray, float]:
     """Decode audio bytes (WAV natively, or MP3/M4A/OGG/FLAC/WebM via ffmpeg) to mono 16 kHz float32."""
     if not raw_bytes:
@@ -315,10 +361,21 @@ def decode_audio_to_pcm16k(
             status_code=413,
         )
 
+    # Reject playlist/concat scripts that could abuse ffmpeg demuxers for SSRF/LFI
+    head_stripped = raw_bytes[:256].lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+    if head_stripped.startswith((b"#extm3u", b"ffconcat ")):
+        raise AudioError(
+            "Playlist/concat files are blocked for security reasons.", status_code=400
+        )
+
     is_riff_wav = raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WAVE"
     if is_riff_wav:
         try:
-            pcm = _decode_wav_bytes(raw_bytes, DEFAULT_ASR_SAMPLE_RATE)
+            pcm = _decode_wav_bytes(
+                raw_bytes,
+                DEFAULT_ASR_SAMPLE_RATE,
+                max_duration_sec=max_duration_sec,
+            )
             return pcm, float(pcm.size) / float(DEFAULT_ASR_SAMPLE_RATE)
         except AudioError:
             raise
@@ -334,6 +391,9 @@ def decode_audio_to_pcm16k(
             status_code=415,
         )
 
+    eff_max_dur = max(1.0, float(max_duration_sec))
+    max_pcm_bytes = int((eff_max_dur + 2.0) * DEFAULT_ASR_SAMPLE_RATE * 4)
+
     # Try pipe:0 first (fast zero-temp-file path per asr-parakeet-api.md),
     # then fall back to a temp file for seekable containers such as M4A/MP4.
     try:
@@ -345,8 +405,12 @@ def decode_audio_to_pcm16k(
                     "-hide_banner",
                     "-loglevel",
                     "error",
+                    "-protocol_whitelist",
+                    "pipe",
                     "-i",
                     "pipe:0",
+                    "-t",
+                    f"{eff_max_dur + 1.0:.2f}",
                     "-vn",
                     "-ac",
                     "1",
@@ -361,6 +425,7 @@ def decode_audio_to_pcm16k(
                 cwd=tmpdir,
                 work_dir=tmpdir,
                 use_tini=True,
+                max_stdout_bytes=max_pcm_bytes,
                 kill_pg_on_exit=True,
             )
             if proc.timed_out:
@@ -368,9 +433,7 @@ def decode_audio_to_pcm16k(
                     "ffmpeg audio decoding timed out after 120s.", status_code=504
                 )
             if proc.returncode != 0 or not proc.stdout:
-                suffix = Path(filename).suffix if filename else ".bin"
-                if not suffix or len(suffix) > 12:
-                    suffix = ".bin"
+                suffix = _sanitize_audio_suffix(filename, default=".bin")
                 in_path = Path(tmpdir) / f"input{suffix}"
                 in_path.write_bytes(raw_bytes)
                 proc = run_isolated_subprocess(
@@ -380,8 +443,12 @@ def decode_audio_to_pcm16k(
                         "-hide_banner",
                         "-loglevel",
                         "error",
+                        "-protocol_whitelist",
+                        "file,pipe",
                         "-i",
                         str(in_path),
+                        "-t",
+                        f"{eff_max_dur + 1.0:.2f}",
                         "-vn",
                         "-ac",
                         "1",
@@ -395,6 +462,7 @@ def decode_audio_to_pcm16k(
                     cwd=tmpdir,
                     work_dir=tmpdir,
                     use_tini=True,
+                    max_stdout_bytes=max_pcm_bytes,
                     kill_pg_on_exit=True,
                 )
                 if proc.timed_out:
@@ -412,7 +480,13 @@ def decode_audio_to_pcm16k(
     pcm = np.frombuffer(proc.stdout, dtype="<f4").copy()
     if pcm.size == 0:
         raise AudioError("Decoded audio contains zero samples.")
-    return pcm, float(pcm.size) / float(DEFAULT_ASR_SAMPLE_RATE)
+    duration_sec = float(pcm.size) / float(DEFAULT_ASR_SAMPLE_RATE)
+    if duration_sec > eff_max_dur + 0.5:
+        raise AudioError(
+            f"Audio duration ({duration_sec:.1f}s) exceeds maximum allowed ({eff_max_dur:.0f}s).",
+            status_code=413,
+        )
+    return pcm, duration_sec
 
 
 def write_pcm16k_wav(pcm: np.ndarray, path: Path) -> None:
@@ -947,9 +1021,7 @@ class ExternalCommandASRBackend:
 
         with tempfile.TemporaryDirectory(prefix="rkllm-asr-") as tmp_dir:
             tmp_root = Path(tmp_dir)
-            suffix = Path(filename).suffix if filename else ".wav"
-            if not suffix or len(suffix) > 12:
-                suffix = ".wav"
+            suffix = _sanitize_audio_suffix(filename, default=".wav")
             in_path = tmp_root / f"input{suffix}"
             in_path.write_bytes(raw_bytes)
 
@@ -966,52 +1038,75 @@ class ExternalCommandASRBackend:
                     duration = None
 
             lang_val = (language or "").strip()
-            prompt_val = (prompt or "").strip()
+            if lang_val:
+                if not _SAFE_ASR_LANG_RE.fullmatch(lang_val) or lang_val.startswith("-"):
+                    raise AudioError(
+                        f"Invalid ASR language code '{lang_val}'.", status_code=400
+                    )
+            prompt_val = re.sub(r"[\x00-\x1f\x7f]+", " ", (prompt or "")).strip()[:1000]
+            if prompt_val.startswith("-"):
+                prompt_val = " " + prompt_val
+
             out_dir = tmp_root / "out"
             out_dir.mkdir(exist_ok=True)
 
-            argv: list[str] = []
-            for tok in tokens:
-                replaced = (
-                    tok.replace("{input}", str(in_path))
-                    .replace("{input_wav}", str(wav_path))
-                    .replace("{output_dir}", str(out_dir))
-                    .replace("{language}", lang_val or "auto")
-                    .replace("{prompt}", prompt_val)
-                )
-                argv.append(replaced)
+            # Single-pass placeholder substitution prevents chained re-expansion
+            mapping = {
+                "input": str(in_path),
+                "input_wav": str(wav_path),
+                "output_dir": str(out_dir),
+                "language": lang_val or "auto",
+                "prompt": prompt_val,
+            }
+            argv = [
+                _ASR_PLACEHOLDER_RE.sub(lambda m: mapping[m.group(1)], tok)
+                for tok in tokens
+            ]
 
             try:
-                proc = subprocess.run(
+                proc = run_isolated_subprocess(
                     argv,
-                    capture_output=True,
-                    text=True,
-                    timeout=self.timeout_seconds,
-                    check=False,
+                    timeout=float(self.timeout_seconds),
+                    cwd=tmp_root,
+                    work_dir=tmp_root,
+                    use_tini=True,
+                    max_stdout_bytes=10 * 1024 * 1024,
+                    kill_pg_on_exit=True,
                 )
-            except FileNotFoundError as exc:
-                raise AudioError(
-                    f"ASR command executable not found: {argv[0]}",
-                    status_code=500,
-                ) from exc
-            except subprocess.TimeoutExpired as exc:
+            except FileConvertError as exc:
+                raise AudioError(exc.message, status_code=exc.status_code) from exc
+
+            if proc.timed_out:
                 raise AudioError(
                     f"ASR command timed out after {self.timeout_seconds}s.",
                     status_code=504,
-                ) from exc
+                )
 
             if proc.returncode != 0:
-                err = (proc.stderr or proc.stdout or "").strip()
+                err = (
+                    (proc.stderr or proc.stdout)
+                    .decode("utf-8", errors="replace")
+                    .strip()
+                )
                 raise AudioError(
                     f"ASR command failed (exit {proc.returncode}): {err[:400]}",
                     status_code=502,
                 )
 
-            raw_out = (proc.stdout or "").strip()
+            raw_out = proc.stdout.decode("utf-8", errors="replace").strip()
             # Also check if the CLI wrote a .json or .txt output file into {output_dir}
             if not raw_out:
                 for candidate in sorted(out_dir.iterdir()):
-                    if candidate.suffix.lower() in (".json", ".txt"):
+                    if (
+                        candidate.is_file()
+                        and not candidate.is_symlink()
+                        and candidate.suffix.lower() in (".json", ".txt")
+                    ):
+                        if candidate.stat().st_size > 10 * 1024 * 1024:
+                            raise AudioError(
+                                "ASR output file exceeds maximum size limit.",
+                                status_code=413,
+                            )
                         raw_out = candidate.read_text(
                             encoding="utf-8", errors="replace"
                         ).strip()

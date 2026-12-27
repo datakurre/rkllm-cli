@@ -159,6 +159,7 @@ class PyodideAssetCache:
         self._fetcher = fetcher or self._default_fetch
         self.offline = bool(offline)
         self._meta_lock = threading.Lock()
+        self._fetch_semaphore = threading.Semaphore(3)
         self._file_locks: dict[str, threading.Lock] = {}
         self._verified_stat: dict[Path, tuple[int, int, str]] = {}
         self._wheel_hashes: dict[str, str] | None = None
@@ -210,7 +211,8 @@ class PyodideAssetCache:
             return False
         if not path.is_file():
             return False
-        cached = self._verified_stat.get(path)
+        with self._meta_lock:
+            cached = self._verified_stat.get(path)
         if cached == (st.st_size, st.st_mtime_ns, expected_lower):
             return True
         h = hashlib.sha256()
@@ -218,10 +220,15 @@ class PyodideAssetCache:
             for chunk in iter(lambda: f.read(65536), b""):
                 h.update(chunk)
         ok = h.hexdigest().lower() == expected_lower
-        if ok:
-            self._verified_stat[path] = (st.st_size, st.st_mtime_ns, expected_lower)
-        else:
-            self._verified_stat.pop(path, None)
+        with self._meta_lock:
+            if ok:
+                self._verified_stat[path] = (
+                    st.st_size,
+                    st.st_mtime_ns,
+                    expected_lower,
+                )
+            else:
+                self._verified_stat.pop(path, None)
         return ok
 
     def _load_wheel_hashes(self) -> dict[str, str]:
@@ -325,8 +332,10 @@ class PyodideAssetCache:
 
         extra = _EXTRA_BY_FILENAME.get(filename)
         url = extra[1] if extra is not None else (self.upstream_base + filename)
+        max_single_asset = min(self.max_cache_bytes, 100 * 1024 * 1024)
         try:
-            data = self._fetcher(url, self.max_cache_bytes)
+            with self._fetch_semaphore:
+                data = self._fetcher(url, max_single_asset)
         except PyodideCacheError:
             raise
         except Exception as exc:

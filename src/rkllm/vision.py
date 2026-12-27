@@ -45,7 +45,10 @@ RknnContext = (
 
 DEFAULT_MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MiB decoded
 DEFAULT_MAX_IMAGE_PIXELS = 40_000_000  # 40 MP decompression-bomb limit
+DEFAULT_MAX_IMAGE_DIMENSION = 16384  # Single-axis cap against aspect-ratio OOM bombs
 DEFAULT_MAX_IMAGES_PER_REQUEST = 4
+
+_PIL_LIMIT_LOCK = threading.Lock()
 
 _DATA_IMAGE_URL_RE = re.compile(
     r"^data:image/(jpeg|jpg|png|webp|gif|avif|heic|heif|jxl|bmp|tiff);base64,([A-Za-z0-9+/=\s]+)$",
@@ -262,22 +265,39 @@ def preprocess_image_bytes(
 
     def _decode_pil(raw_data: bytes) -> bytes:
         with Image.open(io.BytesIO(raw_data)) as img:
+            raw_w, raw_h = img.size
+            if raw_w <= 0 or raw_h <= 0:
+                raise VisionError("Invalid image dimensions.", status_code=400)
+            if (
+                raw_w * raw_h > DEFAULT_MAX_IMAGE_PIXELS
+                or max(raw_w, raw_h) > DEFAULT_MAX_IMAGE_DIMENSION
+            ):
+                raise VisionError(
+                    f"Image dimensions {raw_w}x{raw_h} exceed safety limits "
+                    f"(max {DEFAULT_MAX_IMAGE_PIXELS} pixels, max axis {DEFAULT_MAX_IMAGE_DIMENSION}).",
+                    status_code=413,
+                )
             img = ImageOps.exif_transpose(img)
             rgb = img.convert("RGB")
             w, h = rgb.size
             if w <= 0 or h <= 0:
                 raise VisionError("Invalid image dimensions.", status_code=400)
-            if w != h:
-                side = max(w, h)
-                square = Image.new("RGB", (side, side), background_rgb)
-                square.paste(rgb, ((side - w) // 2, (side - h) // 2))
-                rgb = square
             resample = (
                 Image.Resampling.BILINEAR
                 if hasattr(Image, "Resampling")
                 else Image.BILINEAR
             )
-            resized = rgb.resize((width, height), resample)
+            # Resize proportionally FIRST into target bounds, then pad onto (width, height)
+            # canvas so extreme aspect ratios (e.g. 1x16000) allocate O(width*height) RAM
+            # instead of O(max(w, h)^2).
+            scale = min(width / float(w), height / float(h))
+            new_w = max(1, min(width, int(round(w * scale))))
+            new_h = max(1, min(height, int(round(h * scale))))
+            resized = rgb.resize((new_w, new_h), resample)
+            if new_w != width or new_h != height:
+                canvas = Image.new("RGB", (width, height), background_rgb)
+                canvas.paste(resized, ((width - new_w) // 2, (height - new_h) // 2))
+                resized = canvas
             raw = resized.tobytes()
             expected = width * height * 3
             if len(raw) != expected:
@@ -287,8 +307,8 @@ def preprocess_image_bytes(
                 )
             return raw
 
-    prev_limit = Image.MAX_IMAGE_PIXELS
-    Image.MAX_IMAGE_PIXELS = DEFAULT_MAX_IMAGE_PIXELS
+    with _PIL_LIMIT_LOCK:
+        Image.MAX_IMAGE_PIXELS = DEFAULT_MAX_IMAGE_PIXELS
     try:
         try:
             return _decode_pil(image_bytes)
@@ -316,8 +336,6 @@ def preprocess_image_bytes(
         ) from exc
     except Exception as exc:
         raise VisionError(f"Failed to decode image: {exc}", status_code=400) from exc
-    finally:
-        Image.MAX_IMAGE_PIXELS = prev_limit
 
 
 def _encoder_output_shape(attrs: list[RknnTensorAttr]) -> tuple[int, int]:

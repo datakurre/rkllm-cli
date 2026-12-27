@@ -118,7 +118,7 @@ def _extract_office_zip_text(raw_bytes: bytes, suffix: str) -> str:
     with zf:
         infos = zf.infolist()
         if len(infos) > _MAX_ZIP_ENTRIES:
-            raise BatchError("Archive exceeds maximum entry count.")
+            raise BatchError("Archive exceeds maximum entry count.", status_code=413)
         total_uncompressed = 0
         sections: list[str] = []
 
@@ -128,10 +128,20 @@ def _extract_office_zip_text(raw_bytes: bytes, suffix: str) -> str:
                 info = zf.getinfo(member_name)
             except KeyError:
                 return None
-            total_uncompressed += info.file_size
-            if total_uncompressed > _MAX_ZIP_UNCOMPRESSED_BYTES:
-                raise BatchError("Archive exceeds maximum uncompressed XML size.")
-            data = zf.read(info)
+            remaining = _MAX_ZIP_UNCOMPRESSED_BYTES - total_uncompressed
+            if remaining <= 0:
+                raise BatchError(
+                    "Archive exceeds maximum uncompressed XML size.",
+                    status_code=413,
+                )
+            with zf.open(info, "r") as fp:
+                data = fp.read(remaining + 1)
+            if len(data) > remaining:
+                raise BatchError(
+                    "Archive exceeds maximum uncompressed XML size.",
+                    status_code=413,
+                )
+            total_uncompressed += len(data)
             try:
                 return ET.fromstring(data)
             except ET.ParseError:
@@ -254,8 +264,8 @@ def _extract_document_text_via_libreoffice(
         try:
             b64 = base64.b64encode(converted_bytes).decode("ascii")
             res = safe_pdf_extract(data_base64=b64, max_chars=max_chars)
-            if res.text.strip():
-                return res.text.strip()[:max_chars]
+            if res.content.strip():
+                return res.content.strip()[:max_chars]
         except PdfExtractError as exc:
             raise BatchError(exc.message, status_code=exc.status_code) from exc
     else:
@@ -273,7 +283,7 @@ def _extract_document_text_via_libreoffice(
             )
             b64 = base64.b64encode(pdf_bytes).decode("ascii")
             res = safe_pdf_extract(data_base64=b64, max_chars=max_chars)
-            return res.text.strip()[:max_chars]
+            return res.content.strip()[:max_chars]
         except (FileConvertError, PdfExtractError):
             pass
     return ""
@@ -297,7 +307,7 @@ def extract_document_text_from_bytes(
         try:
             b64 = base64.b64encode(raw_bytes).decode("ascii")
             res = safe_pdf_extract(data_base64=b64, max_chars=max_chars)
-            return res.text.strip()
+            return res.content.strip()
         except PdfExtractError as exc:
             raise BatchError(exc.message, status_code=exc.status_code) from exc
 
@@ -315,6 +325,8 @@ def extract_document_text_from_bytes(
             if text:
                 return text[:max_chars]
         except BatchError as exc:
+            if exc.status_code == 413 or "exceeds maximum" in exc.message.lower():
+                raise
             zip_err = exc
         if find_libreoffice_binary() is not None:
             lo_text = _extract_document_text_via_libreoffice(
@@ -1230,27 +1242,42 @@ class BatchQueueManager:
             headers = ["item_id", "filename", "status", *extra_keys, "error"]
             writer = csv.writer(buf)
             writer.writerow(headers)
+
+            def _safe_csv_cell(val: str) -> str:
+                if not val:
+                    return val
+                first = val[0]
+                if first in ("=", "+", "-", "@", "\t", "\r"):
+                    # Keep plain signed numbers (e.g. -42.50, +3.14) unquoted for numeric columns
+                    if first in ("+", "-") and re.fullmatch(
+                        r"[+-]\d+(?:\.\d+)?", val.strip()
+                    ):
+                        return val
+                    return "'" + val
+                return val
+
             for it in items:
                 res = it.get("result") or {}
                 parsed = (
                     res.get("parsed") if isinstance(res.get("parsed"), dict) else {}
                 )
                 row = [
-                    it.get("item_id", ""),
-                    it.get("filename", ""),
-                    it.get("status", ""),
+                    _safe_csv_cell(str(it.get("item_id", ""))),
+                    _safe_csv_cell(str(it.get("filename", ""))),
+                    _safe_csv_cell(str(it.get("status", ""))),
                 ]
                 for k in extra_keys:
                     val = parsed.get(k)
                     if val is None and k == "text":
                         val = res.get("raw_text", "")
                     if isinstance(val, list):
-                        row.append("; ".join(str(v) for v in val))
+                        cell = "; ".join(str(v) for v in val)
                     elif isinstance(val, dict):
-                        row.append(json.dumps(val, ensure_ascii=False))
+                        cell = json.dumps(val, ensure_ascii=False)
                     else:
-                        row.append("" if val is None else str(val))
-                row.append(it.get("error") or "")
+                        cell = "" if val is None else str(val)
+                    row.append(_safe_csv_cell(cell))
+                row.append(_safe_csv_cell(str(it.get("error") or "")))
                 writer.writerow(row)
             return (
                 buf.getvalue().encode("utf-8"),

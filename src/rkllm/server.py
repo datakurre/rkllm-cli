@@ -61,6 +61,7 @@ from rkllm.config import ModelProfile
 from rkllm.config import resolve_checkpoint_enabled
 from rkllm.describe import parse_structured_response
 from rkllm.file_convert import is_supported_raster_image
+from rkllm.file_convert import sniff_file_format
 from rkllm.jobs import ChatJob
 from rkllm.jobs import ChatJobManager
 from rkllm.jobs import DEFAULT_JOBS_MAX_COUNT
@@ -100,6 +101,7 @@ import html
 import json
 import logging
 import numpy as np
+import re
 import secrets
 import sys
 import threading
@@ -171,6 +173,7 @@ class ServerConfig:
     asr_model: str | None = None
     asr_timeout_seconds: int = DEFAULT_ASR_TIMEOUT_SECONDS
     api_key: str | None = None
+    bind_host: str = ""
     webui_dir: str | None = None
     webui_title: str | None = None
     enable_web_fetch: bool = True
@@ -1190,7 +1193,10 @@ class RKLLMServerEngine:
             )
 
         pcm, duration = await asyncio.to_thread(
-            decode_audio_to_pcm16k, raw_bytes, filename=filename
+            decode_audio_to_pcm16k,
+            raw_bytes,
+            filename=filename,
+            max_duration_sec=self.config.asr_max_duration_sec,
         )
 
         # Ensure target audio model is loaded to inspect max_chunk_seconds
@@ -1409,6 +1415,18 @@ class RKLLMServerEngine:
         source_url = meta.get("source_url")
 
         if preset == "describe_images":
+            if len(raw_bytes) > 25 * 1024 * 1024:
+                raise BatchError(
+                    "Image exceeds maximum allowed size (25 MiB) for vision batching.",
+                    status_code=413,
+                )
+            if not is_supported_raster_image(
+                raw_bytes, filename=filename, mime_type=mime_type
+            ):
+                raise BatchError(
+                    f"Unsupported or blocked image file '{filename}' (only raster images are accepted; SVG and non-images are blocked).",
+                    status_code=415,
+                )
             sys_prompt = (
                 f"You are an accurate image cataloger. Respond in language '{lang}'. "
                 "Return ONLY a valid JSON object with keys: "
@@ -1462,6 +1480,9 @@ class RKLLMServerEngine:
             out_text = asr_res.text
             usage_dict: dict[str, Any] | None = None
             if custom_prompt and asr_res.text:
+                wrapped_tr = _wrap_untrusted_batch_text(
+                    "untrusted_transcript", asr_res.text, source=filename
+                )
                 sum_text, stats = await self._run_batch_chat_turn(
                     model_name=model_id,
                     messages=[
@@ -1471,7 +1492,7 @@ class RKLLMServerEngine:
                         },
                         {
                             "role": "user",
-                            "content": f"{custom_prompt}\n\nTranscript ({filename}):\n{asr_res.text}",
+                            "content": f"{custom_prompt}\n\n{wrapped_tr}",
                         },
                     ],
                     enable_thinking=enable_thinking,
@@ -1498,7 +1519,14 @@ class RKLLMServerEngine:
             if not self.config.enable_web_fetch:
                 raise BatchError("web_fetch is disabled on this server (offline mode).")
             fetched = await asyncio.to_thread(safe_web_fetch, url_str)
-            doc_text = fetched.wrapped_content
+            if len(fetched.content) > 11500:
+                doc_text = _wrap_untrusted_batch_text(
+                    "untrusted_web_content",
+                    fetched.content[:11500],
+                    source=fetched.final_url,
+                )
+            else:
+                doc_text = fetched.wrapped_content
             sys_prompt = (
                 f"You summarize web articles accurately in language '{lang}'. "
                 "Provide a concise TL;DR and key bullet points."
@@ -1510,7 +1538,7 @@ class RKLLMServerEngine:
                     {"role": "system", "content": sys_prompt},
                     {
                         "role": "user",
-                        "content": f"{instruction}\n\nTitle: {fetched.title or url_str}\nURL: {fetched.final_url}\n\n{doc_text[:12000]}",
+                        "content": f"{instruction}\n\n{doc_text}",
                     },
                 ],
                 enable_thinking=enable_thinking,
@@ -1553,6 +1581,11 @@ class RKLLMServerEngine:
                 mime_type=mime_type,
             )
             if is_image:
+                if len(raw_bytes) > 25 * 1024 * 1024:
+                    raise BatchError(
+                        "Image exceeds maximum allowed size (25 MiB) for vision batching.",
+                        status_code=413,
+                    )
                 text, stats = await self._run_batch_chat_turn(
                     model_name=model_id,
                     messages=[
@@ -1570,13 +1603,16 @@ class RKLLMServerEngine:
                     filename=filename,
                     mime_type=mime_type,
                 )
+                wrapped_doc = _wrap_untrusted_batch_text(
+                    "untrusted_document_content", doc_text[:12000], source=filename
+                )
                 text, stats = await self._run_batch_chat_turn(
                     model_name=model_id,
                     messages=[
                         {"role": "system", "content": sys_prompt},
                         {
                             "role": "user",
-                            "content": f"{instruction}\n\nDocument ({filename}):\n{doc_text[:12000]}",
+                            "content": f"{instruction}\n\n{wrapped_doc}",
                         },
                     ],
                     enable_thinking=enable_thinking,
@@ -1614,13 +1650,16 @@ class RKLLMServerEngine:
             total_cached_tok = 0
 
             if len(chunks) == 1:
+                wrapped_chunk = _wrap_untrusted_batch_text(
+                    "untrusted_document_content", chunks[0], source=filename
+                )
                 summary_text, stats = await self._run_batch_chat_turn(
                     model_name=model_id,
                     messages=[
                         {"role": "system", "content": sys_prompt},
                         {
                             "role": "user",
-                            "content": f"{instruction}\n\nDocument ({filename}):\n{chunks[0]}",
+                            "content": f"{instruction}\n\n{wrapped_chunk}",
                         },
                     ],
                     enable_thinking=enable_thinking,
@@ -1630,13 +1669,16 @@ class RKLLMServerEngine:
             else:
                 partials: list[str] = []
                 for c_idx, chunk in enumerate(chunks, start=1):
+                    wrapped_part = _wrap_untrusted_batch_text(
+                        "untrusted_document_content", chunk, source=filename
+                    )
                     p_txt, p_stats = await self._run_batch_chat_turn(
                         model_name=model_id,
                         messages=[
                             {"role": "system", "content": sys_prompt},
                             {
                                 "role": "user",
-                                "content": f"Summarize part {c_idx}/{len(chunks)} of '{filename}' concisely:\n\n{chunk}",
+                                "content": f"Summarize part {c_idx}/{len(chunks)} concisely:\n\n{wrapped_part}",
                             },
                         ],
                         enable_thinking=enable_thinking,
@@ -1648,13 +1690,18 @@ class RKLLMServerEngine:
                     total_cached_tok += p_stats.cached_tokens
 
                 combined_notes = "\n\n".join(partials)
+                wrapped_combined = _wrap_untrusted_batch_text(
+                    "untrusted_document_content",
+                    combined_notes[:12000],
+                    source=filename,
+                )
                 summary_text, f_stats = await self._run_batch_chat_turn(
                     model_name=model_id,
                     messages=[
                         {"role": "system", "content": sys_prompt},
                         {
                             "role": "user",
-                            "content": f"{instruction}\n\nCombine these section summaries for '{filename}' into one coherent summary:\n\n{combined_notes[:12000]}",
+                            "content": f"{instruction}\n\nCombine these section summaries into one coherent summary:\n\n{wrapped_combined}",
                         },
                     ],
                     enable_thinking=enable_thinking,
@@ -1694,6 +1741,11 @@ class RKLLMServerEngine:
             )
         instruction = custom_prompt or "Process this input."
         if is_image:
+            if len(raw_bytes) > 25 * 1024 * 1024:
+                raise BatchError(
+                    "Image exceeds maximum allowed size (25 MiB) for vision batching.",
+                    status_code=413,
+                )
             text, stats = await self._run_batch_chat_turn(
                 model_name=model_id,
                 messages=[
@@ -1711,13 +1763,16 @@ class RKLLMServerEngine:
                 filename=filename,
                 mime_type=mime_type,
             )
+            wrapped_input = _wrap_untrusted_batch_text(
+                "untrusted_document_content", doc_text[:12000], source=filename
+            )
             text, stats = await self._run_batch_chat_turn(
                 model_name=model_id,
                 messages=[
                     {"role": "system", "content": sys_prompt},
                     {
                         "role": "user",
-                        "content": f"{instruction}\n\nInput ({filename}):\n{doc_text[:12000]}",
+                        "content": f"{instruction}\n\n{wrapped_input}",
                     },
                 ],
                 enable_thinking=enable_thinking,
@@ -3223,6 +3278,49 @@ class _ScopedCORSMiddleware:
         await self._app(scope, receive, send)
 
 
+def _wrap_untrusted_batch_text(tag: str, content: str, *, source: str = "") -> str:
+    safe_source = (
+        source.replace("&", "&amp;")
+        .replace('"', "&quot;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\r", "")
+        .replace("\n", "")
+    )
+    escaped = re.sub(
+        rf"<(/?){re.escape(tag)}\b([^>]*)>",
+        rf"&lt;\1{tag}\2&gt;",
+        content,
+        flags=re.IGNORECASE,
+    )
+    return f'<{tag} source="{safe_source}">\n{escaped}\n</{tag}>'
+
+
+async def _read_bounded_request_body(request: Request, max_bytes: int) -> bytes:
+    """Read an HTTP request body with upfront Content-Length check and streaming cap."""
+    cl_raw = (request.headers.get("content-length") or "").strip()
+    if cl_raw:
+        try:
+            if int(cl_raw) > max_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Request payload exceeds maximum allowed size ({max_bytes} bytes).",
+                )
+        except ValueError:
+            pass
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Request payload exceeds maximum allowed size ({max_bytes} bytes).",
+            )
+    return bytes(buf)
+
+
 def _parse_multipart_form(
     body: bytes, content_type: str
 ) -> tuple[dict[str, str], dict[str, tuple[str, str, bytes]], dict[str, list[str]]]:
@@ -3301,6 +3399,17 @@ def create_app(
         if not hmac.compare_digest(token, expected):
             raise HTTPException(status_code=401, detail="Invalid API key")
 
+    _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+
+    def _is_loopback_host(host_header: str) -> bool:
+        h = host_header.strip().lower()
+        if h.startswith("["):
+            end = h.find("]")
+            bare = h[: end + 1] if end != -1 else h
+        else:
+            bare = h.rsplit(":", 1)[0]
+        return bare in _LOOPBACK_HOSTS
+
     def _normalize_netloc(netloc: str, scheme: str = "") -> str:
         val = netloc.strip().lower()
         if scheme == "http" and val.endswith(":80"):
@@ -3309,35 +3418,53 @@ def create_app(
             return val[:-4]
         return val
 
-    async def verify_same_origin(request: Request):
-        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    def _check_origin_and_host(headers, *, request_scheme: str = "") -> str | None:
+        """Validate Sec-Fetch-Site, Host (loopback DNS rebinding), and Origin. Returns error detail or None."""
+        sec_fetch_site = (headers.get("sec-fetch-site") or "").strip().lower()
         if sec_fetch_site in ("cross-site", "same-site"):
-            raise HTTPException(
-                status_code=403,
-                detail="Cross-origin browser requests are not allowed for this endpoint.",
-            )
-        origin = (request.headers.get("origin") or "").strip()
+            return "Cross-origin browser requests are not allowed for this endpoint."
+
+        raw_host = (headers.get("host") or "").strip().split(",", 1)[0].strip()
+        raw_xfh = (headers.get("x-forwarded-host") or "").strip().split(",", 1)[0].strip()
+        bind_host = (getattr(engine.config, "bind_host", "") or "").strip().lower()
+        if (
+            bind_host in _LOOPBACK_HOSTS
+            and raw_host
+            and not raw_xfh
+            and not _is_loopback_host(raw_host)
+        ):
+            return "Blocked non-loopback Host header on loopback-bound server (DNS rebinding protection)."
+
+        origin = (headers.get("origin") or "").strip()
         if not origin:
-            return
+            return None
         if origin.lower() == "null":
-            raise HTTPException(
-                status_code=403,
-                detail="Null-origin requests are not allowed for this endpoint.",
-            )
+            return "Null-origin requests are not allowed for this endpoint."
         parsed_origin = urlparse(origin)
+        if parsed_origin.scheme not in ("http", "https"):
+            return "Cross-origin browser requests are not allowed for this endpoint."
+        xfp = (headers.get("x-forwarded-proto") or "").strip().split(",", 1)[0].strip().lower()
+        if xfp in ("http", "https") and parsed_origin.scheme != xfp:
+            return "Origin scheme does not match forwarded request scheme."
         origin_host = _normalize_netloc(parsed_origin.netloc, parsed_origin.scheme)
         allowed_hosts: set[str] = set()
-        for hdr in ("host", "x-forwarded-host"):
-            raw = (request.headers.get(hdr) or "").strip()
+        for raw in (raw_host, raw_xfh):
             if raw:
-                first = raw.split(",", 1)[0].strip()
-                allowed_hosts.add(_normalize_netloc(first, parsed_origin.scheme))
-                allowed_hosts.add(first.lower())
+                allowed_hosts.add(_normalize_netloc(raw, parsed_origin.scheme))
+                allowed_hosts.add(raw.lower())
         if not origin_host or origin_host not in allowed_hosts:
-            raise HTTPException(
-                status_code=403,
-                detail="Cross-origin browser requests are not allowed for this endpoint.",
-            )
+            return "Cross-origin browser requests are not allowed for this endpoint."
+        return None
+
+    async def verify_same_origin(request: Request):
+        err = _check_origin_and_host(
+            request.headers, request_scheme=request.url.scheme
+        )
+        if err:
+            raise HTTPException(status_code=403, detail=err)
+
+    pdf_extract_sem = asyncio.Semaphore(2)
+    audio_stream_ws_sem = asyncio.Semaphore(4)
 
     async def verify_harness_auth(
         request: Request,
@@ -3516,10 +3643,8 @@ def create_app(
     )
     async def audio_transcriptions(request: Request):
         ctype = (request.headers.get("content-type") or "").strip()
-        body = await request.body()
         max_upload_bytes = max(1, int(engine.config.asr_max_upload_mb)) * 1024 * 1024
-        if len(body) > max_upload_bytes + (1024 * 1024):
-            return _openai_error(413, "Audio upload exceeds size limit.")
+        body = await _read_bounded_request_body(request, max_upload_bytes + (1024 * 1024))
         filename: str | None = None
         raw_audio: bytes | None = None
         model_id: str | None = None
@@ -3639,31 +3764,10 @@ def create_app(
         Client sends binary 16 kHz mono pcm_s16le frames and optional JSON {"type": "eof"} to flush.
         Server emits JSON {"type": "final", "start": ..., "end": ..., "text": ..., "words": [...]} frames.
         """
-        sec_fetch_site = (websocket.headers.get("sec-fetch-site") or "").strip().lower()
-        if sec_fetch_site in ("cross-site", "same-site"):
-            await websocket.close(code=1008, reason="Cross-origin WebSocket forbidden")
+        origin_err = _check_origin_and_host(websocket.headers)
+        if origin_err:
+            await websocket.close(code=1008, reason=origin_err[:120])
             return
-        origin = (websocket.headers.get("origin") or "").strip()
-        if origin:
-            if origin.lower() == "null":
-                await websocket.close(
-                    code=1008, reason="Null-origin WebSocket forbidden"
-                )
-                return
-            parsed_origin = urlparse(origin)
-            origin_host = _normalize_netloc(parsed_origin.netloc, parsed_origin.scheme)
-            allowed_hosts: set[str] = set()
-            for hdr in ("host", "x-forwarded-host"):
-                raw = (websocket.headers.get(hdr) or "").strip()
-                if raw:
-                    first = raw.split(",", 1)[0].strip()
-                    allowed_hosts.add(_normalize_netloc(first, parsed_origin.scheme))
-                    allowed_hosts.add(first.lower())
-            if not origin_host or origin_host not in allowed_hosts:
-                await websocket.close(
-                    code=1008, reason="Cross-origin WebSocket forbidden"
-                )
-                return
 
         expected_key = engine.config.api_key
         if expected_key:
@@ -3688,93 +3792,133 @@ def create_app(
             )
             return
 
-        await websocket.accept()
-        parakeet = engine.parakeet_asr
-        try:
-            min_sil = float(websocket.query_params.get("min_silence_duration") or 0.35)
-            min_sil = max(0.1, min(3.0, min_sil))
-        except ValueError:
-            min_sil = 0.35
-
-        try:
-            vad = await asyncio.to_thread(
-                parakeet.create_vad,
-                min_silence_duration=min_sil,
-                buffer_size_in_seconds=120.0,
+        if audio_stream_ws_sem.locked():
+            await websocket.close(
+                code=1013,
+                reason="Too many concurrent audio streaming sessions",
             )
-        except Exception as exc:
-            await websocket.send_json({"type": "error", "message": str(exc)})
-            await websocket.close(code=1011)
             return
 
-        seg_id = 0
-
-        async def _drain_vad() -> None:
-            nonlocal seg_id
-            while not vad.empty():
-                seg_obj = vad.front
-                seg_samples = np.asarray(seg_obj.samples, dtype=np.float32)
-                offset_sec = float(seg_obj.start) / float(DEFAULT_ASR_SAMPLE_RATE)
-                vad.pop()
-                async with engine._get_asr_semaphore():
-                    decoded = await asyncio.to_thread(
-                        parakeet.decode_slice, seg_samples, offset_sec, seg_id
-                    )
-                if decoded is not None:
-                    seg_id += 1
-                    await websocket.send_json(
-                        {
-                            "type": "final",
-                            "id": decoded.id,
-                            "start": decoded.start,
-                            "end": decoded.end,
-                            "text": decoded.text,
-                            "words": [w.to_openai_dict() for w in decoded.words],
-                        }
-                    )
-
-        try:
-            while True:
-                msg = await websocket.receive()
-                if msg.get("type") == "websocket.disconnect":
-                    break
-                raw_bytes = msg.get("bytes")
-                if raw_bytes:
-                    usable = (len(raw_bytes) // 2) * 2
-                    if usable > 0:
-                        chunk = (
-                            np.frombuffer(raw_bytes[:usable], dtype="<i2").astype(
-                                np.float32
-                            )
-                            / 32768.0
-                        )
-                        vad.accept_waveform(chunk)
-                        await _drain_vad()
-                    continue
-                txt = msg.get("text")
-                if txt:
-                    try:
-                        ctrl = json.loads(txt)
-                    except Exception:
-                        ctrl = {}
-                    if isinstance(ctrl, dict) and ctrl.get("type") == "eof":
-                        vad.flush()
-                        await _drain_vad()
-                        await websocket.send_json({"type": "done"})
-                        break
-        except WebSocketDisconnect:
-            pass
-        except Exception as exc:
-            logger.exception("WebSocket /v1/audio/stream error")
+        async with audio_stream_ws_sem:
+            await websocket.accept()
+            parakeet = engine.parakeet_asr
             try:
+                min_sil = float(
+                    websocket.query_params.get("min_silence_duration") or 0.35
+                )
+                min_sil = max(0.1, min(3.0, min_sil))
+            except ValueError:
+                min_sil = 0.35
+
+            try:
+                vad = await asyncio.to_thread(
+                    parakeet.create_vad,
+                    min_silence_duration=min_sil,
+                    buffer_size_in_seconds=120.0,
+                )
+            except Exception as exc:
                 await websocket.send_json({"type": "error", "message": str(exc)})
-            except Exception:
-                pass
-        finally:
+                await websocket.close(code=1011)
+                return
+
+            seg_id = 0
+            total_samples = 0
+            max_ws_frame_bytes = 1024 * 1024  # 1 MiB per frame
+            max_ws_samples = int(
+                max(10.0, float(engine.config.asr_max_duration_sec))
+                * DEFAULT_ASR_SAMPLE_RATE
+            )
+
+            async def _drain_vad() -> None:
+                nonlocal seg_id
+                while not vad.empty():
+                    seg_obj = vad.front
+                    seg_samples = np.asarray(seg_obj.samples, dtype=np.float32)
+                    offset_sec = float(seg_obj.start) / float(DEFAULT_ASR_SAMPLE_RATE)
+                    vad.pop()
+                    async with engine._get_asr_semaphore():
+                        decoded = await asyncio.to_thread(
+                            parakeet.decode_slice, seg_samples, offset_sec, seg_id
+                        )
+                    if decoded is not None:
+                        seg_id += 1
+                        await websocket.send_json(
+                            {
+                                "type": "final",
+                                "id": decoded.id,
+                                "start": decoded.start,
+                                "end": decoded.end,
+                                "text": decoded.text,
+                                "words": [w.to_openai_dict() for w in decoded.words],
+                            }
+                        )
+
             try:
-                await websocket.close()
-            except Exception:
+                while True:
+                    try:
+                        msg = await asyncio.wait_for(websocket.receive(), timeout=60.0)
+                    except asyncio.TimeoutError:
+                        await websocket.send_json(
+                            {"type": "error", "message": "Audio stream idle timeout."}
+                        )
+                        break
+                    if msg.get("type") == "websocket.disconnect":
+                        break
+                    raw_bytes = msg.get("bytes")
+                    if raw_bytes:
+                        if len(raw_bytes) > max_ws_frame_bytes:
+                            await websocket.send_json(
+                                {
+                                    "type": "error",
+                                    "message": "Audio frame exceeds 1 MiB limit.",
+                                }
+                            )
+                            break
+                        usable = (len(raw_bytes) // 2) * 2
+                        if usable > 0:
+                            n_samples = usable // 2
+                            total_samples += n_samples
+                            if total_samples > max_ws_samples:
+                                await websocket.send_json(
+                                    {
+                                        "type": "error",
+                                        "message": "Audio stream exceeded maximum duration limit.",
+                                    }
+                                )
+                                break
+                            chunk = (
+                                np.frombuffer(raw_bytes[:usable], dtype="<i2").astype(
+                                    np.float32
+                                )
+                                / 32768.0
+                            )
+                            vad.accept_waveform(chunk)
+                            await _drain_vad()
+                        continue
+                    txt = msg.get("text")
+                    if txt:
+                        try:
+                            ctrl = json.loads(txt)
+                        except Exception:
+                            ctrl = {}
+                        if isinstance(ctrl, dict) and ctrl.get("type") == "eof":
+                            vad.flush()
+                            await _drain_vad()
+                            await websocket.send_json({"type": "done"})
+                            break
+            except WebSocketDisconnect:
                 pass
+            except Exception as exc:
+                logger.exception("WebSocket /v1/audio/stream error")
+                try:
+                    await websocket.send_json({"type": "error", "message": str(exc)})
+                except Exception:
+                    pass
+            finally:
+                try:
+                    await websocket.close()
+                except Exception:
+                    pass
 
     # --- Server-side NVMe-backed batch queue endpoints ---
 
@@ -3847,7 +3991,11 @@ def create_app(
     async def add_batch_item_route(batch_id: str, request: Request):
         mgr = _require_batch_manager()
         ctype = (request.headers.get("content-type") or "").strip()
-        body = await request.body()
+        # Bound incoming body before buffering to prevent single-request RAM exhaustion
+        max_body = mgr.max_item_bytes + (2 * 1024 * 1024)
+        if ctype.lower().startswith("application/json"):
+            max_body = int(mgr.max_item_bytes * 4 // 3) + (2 * 1024 * 1024)
+        body = await _read_bounded_request_body(request, max_body)
         filename: str | None = None
         mime_type: str | None = None
         raw_bytes: bytes | None = None
@@ -3977,11 +4125,36 @@ def create_app(
             in_path, meta = mgr.get_item_input_path(batch_id, item_id)
         except BatchError as exc:
             return _openai_error(exc.status_code, exc.message)
-        media_type = str(meta.get("mime_type") or "application/octet-stream")
+        # Sniff actual bytes and only serve safe raster images inline; force
+        # attachment + octet-stream for everything else to prevent stored XSS.
+        with in_path.open("rb") as fp:
+            head = fp.read(4096)
+        sniffed = sniff_file_format(head)
+        safe_inline_mimes = {
+            "jpeg": "image/jpeg",
+            "png": "image/png",
+            "webp": "image/webp",
+            "gif": "image/gif",
+            "avif": "image/avif",
+            "jxl": "image/jxl",
+        }
+        headers = {
+            "Cache-Control": "private, max-age=3600",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        }
+        if sniffed.kind == "image" and sniffed.format in safe_inline_mimes:
+            media_type = safe_inline_mimes[sniffed.format]
+        else:
+            media_type = "application/octet-stream"
+            safe_dl_name = re.sub(
+                r'[^A-Za-z0-9._-]+', "_", str(meta.get("filename") or item_id)
+            )[:120] or item_id
+            headers["Content-Disposition"] = f'attachment; filename="{safe_dl_name}"'
         return FileResponse(
             in_path,
             media_type=media_type,
-            headers={"Cache-Control": "private, max-age=3600"},
+            headers=headers,
         )
 
     @app.get(
@@ -4190,16 +4363,17 @@ def create_app(
         if not engine.config.enable_pdf_extract:
             return _openai_error(403, "pdf_extract tool is disabled on this server.")
         try:
-            result = await asyncio.to_thread(
-                pdf_extractor,
-                data_base64=req.data_base64,
-                url=req.url,
-                start_page=req.start_page,
-                end_page=req.end_page,
-                max_chars=req.max_chars,
-                backend=req.backend,
-                offline=engine.config.offline,
-            )
+            async with pdf_extract_sem:
+                result = await asyncio.to_thread(
+                    pdf_extractor,
+                    data_base64=req.data_base64,
+                    url=req.url,
+                    start_page=req.start_page,
+                    end_page=req.end_page,
+                    max_chars=req.max_chars,
+                    backend=req.backend,
+                    offline=engine.config.offline,
+                )
         except PdfExtractError as exc:
             return _openai_error(exc.status_code, exc.message)
         return result.to_dict()

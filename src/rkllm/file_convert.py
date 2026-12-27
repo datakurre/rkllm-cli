@@ -5,6 +5,7 @@ import ctypes
 import io
 import logging
 import os
+import re
 import resource
 import shutil
 import signal
@@ -23,6 +24,21 @@ DEFAULT_LIBREOFFICE_TIMEOUT_S = 60.0
 DEFAULT_LIBREOFFICE_MAX_OUTPUT_BYTES = 50 * 1024 * 1024
 DEFAULT_RLIMIT_FSIZE_BYTES = 128 * 1024 * 1024  # 128 MiB max file write
 DEFAULT_RLIMIT_NOFILE = 1024
+DEFAULT_MAX_STDERR_BYTES = 2 * 1024 * 1024
+
+# Strict allowlist of host environment variables safe to inherit into converter subprocesses.
+# Explicitly excludes RKLLM_API_KEY, HF_TOKEN, AWS_*, and other server secrets.
+_SAFE_ENV_KEYS = (
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "LD_LIBRARY_PATH",
+    "FONTCONFIG_FILE",
+    "FONTCONFIG_PATH",
+    "XDG_DATA_DIRS",
+)
 
 _PR_SET_NO_NEW_PRIVS = 38
 _LIBC_PRCTL = None
@@ -164,32 +180,38 @@ _LIBREOFFICE_DOC_EXTENSIONS = frozenset(
     | _LIBREOFFICE_PRESENTATION_EXTENSIONS
 )
 
-# Restrictive ImageMagick security policy written into each invocation's private
-# MAGICK_CONFIGURE_PATH directory to prevent SSRF, arbitrary file read, SVG/PS/PDF
-# delegation, and memory/pixel exhaustion on RK3588 unified RAM.
+# Default-deny ImageMagick security policy written into each invocation's private
+# MAGICK_CONFIGURE_PATH directory. Denies all coders, delegates, modules, filters,
+# and @-indirect paths by default, then allowlists only safe raster image coders.
 _HARDENED_IMAGEMAGICK_POLICY_XML = """<?xml version="1.0" encoding="UTF-8"?>
 <policymap>
-  <policy domain="coder" rights="none" pattern="EPHEMERAL" />
-  <policy domain="coder" rights="none" pattern="URL" />
-  <policy domain="coder" rights="none" pattern="HTTP" />
-  <policy domain="coder" rights="none" pattern="HTTPS" />
-  <policy domain="coder" rights="none" pattern="FTP" />
-  <policy domain="coder" rights="none" pattern="MVG" />
-  <policy domain="coder" rights="none" pattern="MSL" />
-  <policy domain="coder" rights="none" pattern="TEXT" />
-  <policy domain="coder" rights="none" pattern="LABEL" />
-  <policy domain="coder" rights="none" pattern="CAPTION" />
-  <policy domain="coder" rights="none" pattern="SVG" />
-  <policy domain="coder" rights="none" pattern="MSVG" />
-  <policy domain="coder" rights="none" pattern="RSVG" />
-  <policy domain="coder" rights="none" pattern="PS" />
-  <policy domain="coder" rights="none" pattern="PS2" />
-  <policy domain="coder" rights="none" pattern="PS3" />
-  <policy domain="coder" rights="none" pattern="EPS" />
-  <policy domain="coder" rights="none" pattern="PDF" />
-  <policy domain="coder" rights="none" pattern="XPS" />
-  <policy domain="coder" rights="none" pattern="HTML" />
+  <policy domain="coder" rights="none" pattern="*" />
+  <policy domain="delegate" rights="none" pattern="*" />
+  <policy domain="module" rights="none" pattern="*" />
+  <policy domain="filter" rights="none" pattern="*" />
   <policy domain="path" rights="none" pattern="@*" />
+  <policy domain="coder" rights="read" pattern="JPEG" />
+  <policy domain="coder" rights="read" pattern="JPG" />
+  <policy domain="coder" rights="read" pattern="WEBP" />
+  <policy domain="coder" rights="read" pattern="GIF" />
+  <policy domain="coder" rights="read" pattern="BMP" />
+  <policy domain="coder" rights="read" pattern="TIFF" />
+  <policy domain="coder" rights="read" pattern="ICO" />
+  <policy domain="coder" rights="read" pattern="JXL" />
+  <policy domain="coder" rights="read" pattern="AVIF" />
+  <policy domain="coder" rights="read" pattern="HEIC" />
+  <policy domain="coder" rights="read" pattern="HEIF" />
+  <policy domain="coder" rights="read" pattern="JP2" />
+  <policy domain="coder" rights="read" pattern="PSD" />
+  <policy domain="coder" rights="read" pattern="EXR" />
+  <policy domain="coder" rights="read" pattern="PNM" />
+  <policy domain="coder" rights="read" pattern="PPM" />
+  <policy domain="coder" rights="read" pattern="PGM" />
+  <policy domain="coder" rights="read" pattern="PBM" />
+  <policy domain="coder" rights="read" pattern="TGA" />
+  <policy domain="coder" rights="read" pattern="DDS" />
+  <policy domain="coder" rights="read" pattern="QOI" />
+  <policy domain="coder" rights="read|write" pattern="PNG" />
   <policy domain="resource" name="memory" value="256MiB" />
   <policy domain="resource" name="map" value="512MiB" />
   <policy domain="resource" name="disk" value="512MiB" />
@@ -200,6 +222,24 @@ _HARDENED_IMAGEMAGICK_POLICY_XML = """<?xml version="1.0" encoding="UTF-8"?>
   <policy domain="resource" name="thread" value="2" />
 </policymap>
 """
+
+# Locked-down LibreOffice registry disabling macro execution and external links.
+_HARDENED_LIBREOFFICE_REGISTRY_XCU = """<?xml version="1.0" encoding="UTF-8"?>
+<oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <item oor:path="/org.openoffice.Office.Common/Security/Scripting">
+    <prop oor:name="DisableMacrosExecution" oor:op="fuse"><value>true</value></prop>
+    <prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop>
+  </item>
+  <item oor:path="/org.openoffice.Office.Common/Security/Scripting">
+    <prop oor:name="BlockUntrustedRefererLinks" oor:op="fuse"><value>true</value></prop>
+  </item>
+  <item oor:path="/org.openoffice.Office.Calc/Content/Update">
+    <prop oor:name="Link" oor:op="fuse"><value>2</value></prop>
+  </item>
+</oor:items>
+"""
+
+_XML_COMMENT_RE = re.compile(rb"<!--.*?-->", re.DOTALL)
 
 
 class FileConvertError(Exception):
@@ -256,12 +296,33 @@ def reset_isolation_probe_cache() -> None:
         _CACHED_FIREJAIL_OK = None
 
 
+def _build_sanitized_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Construct a minimal allowlisted environment free of server secrets (RKLLM_API_KEY, HF_TOKEN, etc.)."""
+    clean: dict[str, str] = {}
+    for key in _SAFE_ENV_KEYS:
+        val = os.environ.get(key)
+        if val is not None:
+            clean[key] = val
+    if extra_env:
+        for k, v in extra_env.items():
+            clean[str(k)] = str(v)
+    return clean
+
+
+def _format_firejail_timeout(timeout_s: float) -> str:
+    secs = max(5, int(round(timeout_s)) + 2)
+    h, rem = divmod(secs, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
 def _build_bwrap_argv(
     bwrap_bin: str,
     cmd: list[str],
     *,
     work_dir: Path | None = None,
     extra_ro_paths: tuple[Path, ...] = (),
+    env: dict[str, str] | None = None,
 ) -> list[str]:
     argv: list[str] = [
         bwrap_bin,
@@ -270,6 +331,7 @@ def _build_bwrap_argv(
         "--new-session",
         "--cap-drop",
         "ALL",
+        "--clearenv",
         "--proc",
         "/proc",
         "--dev",
@@ -277,6 +339,9 @@ def _build_bwrap_argv(
         "--tmpfs",
         "/tmp",
     ]
+    if env:
+        for k, v in env.items():
+            argv.extend(["--setenv", k, v])
     bound_ro: set[str] = set()
     for sys_path in _BWRAP_RO_SYSTEM_PATHS:
         if os.path.exists(sys_path):
@@ -320,6 +385,7 @@ def _build_firejail_argv(
     cmd: list[str],
     *,
     work_dir: Path | None = None,
+    timeout: float = 30.0,
 ) -> list[str]:
     argv: list[str] = [
         firejail_bin,
@@ -328,8 +394,14 @@ def _build_firejail_argv(
         "--net=none",
         "--private-dev",
         "--noroot",
+        "--nogroups",
+        "--nonewprivs",
+        "--ipc-namespace",
         "--caps.drop=all",
         "--seccomp",
+        f"--timeout={_format_firejail_timeout(timeout)}",
+        "--read-only=/etc",
+        "--blacklist=/root",
     ]
     if work_dir is not None:
         argv.append(f"--private={work_dir.resolve()}")
@@ -622,24 +694,26 @@ def run_isolated_subprocess(
     max_fsize_bytes: int | None = DEFAULT_RLIMIT_FSIZE_BYTES,
     max_nofile: int | None = DEFAULT_RLIMIT_NOFILE,
     memory_limit_bytes: int | None = None,
+    max_stdout_bytes: int | None = None,
+    max_stderr_bytes: int | None = DEFAULT_MAX_STDERR_BYTES,
     grace_seconds: float = 1.0,
     kill_pg_on_exit: bool = True,
 ) -> SubprocessResult:
     """Run an external tool inside the strongest available Sailfish/Nix sandbox.
 
     Tier order (auto):
-      1. bubblewrap (`bwrap --unshare-all --die-with-parent --cap-drop ALL ...`)
+      1. bubblewrap (`bwrap --unshare-all --die-with-parent --cap-drop ALL --clearenv ...`)
          when user namespaces are supported and `work_dir` is provided.
       2. host `firejail` (`--noprofile --net=none --seccomp --caps.drop=all ...`)
          when user namespaces are unavailable (e.g. hardened Sailfish kernel).
       3. `tini -s -g -p SIGTERM` subreaper wrapper (when `use_tini=True`).
       4. basic process-group isolation.
 
-    In all tiers, applies precomputed `resource.setrlimit` caps, `PR_SET_NO_NEW_PRIVS`
-    (except on setuid firejail, which sets NO_NEW_PRIVS itself), `start_new_session=True`,
-    unlinked temp files for stdin/stdout/stderr (preventing pipe hangs from detached
-    grandchildren), and unconditional session + descendant tree teardown so no
-    ghost/zombie processes survive.
+    In all tiers, scrubs environment variables to a safe allowlist (preventing
+    server secret leakage), applies precomputed `resource.setrlimit` caps,
+    `PR_SET_NO_NEW_PRIVS` (except on setuid firejail, which sets NO_NEW_PRIVS
+    itself), `start_new_session=True`, unlinked temp files for stdin/stdout/stderr
+    with bounded output caps, and unconditional session + descendant tree teardown.
     """
     if not cmd:
         raise FileConvertError("Empty subprocess command.", status_code=500)
@@ -652,6 +726,7 @@ def run_isolated_subprocess(
         tini_bin=tini_bin,
     )
 
+    sanitized_env = _build_sanitized_env(env)
     argv = list(cmd)
     used_tini = False
     actual_backend = "basic"
@@ -665,12 +740,15 @@ def run_isolated_subprocess(
                 cmd,
                 work_dir=work_path,
                 extra_ro_paths=extra_ro_paths,
+                env=sanitized_env,
             )
             actual_backend = "bwrap"
     elif backend == "firejail" and work_path is not None:
         resolved_fj = firejail_bin or find_firejail_binary()
         if resolved_fj:
-            argv = _build_firejail_argv(resolved_fj, cmd, work_dir=work_path)
+            argv = _build_firejail_argv(
+                resolved_fj, cmd, work_dir=work_path, timeout=timeout
+            )
             actual_backend = "firejail"
             # Host firejail on Sailfish is setuid-root; setting NO_NEW_PRIVS before
             # exec would break its setuid transition (firejail itself drops root and
@@ -680,16 +758,18 @@ def run_isolated_subprocess(
     if actual_backend == "basic" and use_tini:
         resolved_tini = tini_bin if tini_bin is not None else find_tini_binary()
         if resolved_tini:
-            # -s: subreaper so grandchildren cannot escape to PID 1
-            # -g: forward signals to the entire child process group
-            # -p SIGTERM: trigger cleanup if the Python parent process dies
             argv = [resolved_tini, "-s", "-g", "-p", "SIGTERM", "--", *argv]
             used_tini = True
             actual_backend = "tini"
 
+    eff_fsize = max_fsize_bytes
+    if max_stdout_bytes is not None and max_stdout_bytes > 0:
+        cap = max_stdout_bytes + 4096
+        eff_fsize = cap if eff_fsize is None else min(eff_fsize, cap)
+
     rlimits = _compute_rlimits(
         cpu_seconds=max(5, int(timeout) + 5) if timeout and timeout > 0 else None,
-        max_fsize_bytes=max_fsize_bytes,
+        max_fsize_bytes=eff_fsize,
         max_nofile=max_nofile,
         memory_limit_bytes=memory_limit_bytes,
     )
@@ -715,7 +795,7 @@ def run_isolated_subprocess(
                     stdin=stdin_f if stdin_f is not None else subprocess.DEVNULL,
                     stdout=stdout_f,
                     stderr=stderr_f,
-                    env=env,
+                    env=sanitized_env,
                     cwd=str(cwd) if cwd is not None else None,
                     start_new_session=True,
                     preexec_fn=preexec_fn,
@@ -768,9 +848,21 @@ def run_isolated_subprocess(
                         pass
 
             stdout_f.seek(0)
+            if max_stdout_bytes is not None and max_stdout_bytes > 0:
+                stdout = stdout_f.read(max_stdout_bytes + 1)
+                if len(stdout) > max_stdout_bytes:
+                    raise FileConvertError(
+                        f"Subprocess stdout exceeded maximum size ({max_stdout_bytes} bytes).",
+                        status_code=413,
+                    )
+            else:
+                stdout = stdout_f.read()
+
             stderr_f.seek(0)
-            stdout = stdout_f.read()
-            stderr = stderr_f.read()
+            if max_stderr_bytes is not None and max_stderr_bytes > 0:
+                stderr = stderr_f.read(max_stderr_bytes)
+            else:
+                stderr = stderr_f.read()
         finally:
             if stdin_f is not None:
                 stdin_f.close()
@@ -826,7 +918,8 @@ def _sniff_office_zip_format(raw_bytes: bytes, suffix: str) -> str | None:
     if "content.xml" in names and "mimetype" in names:
         try:
             with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
-                mt = zf.read("mimetype").decode("ascii", errors="ignore").strip().lower()
+                with zf.open("mimetype") as fp:
+                    mt = fp.read(256).decode("ascii", errors="ignore").strip().lower()
             if "text" in mt:
                 return "odt"
             if "spreadsheet" in mt:
@@ -973,9 +1066,14 @@ def sniff_file_format(
         )
 
     # --- SVG detection (strictly flagged as blocked for ImageMagick rasterization) ---
-    stripped_lower = head.lstrip(b"\xef\xbb\xbf \t\r\n").lower()
-    if stripped_lower.startswith(b"<svg") or (
-        stripped_lower.startswith(b"<?xml") and b"<svg" in stripped_lower
+    svg_probe = _XML_COMMENT_RE.sub(b"", raw_bytes[:4096]).lstrip(
+        b"\xef\xbb\xbf \t\r\n"
+    ).lower()
+    if (
+        svg_probe.startswith(b"<svg")
+        or b"<svg" in svg_probe[:2048]
+        and (svg_probe.startswith(b"<?xml") or b"<!doctype svg" in svg_probe[:1024])
+        or b"<!doctype svg" in svg_probe[:1024]
     ):
         return SniffedFile(
             kind="image",
@@ -983,6 +1081,7 @@ def sniff_file_format(
             imagemagick_coder=None,
             mime_hint="image/svg+xml",
         )
+    stripped_lower = head.lstrip(b"\xef\xbb\xbf \t\r\n").lower()
 
     # --- Document magic bytes ---
     if b"%PDF-" in head:
@@ -1083,6 +1182,17 @@ def convert_image_bytes_to_png(
             status_code=400,
         )
 
+    coder = (
+        sniffed.imagemagick_coder
+        if sniffed.imagemagick_coder in _SAFE_IMAGEMAGICK_CODERS
+        else None
+    )
+    if coder is None:
+        raise FileConvertError(
+            f"Unsupported or unrecognized raster image format '{sniffed.format}'.",
+            status_code=415,
+        )
+
     im_bin = magick_bin or find_imagemagick_binary()
     if not im_bin:
         fmt_label = sniffed.format if sniffed.kind == "image" else "unknown"
@@ -1091,12 +1201,6 @@ def convert_image_bytes_to_png(
             "ImageMagick ('magick'/'convert') is not installed.",
             status_code=415,
         )
-
-    coder = (
-        sniffed.imagemagick_coder
-        if sniffed.imagemagick_coder in _SAFE_IMAGEMAGICK_CODERS
-        else None
-    )
 
     with tempfile.TemporaryDirectory(prefix="rkllm-im-") as tmpdir:
         tmp_path = Path(tmpdir)
@@ -1107,9 +1211,9 @@ def convert_image_bytes_to_png(
         out_path = tmp_path / "output.png"
         in_path.write_bytes(image_bytes)
 
-        # Always select frame [0] so animated AVIF/JXL/WebP/GIF or multi-page TIFF
-        # cannot explode memory. Never interpolate user-controlled filenames.
-        input_spec = f"{coder}:{in_path}[0]" if coder else f"{in_path}[0]"
+        # Always select frame [0] and explicit allowlisted coder prefix so animated
+        # containers cannot explode memory and ImageMagick never auto-detects unsafe coders.
+        input_spec = f"{coder}:{in_path}[0]"
         cmd = [
             im_bin,
             "-limit",
@@ -1138,16 +1242,18 @@ def convert_image_bytes_to_png(
             "2",
             input_spec,
             "-auto-orient",
+            "-strip",
         ]
         if max_dim is not None and max_dim > 0:
             dim = int(max_dim)
             cmd.extend(["-resize", f"{dim}x{dim}>"])
         cmd.append(f"PNG:{out_path}")
 
-        env = dict(os.environ)
-        env["MAGICK_CONFIGURE_PATH"] = tmpdir
-        env["MAGICK_TEMPORARY_PATH"] = tmpdir
-        env["TMPDIR"] = tmpdir
+        env = {
+            "MAGICK_CONFIGURE_PATH": tmpdir,
+            "MAGICK_TEMPORARY_PATH": tmpdir,
+            "TMPDIR": tmpdir,
+        }
 
         res = run_isolated_subprocess(
             cmd,
@@ -1249,6 +1355,12 @@ def convert_document_with_libreoffice(
             ):
                 d.mkdir(parents=True, exist_ok=True)
 
+            profile_user_dir = profile_dir / "user"
+            profile_user_dir.mkdir(parents=True, exist_ok=True)
+            (profile_user_dir / "registrymodifications.xcu").write_text(
+                _HARDENED_LIBREOFFICE_REGISTRY_XCU, encoding="utf-8"
+            )
+
             in_file = in_dir / f"input{ext}"
             in_file.write_bytes(raw_bytes)
 
@@ -1267,13 +1379,14 @@ def convert_document_with_libreoffice(
                 str(out_dir),
                 str(in_file),
             ]
-            env = dict(os.environ)
-            env["HOME"] = str(home_dir)
-            env["XDG_CONFIG_HOME"] = str(xdg_cfg)
-            env["XDG_CACHE_HOME"] = str(xdg_cache)
-            env["TMPDIR"] = str(sub_tmp)
-            env["SAL_USE_VCLPLUGIN"] = "svp"
-            env["LC_ALL"] = env.get("LC_ALL") or "C.UTF-8"
+            env = {
+                "HOME": str(home_dir),
+                "XDG_CONFIG_HOME": str(xdg_cfg),
+                "XDG_CACHE_HOME": str(xdg_cache),
+                "TMPDIR": str(sub_tmp),
+                "SAL_USE_VCLPLUGIN": "svp",
+                "LC_ALL": os.environ.get("LC_ALL") or "C.UTF-8",
+            }
 
             res = run_isolated_subprocess(
                 cmd,
@@ -1295,7 +1408,7 @@ def convert_document_with_libreoffice(
             produced = sorted(
                 p
                 for p in out_dir.iterdir()
-                if p.is_file() and not p.name.startswith(".")
+                if p.is_file() and not p.is_symlink() and not p.name.startswith(".")
             )
             if res.returncode != 0 or not produced:
                 err_msg = (

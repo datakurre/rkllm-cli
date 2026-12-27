@@ -53,6 +53,10 @@ _DNS_TLD_RE = re.compile(r"^(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$")
 _TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
 _TAILSCALE_ULA = ipaddress.ip_network("fd7a:115c:a1e0::/48")
 
+_MAX_GZIP_MEMBERS = 64
+_UNTRUSTED_WEB_TAG_RE = re.compile(
+    r"<(/?)untrusted_web_content\b([^>]*)>", flags=re.IGNORECASE
+)
 DEFAULT_TIMEOUT_S = 10.0
 DEFAULT_MAX_BYTES = 1_500_000
 DEFAULT_MAX_CHARS = 12_000
@@ -87,17 +91,11 @@ class WebFetchResult:
             .replace("\r", "")
             .replace("\n", "")
         )
-        safe_content = re.sub(
-            r"</untrusted_web_content\s*>",
-            "&lt;/untrusted_web_content&gt;",
-            self.content,
-            flags=re.IGNORECASE,
+        safe_content = _UNTRUSTED_WEB_TAG_RE.sub(
+            r"&lt;\1untrusted_web_content\2&gt;", self.content
         )
-        safe_title = re.sub(
-            r"</untrusted_web_content\s*>",
-            "&lt;/untrusted_web_content&gt;",
-            self.title,
-            flags=re.IGNORECASE,
+        safe_title = _UNTRUSTED_WEB_TAG_RE.sub(
+            r"&lt;\1untrusted_web_content\2&gt;", self.title
         )
         header = f"Title: {safe_title}\n\n" if safe_title else ""
         note = "\n\n[Truncated]" if self.truncated else ""
@@ -314,9 +312,16 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
     def connect(self) -> None:
         raw_sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
-        self.sock = self._context.wrap_socket(
-            raw_sock, server_hostname=self._orig_hostname
-        )
+        try:
+            self.sock = self._context.wrap_socket(
+                raw_sock, server_hostname=self._orig_hostname
+            )
+        except BaseException:
+            try:
+                raw_sock.close()
+            except OSError:
+                pass
+            raise
 
 
 def _decompress_gzip_bounded(raw: bytes, max_bytes: int) -> bytes:
@@ -324,7 +329,14 @@ def _decompress_gzip_bounded(raw: bytes, max_bytes: int) -> bytes:
     remaining = raw
     out_chunks: list[bytes] = []
     total = 0
+    members = 0
     while remaining:
+        members += 1
+        if members > _MAX_GZIP_MEMBERS:
+            raise WebFetchError(
+                f"Upstream gzip response exceeded maximum member count ({_MAX_GZIP_MEMBERS}).",
+                status_code=413,
+            )
         try:
             decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
             budget = max_bytes - total + 1
@@ -583,6 +595,14 @@ def fetch_public_bytes(
                             status_code=502,
                         )
                     next_redirect_url = urljoin(current_url, location)
+                    if (
+                        scheme == "https"
+                        and urlparse(next_redirect_url).scheme.lower() == "http"
+                    ):
+                        raise WebFetchError(
+                            "Blocked insecure HTTPS-to-HTTP redirect downgrade.",
+                            status_code=403,
+                        )
                     break
 
                 if status >= 400:
