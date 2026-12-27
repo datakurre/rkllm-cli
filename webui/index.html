@@ -1875,6 +1875,351 @@
         font-size: 16px;
       }
     }
+
+    /* --- Batches Navigation Pill & Workspace --- */
+    .batches-nav-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text);
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .batches-nav-btn:hover {
+      border-color: var(--accent);
+    }
+    .batches-nav-btn.active {
+      background: var(--accent-strong);
+      border-color: var(--accent-strong);
+      color: #ffffff;
+    }
+    .batches-nav-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 18px;
+      height: 18px;
+      padding: 0 5px;
+      border-radius: 999px;
+      background: var(--accent);
+      color: #0b0f14;
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .batches-view {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .batches-grid {
+      display: grid;
+      grid-template-columns: minmax(300px, 440px) minmax(0, 1fr);
+      gap: 16px;
+      align-items: start;
+      max-width: 1320px;
+      width: 100%;
+      margin: 0 auto;
+    }
+    @media (max-width: 920px) {
+      .batches-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+    .batches-right-col {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      min-width: 0;
+    }
+    .batch-card {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-width: 0;
+    }
+    .batch-card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .batch-subtitle {
+      font-size: 12px;
+      color: var(--text-muted);
+      font-weight: 400;
+    }
+    .batch-form-grid {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .batch-info-box {
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      font-size: 12.5px;
+      color: var(--text-muted);
+    }
+    .batch-file-controls {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    .batch-file-list {
+      list-style: none;
+      margin: 6px 0 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 12px;
+    }
+    .batch-file-list li {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 4px 8px;
+      border-radius: 6px;
+      background: var(--bg-card);
+    }
+    .batch-file-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .batch-file-size,
+    .batch-file-more {
+      color: var(--text-muted);
+      flex-shrink: 0;
+    }
+    .batch-submit-row {
+      display: flex;
+      justify-content: flex-end;
+      padding-top: 4px;
+    }
+    .batch-empty {
+      font-size: 13px;
+      color: var(--text-muted);
+      padding: 12px 4px;
+    }
+    .batch-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .batch-row {
+      width: 100%;
+      text-align: left;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      color: var(--text);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .batch-row:hover,
+    .batch-row.active {
+      border-color: var(--accent);
+    }
+    .batch-row-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .batch-row-title {
+      font-size: 13.5px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .batch-row-meta {
+      font-size: 12px;
+      color: var(--text-muted);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 2px;
+    }
+    .batch-status-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      flex-shrink: 0;
+    }
+    .batch-status-pill.is-ok {
+      color: var(--ok);
+      border-color: var(--ok);
+    }
+    .batch-status-pill.is-running,
+    .batch-status-pill.is-queued {
+      color: var(--accent);
+      border-color: var(--accent);
+    }
+    .batch-status-pill.is-warn {
+      color: var(--warn);
+      border-color: var(--warn);
+    }
+    .batch-status-pill.is-err {
+      color: var(--danger);
+      border-color: var(--danger);
+    }
+    .batch-detail-head-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .batch-progress-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .batch-progress-bar {
+      width: 100%;
+      height: 8px;
+      border-radius: 999px;
+      background: var(--bg-card);
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+    .batch-progress-fill {
+      height: 100%;
+      background: var(--accent);
+      transition: width 0.25s ease;
+    }
+    .batch-progress-label {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .batch-actions-bar,
+    .batch-exports {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .batch-export-label {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .batch-reduce-box {
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--bg-card);
+      border: 1px solid var(--accent);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .batch-reduce-box.is-err {
+      border-color: var(--danger);
+    }
+    .batch-items {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .batch-item-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 10px;
+    }
+    .batch-item-summary {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 500;
+    }
+    .batch-item-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .batch-item-err {
+      margin-top: 6px;
+      color: var(--danger);
+      font-size: 12.5px;
+    }
+    .batch-item-output {
+      margin: 8px 0 0;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--code-bg);
+      color: var(--text);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 280px;
+      overflow-y: auto;
+    }
+    .batch-kv-grid {
+      margin-top: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 12.5px;
+    }
+    .batch-kv-row {
+      display: grid;
+      grid-template-columns: minmax(90px, 140px) minmax(0, 1fr);
+      gap: 8px;
+      padding: 4px 6px;
+      border-radius: 6px;
+      background: var(--bg);
+    }
+    .batch-kv-key {
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+    .batch-kv-val {
+      word-break: break-word;
+    }
+
+    /* --- Chat Voice / ASR Input Button --- */
+    .composer-mic-btn.recording {
+      color: var(--danger);
+      border-color: var(--danger);
+      animation: rkllm-mic-pulse 1.2s ease-in-out infinite;
+    }
+    .composer-mic-btn.transcribing {
+      color: var(--accent);
+      opacity: 0.7;
+    }
+    @keyframes rkllm-mic-pulse {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(248, 113, 113, 0.45); }
+      50% { box-shadow: 0 0 0 6px rgba(248, 113, 113, 0); }
+    }
   </style>
 </head>
 <body>
@@ -1883,6 +2228,8 @@
   <iframe id="wasm-sandbox" src="/sandbox.html" sandbox="allow-scripts" style="display:none;width:0;height:0;border:0;" aria-hidden="true"></iframe>
   <input id="local-file-input" type="file" multiple accept=".pdf,.docx,.pptx,.xlsx,.xls,.odt,.ods,.odp,.csv,.json,.txt,.md,.log,.py,.js,.ts,.html,.xml,.yaml,.yml,.toml,.ini" style="display:none;" />
   <input id="local-photo-input" type="file" multiple accept="image/*" style="display:none;" />
+  <input id="batch-file-input" type="file" multiple style="display:none;" />
+  <input id="chat-audio-input" type="file" accept="audio/*,.wav,.mp3,.m4a,.ogg,.opus,.flac,.webm" style="display:none;" />
   <script src="/elm.js"></script>
   <script>
     (async function () {
@@ -4059,7 +4406,8 @@
             data.busy ||
             (data.queued && data.queued > 0) ||
             data.switching_to ||
-            activeJobStreams.size > 0
+            activeJobStreams.size > 0 ||
+            (data.batches && data.batches.active_batches > 0)
           );
           lastHealthFast = isFast;
           if (app.ports.onHealthUpdate) {
@@ -4210,6 +4558,447 @@
       if ("serviceWorker" in navigator) {
         window.addEventListener("load", () => {
           navigator.serviceWorker.register("/sw.js").catch(() => {});
+        });
+      }
+
+      // --- Offline-Resilient Server-Side Batch Queue Bridge ---
+      const batchFileInput = document.getElementById("batch-file-input");
+      let selectedBatchFiles = [];
+      let activeBatchSseController = null;
+      let activeBatchSseId = null;
+
+      function emitBatchEvent(payload) {
+        if (app.ports.onBatchEvent) {
+          app.ports.onBatchEvent.send(payload);
+        }
+      }
+
+      function stopBatchSse() {
+        if (activeBatchSseController) {
+          try { activeBatchSseController.abort(); } catch (_) {}
+          activeBatchSseController = null;
+        }
+        activeBatchSseId = null;
+      }
+
+      async function fetchBatchDetailAndNotify(batchId, apiKey) {
+        const resp = await fetchWithHarnessAuth(
+          "/v1/batches/" + encodeURIComponent(batchId),
+          { cache: "no-store" },
+          apiKey
+        );
+        if (!resp.ok) {
+          const text = await resp.text().catch(() => "");
+          throw new Error(text || ("HTTP " + resp.status));
+        }
+        const detail = await resp.json();
+        emitBatchEvent({ type: "detail_loaded", batch: detail });
+        return detail;
+      }
+
+      async function subscribeBatchSse(batchId, apiKey) {
+        stopBatchSse();
+        const ctrl = new AbortController();
+        activeBatchSseController = ctrl;
+        activeBatchSseId = batchId;
+        try {
+          const resp = await fetchWithHarnessAuth(
+            "/v1/batches/" + encodeURIComponent(batchId) + "/events",
+            { signal: ctrl.signal, cache: "no-store" },
+            apiKey
+          );
+          if (!resp.ok || !resp.body) return;
+          const reader = resp.body.getReader();
+          const decoder = new TextDecoder();
+          let buf = "";
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buf += decoder.decode(value, { stream: true });
+            let idx;
+            while ((idx = buf.indexOf("\n\n")) !== -1) {
+              const block = buf.slice(0, idx);
+              buf = buf.slice(idx + 2);
+              const dataLines = [];
+              for (const line of block.split(/\r?\n/)) {
+                if (line.startsWith("data:")) {
+                  dataLines.push(line.slice(5).trim());
+                }
+              }
+              if (!dataLines.length) continue;
+              let evt = null;
+              try { evt = JSON.parse(dataLines.join("\n")); } catch (_) {}
+              if (!evt) continue;
+              if (evt.type === "snapshot" && evt.batch) {
+                emitBatchEvent({ type: "detail_loaded", batch: evt.batch });
+              } else if (evt.type === "batch_deleted") {
+                emitBatchEvent({ type: "batch_deleted", batchId: evt.batch_id || batchId });
+                stopBatchSse();
+                return;
+              } else if (evt.type !== "heartbeat") {
+                fetchBatchDetailAndNotify(batchId, apiKey).catch(() => {});
+              }
+            }
+          }
+        } catch (err) {
+          if (err && err.name === "AbortError") return;
+          warn("batch SSE ended", batchId, err);
+        }
+      }
+
+      if (batchFileInput) {
+        batchFileInput.addEventListener("change", () => {
+          selectedBatchFiles = Array.from(batchFileInput.files || []);
+          batchFileInput.value = "";
+          emitBatchEvent({
+            type: "files_picked",
+            files: selectedBatchFiles.map((f) => ({ name: f.name, size: f.size || 0 }))
+          });
+        });
+      }
+
+      if (app.ports.batchAction) {
+        app.ports.batchAction.subscribe(async (req) => {
+          if (!req || !req.action) return;
+          const apiKey = typeof req.apiKey === "string" ? req.apiKey : "";
+          try {
+            if (req.action === "pick_files") {
+              if (batchFileInput) {
+                batchFileInput.accept = req.accept || "";
+                batchFileInput.click();
+              }
+              return;
+            }
+            if (req.action === "clear_files") {
+              selectedBatchFiles = [];
+              return;
+            }
+            if (req.action === "unsubscribe") {
+              stopBatchSse();
+              return;
+            }
+            if (req.action === "list") {
+              const resp = await fetchWithHarnessAuth("/v1/batches", { cache: "no-store" }, apiKey);
+              if (!resp.ok) throw new Error("Failed to load batches (HTTP " + resp.status + ")");
+              const data = await resp.json();
+              emitBatchEvent({ type: "list_loaded", batches: Array.isArray(data.data) ? data.data : [] });
+              return;
+            }
+            if (req.action === "get") {
+              await fetchBatchDetailAndNotify(req.batchId, apiKey);
+              subscribeBatchSse(req.batchId, apiKey);
+              return;
+            }
+            if (req.action === "create_and_start") {
+              const createResp = await fetchWithHarnessAuth(
+                "/v1/batches",
+                {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    preset: req.preset,
+                    model: req.model || undefined,
+                    title: req.title || undefined,
+                    language: req.language || "en",
+                    prompt: req.prompt || undefined,
+                    schema_fields: Array.isArray(req.schemaFields) ? req.schemaFields : [],
+                    reduce_prompt: req.reducePrompt || undefined,
+                    ttl_hours: req.ttlHours || undefined,
+                    delete_inputs_on_complete: Boolean(req.deleteInputsOnComplete)
+                  })
+                },
+                apiKey
+              );
+              if (!createResp.ok) {
+                const errText = await createResp.text().catch(() => "");
+                throw new Error(errText || ("HTTP " + createResp.status));
+              }
+              const created = await createResp.json();
+              const batchId = created.batch_id;
+              const isUrlMode = req.preset === "url_digest";
+              const itemsToUpload = isUrlMode ? (req.urls || []) : selectedBatchFiles;
+              const total = itemsToUpload.length;
+              for (let i = 0; i < total; i++) {
+                const clientItemId = "item-" + (i + 1);
+                let upResp;
+                if (isUrlMode) {
+                  upResp = await fetchWithHarnessAuth(
+                    "/v1/batches/" + encodeURIComponent(batchId) + "/items",
+                    {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({ url: itemsToUpload[i], client_item_id: clientItemId })
+                    },
+                    apiKey
+                  );
+                } else {
+                  const fd = new FormData();
+                  fd.append("file", itemsToUpload[i], itemsToUpload[i].name);
+                  fd.append("client_item_id", clientItemId);
+                  upResp = await fetchWithHarnessAuth(
+                    "/v1/batches/" + encodeURIComponent(batchId) + "/items",
+                    { method: "POST", body: fd },
+                    apiKey
+                  );
+                }
+                if (!upResp.ok) {
+                  const errText = await upResp.text().catch(() => "");
+                  throw new Error("Upload failed on item " + (i + 1) + ": " + (errText || ("HTTP " + upResp.status)));
+                }
+                emitBatchEvent({ type: "upload_progress", done: i + 1, total });
+              }
+              const startResp = await fetchWithHarnessAuth(
+                "/v1/batches/" + encodeURIComponent(batchId) + "/start",
+                { method: "POST" },
+                apiKey
+              );
+              if (!startResp.ok) {
+                const errText = await startResp.text().catch(() => "");
+                throw new Error("Failed to start batch: " + (errText || ("HTTP " + startResp.status)));
+              }
+              selectedBatchFiles = [];
+              const detail = await fetchBatchDetailAndNotify(batchId, apiKey);
+              emitBatchEvent({ type: "batch_started", batch: detail });
+              subscribeBatchSse(batchId, apiKey);
+              return;
+            }
+            if (req.action === "pause" || req.action === "resume" || req.action === "cancel" || req.action === "retry-failed") {
+              const resp = await fetchWithHarnessAuth(
+                "/v1/batches/" + encodeURIComponent(req.batchId) + "/" + req.action,
+                { method: "POST" },
+                apiKey
+              );
+              if (!resp.ok) {
+                const errText = await resp.text().catch(() => "");
+                throw new Error(errText || ("HTTP " + resp.status));
+              }
+              await fetchBatchDetailAndNotify(req.batchId, apiKey);
+              return;
+            }
+            if (req.action === "delete") {
+              if (activeBatchSseId === req.batchId) stopBatchSse();
+              const resp = await fetchWithHarnessAuth(
+                "/v1/batches/" + encodeURIComponent(req.batchId),
+                { method: "DELETE" },
+                apiKey
+              );
+              if (!resp.ok) {
+                const errText = await resp.text().catch(() => "");
+                throw new Error(errText || ("HTTP " + resp.status));
+              }
+              emitBatchEvent({ type: "batch_deleted", batchId: req.batchId });
+              return;
+            }
+            if (req.action === "export") {
+              const fmt = req.format || "json";
+              const resp = await fetchWithHarnessAuth(
+                "/v1/batches/" + encodeURIComponent(req.batchId) + "/export?format=" + encodeURIComponent(fmt),
+                { cache: "no-store" },
+                apiKey
+              );
+              if (!resp.ok) {
+                const errText = await resp.text().catch(() => "");
+                throw new Error(errText || ("HTTP " + resp.status));
+              }
+              const blob = await resp.blob();
+              const extMap = { json: "json", jsonl: "jsonl", csv: "csv", markdown: "md", "xmp-zip": "xmp.zip" };
+              const filename = req.batchId + "." + (extMap[fmt] || "dat");
+              const url = URL.createObjectURL(blob);
+              const link = document.createElement("a");
+              link.href = url;
+              link.download = filename;
+              document.body.appendChild(link);
+              link.click();
+              link.remove();
+              setTimeout(() => URL.revokeObjectURL(url), 5000);
+              emitBatchEvent({ type: "export_done", filename });
+              return;
+            }
+          } catch (err) {
+            logErr("batchAction error", req.action, err);
+            emitBatchEvent({ type: "error", message: (err && err.message) ? err.message : String(err) });
+          }
+        });
+      }
+
+      // --- Chat Voice / Audio ASR Input Bridge ---
+      const chatAudioInput = document.getElementById("chat-audio-input");
+      let activeMediaRecorder = null;
+      let activeMediaStream = null;
+      let recordedAudioChunks = [];
+      let activeAudioApiKey = "";
+
+      function emitAudioEvent(payload) {
+        if (app.ports.onAudioEvent) {
+          app.ports.onAudioEvent.send(payload);
+        }
+      }
+
+      function stopActiveMicStream() {
+        if (activeMediaStream) {
+          for (const track of activeMediaStream.getTracks()) {
+            try { track.stop(); } catch (_) {}
+          }
+          activeMediaStream = null;
+        }
+      }
+
+      async function encodeBlobToWav16k(blob) {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return null;
+        const arrBuf = await blob.arrayBuffer();
+        const ctx = new AudioCtx();
+        try {
+          const decoded = await ctx.decodeAudioData(arrBuf.slice(0));
+          const targetRate = 16000;
+          const length = Math.max(1, Math.ceil(decoded.duration * targetRate));
+          const offline = new OfflineAudioContext(1, length, targetRate);
+          const src = offline.createBufferSource();
+          src.buffer = decoded;
+          src.connect(offline.destination);
+          src.start(0);
+          const rendered = await offline.startRendering();
+          const ch = rendered.getChannelData(0);
+          const dataBytes = ch.length * 2;
+          const buf = new ArrayBuffer(44 + dataBytes);
+          const view = new DataView(buf);
+          const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+          writeStr(0, "RIFF");
+          view.setUint32(4, 36 + dataBytes, true);
+          writeStr(8, "WAVE");
+          writeStr(12, "fmt ");
+          view.setUint32(16, 16, true);
+          view.setUint16(20, 1, true);
+          view.setUint16(22, 1, true);
+          view.setUint32(24, targetRate, true);
+          view.setUint32(28, targetRate * 2, true);
+          view.setUint16(32, 2, true);
+          view.setUint16(34, 16, true);
+          writeStr(36, "data");
+          view.setUint32(40, dataBytes, true);
+          let off = 44;
+          for (let i = 0; i < ch.length; i++) {
+            const s = Math.max(-1, Math.min(1, ch[i]));
+            view.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+            off += 2;
+          }
+          return new Blob([buf], { type: "audio/wav" });
+        } catch (_) {
+          return null;
+        } finally {
+          try { await ctx.close(); } catch (_) {}
+        }
+      }
+
+      async function transcribeAudioBlob(blob, filename, apiKey) {
+        emitAudioEvent({ type: "transcribing" });
+        try {
+          let uploadBlob = blob;
+          let uploadName = filename || "voice.webm";
+          // Convert browser recordings to universal 16 kHz PCM WAV when possible so Mind2 needs no ffmpeg
+          const wavBlob = await encodeBlobToWav16k(blob);
+          if (wavBlob) {
+            uploadBlob = wavBlob;
+            uploadName = uploadName.replace(/\.[^.]+$/, "") + ".wav";
+          }
+          const fd = new FormData();
+          fd.append("file", uploadBlob, uploadName);
+          fd.append("response_format", "json");
+          const resp = await fetchWithHarnessAuth(
+            "/v1/audio/transcriptions",
+            { method: "POST", body: fd },
+            apiKey
+          );
+          if (!resp.ok) {
+            const errText = await resp.text().catch(() => "");
+            throw new Error(errText || ("HTTP " + resp.status));
+          }
+          const data = await resp.json();
+          const text = typeof data.text === "string" ? data.text : "";
+          emitAudioEvent({ type: "transcript", text });
+          setTimeout(autoResizeComposer, 0);
+        } catch (err) {
+          logErr("chat audio transcription failed", err);
+          emitAudioEvent({
+            type: "error",
+            message: (err && err.message) ? err.message : String(err)
+          });
+        }
+      }
+
+      if (chatAudioInput) {
+        chatAudioInput.addEventListener("change", async () => {
+          const files = Array.from(chatAudioInput.files || []);
+          chatAudioInput.value = "";
+          if (!files.length) {
+            emitAudioEvent({ type: "cancelled" });
+            return;
+          }
+          await transcribeAudioBlob(files[0], files[0].name, activeAudioApiKey);
+        });
+      }
+
+      if (app.ports.audioAction) {
+        app.ports.audioAction.subscribe(async (req) => {
+          if (!req || !req.action) return;
+          activeAudioApiKey = typeof req.apiKey === "string" ? req.apiKey : "";
+          if (req.action === "stop") {
+            if (activeMediaRecorder && activeMediaRecorder.state !== "inactive") {
+              try { activeMediaRecorder.stop(); } catch (_) {}
+            } else {
+              stopActiveMicStream();
+              emitAudioEvent({ type: "cancelled" });
+            }
+            return;
+          }
+          if (req.action === "start") {
+            const canRecord = Boolean(
+              navigator.mediaDevices &&
+              typeof navigator.mediaDevices.getUserMedia === "function" &&
+              typeof MediaRecorder !== "undefined"
+            );
+            if (!canRecord) {
+              if (chatAudioInput) chatAudioInput.click();
+              else emitAudioEvent({ type: "error", message: "Microphone recording requires HTTPS (Secure Context)." });
+              return;
+            }
+            try {
+              const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+              activeMediaStream = stream;
+              recordedAudioChunks = [];
+              const rec = new MediaRecorder(stream);
+              activeMediaRecorder = rec;
+              rec.ondataavailable = (ev) => {
+                if (ev.data && ev.data.size > 0) recordedAudioChunks.push(ev.data);
+              };
+              rec.onstop = async () => {
+                const mime = rec.mimeType || "audio/webm";
+                const chunks = recordedAudioChunks;
+                recordedAudioChunks = [];
+                activeMediaRecorder = null;
+                stopActiveMicStream();
+                if (!chunks.length) {
+                  emitAudioEvent({ type: "cancelled" });
+                  return;
+                }
+                const blob = new Blob(chunks, { type: mime });
+                await transcribeAudioBlob(blob, "voice.webm", activeAudioApiKey);
+              };
+              rec.start();
+              emitAudioEvent({ type: "recording" });
+            } catch (err) {
+              stopActiveMicStream();
+              warn("microphone unavailable, falling back to audio file picker", err);
+              if (chatAudioInput) {
+                chatAudioInput.click();
+              } else {
+                emitAudioEvent({
+                  type: "error",
+                  message: (err && err.message) ? err.message : "Microphone permission denied."
+                });
+              }
+            }
+          }
         });
       }
     })();

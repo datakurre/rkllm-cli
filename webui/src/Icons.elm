@@ -14,6 +14,7 @@ module Icons exposing
     , info
     , menu
     , messageSquare
+    , mic
     , paperclip
     , pencil
     , refresh
@@ -316,6 +317,15 @@ pencil size =
     icon size
         [ path "M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"
         , path "m15 5 4 4"
+        ]
+
+
+mic : Int -> Html msg
+mic size =
+    icon size
+        [ path "M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"
+        , path "M19 10v2a7 7 0 0 1-14 0v-2"
+        , line "12" "19" "12" "22"
         ]
 
 

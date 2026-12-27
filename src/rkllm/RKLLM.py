@@ -365,6 +365,7 @@ class RKLLM:
         save_prompt_cache_path: str | None = None,
         position_ids: Sequence[int] | None = None,
         multimodal_image=None,
+        multimodal_audio=None,
         run_async: bool = False,
         callback=None,
     ) -> None:
@@ -417,33 +418,56 @@ class RKLLM:
         mm_start_bytes = None
         mm_end_bytes = None
         mm_content_bytes = None
+        mm_audio_embed_buf = None
+        mm_audio_start_bytes = None
+        mm_audio_end_bytes = None
+        mm_audio_content_bytes = None
 
-        if multimodal_image is not None:
+        if multimodal_image is not None or multimodal_audio is not None:
             if not isinstance(prompt_or_tokens, str):
                 raise ValueError(
                     "RKLLM_INPUT_MULTIMODAL requires a string prompt (not pre-tokenized IDs)."
                 )
             rkllm_input.input_type = RKLLMInputType.RKLLM_INPUT_MULTIMODAL
             prompt_bytes = prompt_or_tokens.encode("utf-8")
-            mm_embed_buf = ctypes.create_string_buffer(
-                multimodal_image.embed_bytes, len(multimodal_image.embed_bytes)
-            )
-            mm_start_bytes = multimodal_image.image_start.encode("utf-8")
-            mm_end_bytes = multimodal_image.image_end.encode("utf-8")
-            mm_content_bytes = multimodal_image.image_content.encode("utf-8")
-
             mm = rkllm_input.multimodal_input
             mm.prompt = prompt_bytes
-            mm.image.image_embed = ctypes.cast(
-                mm_embed_buf, ctypes.POINTER(ctypes.c_float)
-            )
-            mm.image.n_image_tokens = multimodal_image.n_image_tokens
-            mm.image.n_image = multimodal_image.n_image
-            mm.image.image_start = mm_start_bytes
-            mm.image.image_end = mm_end_bytes
-            mm.image.image_content = mm_content_bytes
-            mm.image.image_width = multimodal_image.image_width
-            mm.image.image_height = multimodal_image.image_height
+
+            if multimodal_image is not None:
+                mm_embed_buf = ctypes.create_string_buffer(
+                    multimodal_image.embed_bytes, len(multimodal_image.embed_bytes)
+                )
+                mm_start_bytes = multimodal_image.image_start.encode("utf-8")
+                mm_end_bytes = multimodal_image.image_end.encode("utf-8")
+                mm_content_bytes = multimodal_image.image_content.encode("utf-8")
+
+                mm.image.image_embed = ctypes.cast(
+                    mm_embed_buf, ctypes.POINTER(ctypes.c_float)
+                )
+                mm.image.n_image_tokens = multimodal_image.n_image_tokens
+                mm.image.n_image = multimodal_image.n_image
+                mm.image.image_start = mm_start_bytes
+                mm.image.image_end = mm_end_bytes
+                mm.image.image_content = mm_content_bytes
+                mm.image.image_width = multimodal_image.image_width
+                mm.image.image_height = multimodal_image.image_height
+
+            if multimodal_audio is not None:
+                mm_audio_embed_buf = ctypes.create_string_buffer(
+                    multimodal_audio.embed_bytes, len(multimodal_audio.embed_bytes)
+                )
+                mm_audio_start_bytes = multimodal_audio.audio_start.encode("utf-8")
+                mm_audio_end_bytes = multimodal_audio.audio_end.encode("utf-8")
+                mm_audio_content_bytes = multimodal_audio.audio_content.encode("utf-8")
+
+                mm.audio.audio_embed = ctypes.cast(
+                    mm_audio_embed_buf, ctypes.POINTER(ctypes.c_float)
+                )
+                mm.audio.n_audio_tokens = multimodal_audio.n_audio_tokens
+                mm.audio.n_audio = multimodal_audio.n_audio
+                mm.audio.audio_start = mm_audio_start_bytes
+                mm.audio.audio_end = mm_audio_end_bytes
+                mm.audio.audio_content = mm_audio_content_bytes
         elif isinstance(prompt_or_tokens, str):
             rkllm_input.input_type = RKLLMInputType.RKLLM_INPUT_PROMPT
             prompt_bytes = prompt_or_tokens.encode("utf-8")

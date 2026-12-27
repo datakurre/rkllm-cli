@@ -11,10 +11,12 @@ dependencies = [
     "huggingface-hub>=0.29.1",
     "pillow>=11.1.0",
     "pydantic>=2.10.6",
+    "sherpa-onnx>=2.0.0",
     "torchvision>=0.21.0",
     "transformers>=4.49.0",
     "typer>=0.15.1",
     "uvicorn>=0.34.0",
+    "websockets>=14.0",
 ]
 
 [project.scripts]

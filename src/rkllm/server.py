@@ -5,21 +5,53 @@ from contextlib import asynccontextmanager
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from dataclasses import field
+from email.parser import BytesParser
+from email.policy import default as email_default_policy
 from fastapi import Depends
 from fastapi import FastAPI
 from fastapi import Header
 from fastapi import HTTPException
 from fastapi import Request
+from fastapi import WebSocket
+from fastapi import WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.responses import HTMLResponse
 from fastapi.responses import JSONResponse
+from fastapi.responses import PlainTextResponse
+from fastapi.responses import Response
 from fastapi.responses import StreamingResponse
 from pathlib import Path
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
+from rkllm.audio import AudioError
+from rkllm.audio import chunk_pcm_audio
+from rkllm.audio import decode_audio_to_pcm16k
+from rkllm.audio import DEFAULT_ASR_MAX_CONCURRENT
+from rkllm.audio import DEFAULT_ASR_MAX_DURATION_SECONDS
+from rkllm.audio import DEFAULT_ASR_NUM_THREADS
+from rkllm.audio import DEFAULT_ASR_SAMPLE_RATE
+from rkllm.audio import DEFAULT_ASR_TIMEOUT_SECONDS
+from rkllm.audio import default_audio_tags
+from rkllm.audio import DEFAULT_PARAKEET_MODEL_ID
+from rkllm.audio import ExternalCommandASRBackend
+from rkllm.audio import MultimodalAudioPayload
+from rkllm.audio import ParakeetASRBackend
+from rkllm.audio import RKNNAudioEncoder
+from rkllm.audio import TranscriptionResult
+from rkllm.audio import TranscriptionSegment
+from rkllm.batches import BatchError
+from rkllm.batches import BatchQueueManager
+from rkllm.batches import BatchWorkUnit
+from rkllm.batches import chunk_text_for_summary
+from rkllm.batches import DEFAULT_BATCHES_MAX_GB
+from rkllm.batches import DEFAULT_BATCHES_TTL_HOURS
+from rkllm.batches import DEFAULT_BATCHES_UPLOAD_TTL_HOURS
+from rkllm.batches import extract_document_text_from_bytes
+from rkllm.batches import parse_json_fields_lenient
 from rkllm.chat import is_qwen3_5_model
+from rkllm.chat import is_qwen3_asr_model
 from rkllm.chat import OutputStreamParser
 from rkllm.chat import prepare_chat_prompt
 from rkllm.chat import prepare_prompt_prefix
@@ -27,12 +59,15 @@ from rkllm.chat import resolve_chat_template
 from rkllm.config import enable_hf_offline_env
 from rkllm.config import ModelProfile
 from rkllm.config import resolve_checkpoint_enabled
+from rkllm.describe import parse_structured_response
 from rkllm.jobs import ChatJob
 from rkllm.jobs import ChatJobManager
 from rkllm.jobs import DEFAULT_JOBS_MAX_COUNT
 from rkllm.jobs import DEFAULT_JOBS_TTL_SECONDS
 from rkllm.jobs import DEFAULT_MAX_QUEUED_JOBS
 from rkllm.jobs import JobQueueFullError
+from rkllm.pdf_extract import PdfExtractError
+from rkllm.pdf_extract import safe_pdf_extract
 from rkllm.prompt_cache import common_prefix_len
 from rkllm.prompt_cache import compute_model_cache_key
 from rkllm.prompt_cache import DEFAULT_PROMPT_CACHE_MIN_CHARS
@@ -42,8 +77,6 @@ from rkllm.prompt_cache import PromptCacheManager
 from rkllm.prompt_cache import PromptCacheMatch
 from rkllm.pyodide_cache import PyodideAssetCache
 from rkllm.pyodide_cache import PyodideCacheError
-from rkllm.pdf_extract import PdfExtractError
-from rkllm.pdf_extract import safe_pdf_extract
 from rkllm.RKLLM import RKLLM
 from rkllm.types import LLMCallState
 from rkllm.types import RKLLMCheckpointParam
@@ -60,10 +93,12 @@ from rkllm.web_fetch import WebFetchError
 from typing import Any
 from urllib.parse import urlparse
 import asyncio
+import base64
 import hmac
 import html
 import json
 import logging
+import numpy as np
 import secrets
 import sys
 import threading
@@ -113,10 +148,27 @@ class ServerConfig:
     vision_model_path: str | None = None
     vision_core_num: int = 3
     vision_keep_loaded: bool = True
+    audio_model_path: str | None = None
+    audio_core_num: int = 3
+    audio_keep_loaded: bool = True
+    interactive: bool = True
     base_domain_id: int | None = None
     image_start: str | None = None
     image_end: str | None = None
     image_content: str | None = None
+    audio_start: str | None = None
+    audio_end: str | None = None
+    audio_content: str | None = None
+    asr_backend: str = "auto"
+    asr_model_dir: str | None = None
+    asr_vad_model: str | None = None
+    asr_num_threads: int = DEFAULT_ASR_NUM_THREADS
+    asr_max_concurrent: int = DEFAULT_ASR_MAX_CONCURRENT
+    asr_max_upload_mb: int = 50
+    asr_max_duration_sec: float = DEFAULT_ASR_MAX_DURATION_SECONDS
+    asr_command: str | None = None
+    asr_model: str | None = None
+    asr_timeout_seconds: int = DEFAULT_ASR_TIMEOUT_SECONDS
     api_key: str | None = None
     webui_dir: str | None = None
     webui_title: str | None = None
@@ -130,6 +182,11 @@ class ServerConfig:
     jobs_ttl_seconds: int = DEFAULT_JOBS_TTL_SECONDS
     max_queued_jobs: int = DEFAULT_MAX_QUEUED_JOBS
     persist_jobs: bool = True
+    enable_batches: bool = True
+    batches_dir: str | None = None
+    batches_max_gb: float = DEFAULT_BATCHES_MAX_GB
+    batches_ttl_hours: float = DEFAULT_BATCHES_TTL_HOURS
+    batches_upload_ttl_hours: float = DEFAULT_BATCHES_UPLOAD_TTL_HOURS
     offline: bool = False
     show_perf: bool = False
     trace_file: str | None = None
@@ -304,6 +361,23 @@ class SelectModelRequest(BaseModel):
     model: str = Field(..., min_length=1, max_length=512)
 
 
+class CreateBatchRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    preset: str = "custom"
+    model: str | None = None
+    asr_model: str | None = None
+    title: str | None = None
+    language: str = "en"
+    prompt: str | None = None
+    schema_fields: list[str] | None = None
+    reduce_prompt: str | None = None
+    enable_thinking: bool = False
+    max_tokens: int | None = None
+    ttl_hours: float | None = None
+    delete_inputs_on_complete: bool = False
+
+
 def _normalize_stop(stop: str | list[str] | None) -> list[str]:
     if stop is None:
         return []
@@ -438,10 +512,17 @@ def _profile_from_server_config(config: ServerConfig) -> ModelProfile:
         vision_model_path=config.vision_model_path,
         vision_core_num=config.vision_core_num,
         vision_keep_loaded=config.vision_keep_loaded,
+        audio_model_path=config.audio_model_path,
+        audio_core_num=config.audio_core_num,
+        audio_keep_loaded=config.audio_keep_loaded,
+        interactive=config.interactive,
         base_domain_id=config.base_domain_id,
         image_start=config.image_start,
         image_end=config.image_end,
         image_content=config.image_content,
+        audio_start=config.audio_start,
+        audio_end=config.audio_end,
+        audio_content=config.audio_content,
     )
 
 
@@ -454,12 +535,17 @@ class RKLLMServerEngine:
         *,
         model: RKLLM | None = None,
         vision_encoder: RKNNImageEncoder | None = None,
+        audio_encoder: RKNNAudioEncoder | None = None,
+        asr_backend: ExternalCommandASRBackend | None = None,
+        parakeet_asr: ParakeetASRBackend | None = None,
+        sherpa_module: Any = None,
         hf_tokenizer: Any = None,
         rkllm_lib: Any = None,
         rknn_lib: Any = None,
         model_resolver: Any = None,
         prompt_cache_manager: PromptCacheManager | None = None,
         job_manager: ChatJobManager | None = None,
+        batch_manager: BatchQueueManager | None = None,
     ):
         self.config = config
         if self.config.offline:
@@ -467,9 +553,31 @@ class RKLLMServerEngine:
             self.config.enable_web_fetch = False
         self._external_model = model is not None
         self._external_vision = vision_encoder is not None
+        self._external_audio = audio_encoder is not None
         self._external_hf_tokenizer = hf_tokenizer is not None
         self.model: RKLLM | None = model
         self.vision_encoder: RKNNImageEncoder | None = vision_encoder
+        self.audio_encoder: RKNNAudioEncoder | None = audio_encoder
+        self.external_asr: ExternalCommandASRBackend | None = asr_backend
+        if self.external_asr is None and config.asr_command:
+            self.external_asr = ExternalCommandASRBackend(
+                config.asr_command,
+                model_label=config.asr_model or "external-asr",
+                timeout_seconds=config.asr_timeout_seconds,
+            )
+        self.parakeet_asr: ParakeetASRBackend | None = parakeet_asr
+        if self.parakeet_asr is None and config.asr_model_dir:
+            self.parakeet_asr = ParakeetASRBackend(
+                config.asr_model_dir,
+                vad_model_path=config.asr_vad_model,
+                num_threads=config.asr_num_threads,
+                max_upload_bytes=max(1, int(config.asr_max_upload_mb)) * 1024 * 1024,
+                max_duration_sec=float(config.asr_max_duration_sec),
+                model_label=config.asr_model or DEFAULT_PARAKEET_MODEL_ID,
+                sherpa_module=sherpa_module,
+            )
+        self._asr_semaphore: asyncio.Semaphore | None = None
+        self._asr_semaphore_loop: asyncio.AbstractEventLoop | None = None
         self.hf_tokenizer = hf_tokenizer
         self._rkllm_lib = rkllm_lib
         self._rknn_lib = rknn_lib
@@ -486,6 +594,25 @@ class RKLLMServerEngine:
             max_queued_jobs=config.max_queued_jobs,
             persist_to_disk=config.persist_jobs,
         )
+        self.batch_manager: BatchQueueManager | None = (
+            batch_manager
+            if batch_manager is not None
+            else (
+                BatchQueueManager(
+                    batches_dir=config.batches_dir,
+                    max_bytes=int(
+                        max(0.01, float(config.batches_max_gb)) * 1024 * 1024 * 1024
+                    ),
+                    ttl_hours=config.batches_ttl_hours,
+                    upload_ttl_hours=config.batches_upload_ttl_hours,
+                )
+                if config.enable_batches
+                else None
+            )
+        )
+        self._batch_worker_task: asyncio.Task[Any] | None = None
+        self._batch_reaper_task: asyncio.Task[Any] | None = None
+        self._active_batch_id: str | None = None
 
         if config.models:
             self.model_profiles: dict[str, ModelProfile] = dict(config.models)
@@ -567,10 +694,17 @@ class RKLLMServerEngine:
         self.config.vision_model_path = profile.vision_model_path
         self.config.vision_core_num = profile.vision_core_num
         self.config.vision_keep_loaded = profile.vision_keep_loaded
+        self.config.audio_model_path = profile.audio_model_path
+        self.config.audio_core_num = profile.audio_core_num
+        self.config.audio_keep_loaded = profile.audio_keep_loaded
+        self.config.interactive = profile.interactive
         self.config.base_domain_id = profile.base_domain_id
         self.config.image_start = profile.image_start
         self.config.image_end = profile.image_end
         self.config.image_content = profile.image_content
+        self.config.audio_start = profile.audio_start
+        self.config.audio_end = profile.audio_end
+        self.config.audio_content = profile.audio_content
 
         self.chat_template = resolve_chat_template(
             profile.chat_template,
@@ -600,10 +734,128 @@ class RKLLMServerEngine:
             if profile.image_content is not None
             else default_content
         )
+        def_a_start, def_a_end, def_a_content = default_audio_tags(self._model_hint)
+        self.audio_start = (
+            profile.audio_start if profile.audio_start is not None else def_a_start
+        )
+        self.audio_end = (
+            profile.audio_end if profile.audio_end is not None else def_a_end
+        )
+        self.audio_content = (
+            profile.audio_content
+            if profile.audio_content is not None
+            else def_a_content
+        )
 
     @property
     def has_vision(self) -> bool:
         return self.vision_encoder is not None or bool(self.config.vision_model_path)
+
+    @property
+    def has_audio(self) -> bool:
+        return self.audio_encoder is not None or bool(self.config.audio_model_path)
+
+    def _rkllm_audio_profile_ids(self) -> list[str]:
+        ids = [
+            mid for mid, prof in self.model_profiles.items() if prof.audio_model_path
+        ]
+        if self.audio_encoder is not None and self.active_model_name not in ids:
+            ids.insert(0, self.active_model_name)
+        return ids
+
+    @property
+    def effective_asr_backend_name(self) -> str:
+        req = (self.config.asr_backend or "auto").strip().lower()
+        if req == "none":
+            return "none"
+        if req == "parakeet":
+            return "parakeet" if self.parakeet_asr is not None else "none"
+        if req == "command":
+            return "command" if self.external_asr is not None else "none"
+        if req == "rkllm":
+            return "rkllm" if self._rkllm_audio_profile_ids() else "none"
+        # "auto": prefer CPU Parakeet (leaves NPU 100% free), then command, then RKLLM audio
+        if self.parakeet_asr is not None:
+            return "parakeet"
+        if self.external_asr is not None:
+            return "command"
+        if self._rkllm_audio_profile_ids():
+            return "rkllm"
+        return "none"
+
+    @property
+    def has_asr(self) -> bool:
+        return self.effective_asr_backend_name != "none"
+
+    @property
+    def asr_model_name(self) -> str | None:
+        backend = self.effective_asr_backend_name
+        if backend == "parakeet" and self.parakeet_asr is not None:
+            return self.parakeet_asr.model_label
+        if backend == "command" and self.external_asr is not None:
+            return self.external_asr.model_label
+        if backend == "rkllm":
+            ids = self._rkllm_audio_profile_ids()
+            return ids[0] if ids else None
+        return None
+
+    @property
+    def asr_stream_available(self) -> bool:
+        return (
+            self.effective_asr_backend_name == "parakeet"
+            and self.parakeet_asr is not None
+            and self.parakeet_asr.has_vad
+        )
+
+    def _get_asr_semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._asr_semaphore is None or self._asr_semaphore_loop is not loop:
+            self._asr_semaphore = asyncio.Semaphore(
+                max(1, int(self.config.asr_max_concurrent))
+            )
+            self._asr_semaphore_loop = loop
+        return self._asr_semaphore
+
+    async def start_asr(self) -> None:
+        """Eagerly load Parakeet singleton recognizer at startup so first transcription is fast."""
+        if (
+            self.effective_asr_backend_name == "parakeet"
+            and self.parakeet_asr is not None
+        ):
+            try:
+                await asyncio.to_thread(self.parakeet_asr.load)
+                logger.info(
+                    "Parakeet ASR ready: model=%s threads=%d vad=%s",
+                    self.parakeet_asr.model_label,
+                    self.parakeet_asr.num_threads,
+                    bool(self.parakeet_asr.vad_model_path),
+                )
+            except Exception as exc:
+                logger.warning("Parakeet ASR preload failed: %s", exc)
+
+    def models_info(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for mid, prof in self.model_profiles.items():
+            has_vis = bool(prof.vision_model_path) or (
+                mid == self.active_model_name and self.vision_encoder is not None
+            )
+            has_aud = bool(prof.audio_model_path) or (
+                mid == self.active_model_name and self.audio_encoder is not None
+            )
+            out.append(
+                {
+                    "id": mid,
+                    "active": mid == self.active_model_name,
+                    "interactive": bool(prof.interactive),
+                    "vision": has_vis,
+                    "audio": has_aud,
+                    "asr": has_aud or is_qwen3_asr_model(mid),
+                }
+            )
+        return out
+
+    def has_interactive_waiters(self) -> bool:
+        return any(not w.cancelled and w.kind != "batch" for w in self._waiters)
 
     @property
     def switching_to(self) -> str | None:
@@ -759,6 +1011,770 @@ class RKLLMServerEngine:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
+    async def _run_batch_chat_turn(
+        self,
+        *,
+        model_name: str,
+        messages: list[dict[str, Any]],
+        enable_thinking: bool = False,
+        max_tokens: int | None = None,
+        raw_images: list[bytes] | None = None,
+        multimodal_audio: MultimodalAudioPayload | None = None,
+        temperature: float | None = None,
+        slot_kind: str = "batch",
+    ) -> tuple[str, GenerationStats]:
+        """Run a single non-streaming chat turn under the FIFO NPU slot with full cancellation safety."""
+        if model_name not in self.model_profiles:
+            raise RuntimeError(f"Unknown model '{model_name}'.")
+        async with self.acquire_slot(kind=slot_kind, model=model_name, is_async=True):
+            await self._ensure_active_model_locked(model_name)
+            prepared = prepare_chat_prompt(
+                messages,
+                template=self.chat_template,
+                model_name=self.active_model_name,
+                enable_thinking=enable_thinking,
+                hf_tokenizer=self.hf_tokenizer,
+            )
+            eff_max_tokens = (
+                int(max_tokens)
+                if (max_tokens is not None and max_tokens > 0)
+                else (
+                    self.config.max_new_tokens
+                    if self.config.max_new_tokens > 0
+                    else min(2048, self.config.max_context_len)
+                )
+            )
+            sampling_params = _build_sampling_params(
+                self.config,
+                enable_thinking=enable_thinking,
+                temperature=temperature,
+            )
+            parser = OutputStreamParser(
+                prefilled_thinking=prepared.prefilled_thinking,
+                parse_tools=False,
+            )
+            queue, future = self._start_generation(
+                prompt_or_tokens=prepared.prompt_or_tokens,
+                role=prepared.role,
+                enable_thinking=enable_thinking,
+                max_new_tokens=eff_max_tokens,
+                sampling_params=sampling_params,
+                system_prompt=prepared.system_prompt,
+                runtime_tools_json=prepared.runtime_tools_json,
+                raw_images=raw_images,
+                multimodal_audio=multimodal_audio,
+            )
+            stats = GenerationStats()
+            try:
+                while True:
+                    kind, payload = await queue.get()
+                    if kind == "text":
+                        parser.feed(str(payload))
+                    elif kind == "error":
+                        stats.error = str(payload)
+                    elif kind == "done":
+                        prev_err = stats.error
+                        stats = payload
+                        if prev_err and not stats.error:
+                            stats.error = prev_err
+                        break
+                parser.finish()
+            except BaseException:
+                self.abort_current()
+                raise
+            finally:
+                try:
+                    await asyncio.shield(future)
+                except BaseException:
+                    pass
+            if stats.error:
+                raise RuntimeError(stats.error)
+            return parser.content_text.strip(), stats
+
+    async def transcribe_audio(
+        self,
+        raw_bytes: bytes,
+        *,
+        filename: str | None = None,
+        model: str | None = None,
+        language: str | None = None,
+        prompt: str | None = None,
+    ) -> TranscriptionResult:
+        """Transcribe audio using either the external ASR CLI backend or an RKLLM audio-capable model."""
+        req_backend = (self.config.asr_backend or "auto").strip().lower()
+        if req_backend == "none":
+            raise AudioError(
+                "ASR transcription is disabled on this server (asr_backend='none').",
+                status_code=503,
+            )
+
+        requested_model = (model or "").strip() or None
+        rkllm_audio_ids = self._rkllm_audio_profile_ids()
+
+        use_parakeet = False
+        use_external = False
+        if req_backend == "parakeet":
+            if self.parakeet_asr is None:
+                raise AudioError(
+                    "asr_backend='parakeet' is set but no asr_model_dir is configured.",
+                    status_code=503,
+                )
+            use_parakeet = True
+        elif req_backend == "command":
+            if self.external_asr is None:
+                raise AudioError(
+                    "asr_backend='command' is set but no asr_command is configured.",
+                    status_code=503,
+                )
+            use_external = True
+        elif req_backend == "auto":
+            if requested_model and requested_model in rkllm_audio_ids:
+                pass
+            elif self.parakeet_asr is not None:
+                use_parakeet = True
+            elif self.external_asr is not None:
+                use_external = True
+
+        if use_parakeet:
+            assert self.parakeet_asr is not None
+            async with self._get_asr_semaphore():
+                return await asyncio.to_thread(
+                    self.parakeet_asr.transcribe,
+                    raw_bytes,
+                    filename=filename,
+                    language=language,
+                    prompt=prompt,
+                )
+
+        if use_external:
+            assert self.external_asr is not None
+            async with self._get_asr_semaphore():
+                return await asyncio.to_thread(
+                    self.external_asr.transcribe,
+                    raw_bytes,
+                    filename=filename,
+                    language=language,
+                    prompt=prompt,
+                )
+
+        # Native RKLLM + RKNN audio encoder path
+        target_model: str | None = None
+        if requested_model and requested_model in rkllm_audio_ids:
+            target_model = requested_model
+        elif self.config.asr_model and self.config.asr_model in rkllm_audio_ids:
+            target_model = self.config.asr_model
+        elif self.active_model_name in rkllm_audio_ids:
+            target_model = self.active_model_name
+        elif rkllm_audio_ids:
+            target_model = rkllm_audio_ids[0]
+
+        if target_model is None:
+            raise AudioError(
+                "No ASR backend is configured on this server. Configure `asr_command` "
+                "in [server] (e.g. whisper-cli) or an `audio_model` (.rknn) on a model profile.",
+                status_code=503,
+            )
+
+        pcm, duration = await asyncio.to_thread(
+            decode_audio_to_pcm16k, raw_bytes, filename=filename
+        )
+
+        # Ensure target audio model is loaded to inspect max_chunk_seconds
+        async with self.acquire_slot(kind="asr", model=target_model, is_async=True):
+            await self._ensure_active_model_locked(target_model)
+            if self.audio_encoder is None:
+                raise AudioError(
+                    f"Model '{target_model}' does not have a loaded audio encoder.",
+                    status_code=500,
+                )
+            max_chunk_sec = self.audio_encoder.max_chunk_seconds
+
+        chunks = chunk_pcm_audio(pcm, max_seconds=max_chunk_sec, overlap_seconds=0.5)
+        segments: list[TranscriptionSegment] = []
+        lang_hint = (language or "").strip()
+        extra_prompt = (prompt or "").strip()
+
+        for idx, (st_s, en_s, chunk_pcm) in enumerate(chunks):
+            async with self.acquire_slot(kind="asr", model=target_model, is_async=True):
+                await self._ensure_active_model_locked(target_model)
+                assert self.audio_encoder is not None
+                encoded = await asyncio.to_thread(
+                    self.audio_encoder.encode_pcm16k, chunk_pcm
+                )
+                mm_audio = MultimodalAudioPayload(
+                    embed_bytes=encoded.embed_bytes,
+                    n_audio_tokens=encoded.n_audio_tokens,
+                    n_audio=1,
+                    audio_start=self.audio_start,
+                    audio_end=self.audio_end,
+                    audio_content=self.audio_content,
+                )
+                if lang_hint:
+                    instruction = (
+                        f"Transcribe the speech in this audio accurately in language '{lang_hint}'. "
+                        "Output only the transcription with no extra commentary."
+                    )
+                else:
+                    instruction = (
+                        "Transcribe the speech in this audio accurately in its original language. "
+                        "Output only the transcription with no extra commentary."
+                    )
+                if extra_prompt:
+                    instruction = f"{instruction}\nContext hint: {extra_prompt}"
+
+                user_prompt = f"<audio>\n{instruction}"
+                prepared = prepare_chat_prompt(
+                    [{"role": "user", "content": user_prompt}],
+                    template=self.chat_template,
+                    model_name=self.active_model_name,
+                    enable_thinking=False,
+                    hf_tokenizer=self.hf_tokenizer,
+                )
+                sampling_params = _build_sampling_params(
+                    self.config,
+                    enable_thinking=False,
+                    temperature=0.0,
+                )
+                parser = OutputStreamParser(
+                    prefilled_thinking=prepared.prefilled_thinking,
+                    parse_tools=False,
+                )
+                queue, future = self._start_generation(
+                    prompt_or_tokens=prepared.prompt_or_tokens,
+                    role=prepared.role,
+                    enable_thinking=False,
+                    max_new_tokens=min(1024, self.config.max_context_len),
+                    sampling_params=sampling_params,
+                    system_prompt=prepared.system_prompt,
+                    multimodal_audio=mm_audio,
+                )
+                stats = GenerationStats()
+                try:
+                    while True:
+                        kind, payload = await queue.get()
+                        if kind == "text":
+                            parser.feed(str(payload))
+                        elif kind == "error":
+                            stats.error = str(payload)
+                        elif kind == "done":
+                            prev_err = stats.error
+                            stats = payload
+                            if prev_err and not stats.error:
+                                stats.error = prev_err
+                            break
+                    parser.finish()
+                except BaseException:
+                    self.abort_current()
+                    raise
+                finally:
+                    try:
+                        await asyncio.shield(future)
+                    except BaseException:
+                        pass
+                if stats.error:
+                    raise AudioError(
+                        f"Audio transcription failed on chunk {idx + 1}: {stats.error}",
+                        status_code=500,
+                    )
+                seg_text = parser.content_text.strip()
+                if seg_text:
+                    segments.append(
+                        TranscriptionSegment(
+                            id=idx, start=st_s, end=en_s, text=seg_text
+                        )
+                    )
+
+        full_text = " ".join(s.text for s in segments).strip()
+        return TranscriptionResult(
+            text=full_text,
+            language=lang_hint or None,
+            duration=duration,
+            segments=segments,
+            backend="rkllm",
+            model=target_model,
+        )
+
+    def start_batch_worker(self) -> None:
+        if self.batch_manager is None:
+            return
+        loop = asyncio.get_running_loop()
+        self.batch_manager.bind_event_loop(loop)
+        self.batch_manager.recover_on_startup()
+        if self._batch_worker_task is None or self._batch_worker_task.done():
+            self._batch_worker_task = loop.create_task(
+                self._batch_worker_loop(), name="rkllm-batch-worker"
+            )
+        if self._batch_reaper_task is None or self._batch_reaper_task.done():
+            self._batch_reaper_task = loop.create_task(
+                self._batch_reaper_loop(), name="rkllm-batch-reaper"
+            )
+        self.batch_manager.notify_worker()
+
+    async def shutdown_batches(self) -> None:
+        tasks: list[asyncio.Task[Any]] = []
+        for attr in ("_batch_worker_task", "_batch_reaper_task"):
+            t = getattr(self, attr)
+            if t is not None and not t.done():
+                t.cancel()
+                tasks.append(t)
+            setattr(self, attr, None)
+        if self._slot_holder is not None and self._slot_holder.kind == "batch":
+            self.abort_current()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _batch_reaper_loop(self) -> None:
+        assert self.batch_manager is not None
+        try:
+            while True:
+                await asyncio.sleep(900.0)
+                await asyncio.to_thread(self.batch_manager.cleanup)
+        except asyncio.CancelledError:
+            return
+
+    async def _batch_worker_loop(self) -> None:
+        assert self.batch_manager is not None
+        loop = asyncio.get_running_loop()
+        wakeup = self.batch_manager.bind_event_loop(loop)
+        try:
+            while True:
+                # Always yield to waiting interactive chat/API requests between batch items
+                if self.has_interactive_waiters():
+                    await asyncio.sleep(0.25)
+                    continue
+
+                unit = self.batch_manager.claim_next_work()
+                if unit is None:
+                    wakeup.clear()
+                    try:
+                        await asyncio.wait_for(wakeup.wait(), timeout=2.0)
+                    except TimeoutError:
+                        pass
+                    continue
+
+                self._active_batch_id = unit.batch_id
+                try:
+                    if unit.item_id == "__reduce__":
+                        await self._execute_batch_reduce(unit.batch_id)
+                    else:
+                        await self._execute_batch_item(unit.batch_id, unit.item_id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.exception(
+                        "Batch unit failed: batch=%s item=%s",
+                        unit.batch_id,
+                        unit.item_id,
+                    )
+                    if unit.item_id == "__reduce__":
+                        self.batch_manager.fail_reduce(unit.batch_id, error=str(exc))
+                    else:
+                        self.batch_manager.fail_item(
+                            unit.batch_id, unit.item_id, error=str(exc)
+                        )
+                finally:
+                    self._active_batch_id = None
+        except asyncio.CancelledError:
+            return
+
+    async def _execute_batch_item(self, batch_id: str, item_id: str) -> None:
+        assert self.batch_manager is not None
+        batch = self.batch_manager.get_batch(batch_id, include_results=False)
+        preset = str(batch.get("preset") or "custom")
+        model_id = str(batch.get("model") or self.active_model_name)
+        lang = str(batch.get("language") or "en")
+        custom_prompt = str(batch.get("prompt") or "").strip()
+        schema_fields = list(batch.get("schema_fields") or [])
+        enable_thinking = bool(batch.get("enable_thinking", False))
+        max_tokens = batch.get("max_tokens")
+
+        in_path, meta = self.batch_manager.get_item_input_path(batch_id, item_id)
+        raw_bytes = await asyncio.to_thread(in_path.read_bytes)
+        filename = str(meta.get("filename") or item_id)
+        mime_type = str(meta.get("mime_type") or "")
+        source_url = meta.get("source_url")
+
+        if preset == "describe_images":
+            sys_prompt = (
+                f"You are an accurate image cataloger. Respond in language '{lang}'. "
+                "Return ONLY a valid JSON object with keys: "
+                '"title" (short 3-8 word title), '
+                '"description" (clear 1-3 sentence visual description), '
+                '"keywords" (array of 4-10 concise tags). '
+                "Do not wrap in markdown fences."
+            )
+            user_prompt = custom_prompt or "Describe this image accurately."
+            text, stats = await self._run_batch_chat_turn(
+                model_name=model_id,
+                messages=[
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": f"<image>\n{user_prompt}"},
+                ],
+                enable_thinking=enable_thinking,
+                max_tokens=max_tokens or 512,
+                raw_images=[raw_bytes],
+            )
+            title, desc, kws = parse_structured_response(text)
+            parsed = {
+                "title": title or "",
+                "description": desc,
+                "keywords": kws,
+            }
+            self.batch_manager.complete_item(
+                batch_id,
+                item_id,
+                raw_text=text,
+                parsed=parsed,
+                usage=_usage_payload(stats),
+            )
+            return
+
+        if preset == "transcribe_audio":
+            asr_res = await self.transcribe_audio(
+                raw_bytes,
+                filename=filename,
+                model=batch.get("asr_model") or None,
+                language=lang if lang and lang != "auto" else None,
+                prompt=custom_prompt or None,
+            )
+            parsed_audio: dict[str, Any] = {
+                "text": asr_res.text,
+                "language": asr_res.language or lang,
+                "duration": asr_res.duration,
+                "backend": asr_res.backend,
+                "asr_model": asr_res.model,
+                "segments": [s.to_openai_dict() for s in asr_res.segments],
+            }
+            out_text = asr_res.text
+            usage_dict: dict[str, Any] | None = None
+            if custom_prompt and asr_res.text:
+                sum_text, stats = await self._run_batch_chat_turn(
+                    model_name=model_id,
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": f"Respond in language '{lang}'. Be accurate and concise.",
+                        },
+                        {
+                            "role": "user",
+                            "content": f"{custom_prompt}\n\nTranscript ({filename}):\n{asr_res.text}",
+                        },
+                    ],
+                    enable_thinking=enable_thinking,
+                    max_tokens=max_tokens or 1024,
+                )
+                parsed_audio["summary"] = sum_text
+                out_text = sum_text
+                usage_dict = _usage_payload(stats)
+            self.batch_manager.complete_item(
+                batch_id,
+                item_id,
+                raw_text=out_text,
+                parsed=parsed_audio,
+                usage=usage_dict,
+            )
+            return
+
+        if preset == "url_digest":
+            url_str = str(
+                source_url or raw_bytes.decode("utf-8", errors="replace")
+            ).strip()
+            if not url_str:
+                raise BatchError("URL item is empty.")
+            if not self.config.enable_web_fetch:
+                raise BatchError("web_fetch is disabled on this server (offline mode).")
+            fetched = await asyncio.to_thread(safe_web_fetch, url_str)
+            doc_text = fetched.wrapped_content
+            sys_prompt = (
+                f"You summarize web articles accurately in language '{lang}'. "
+                "Provide a concise TL;DR and key bullet points."
+            )
+            instruction = custom_prompt or "Summarize this web page concisely."
+            text, stats = await self._run_batch_chat_turn(
+                model_name=model_id,
+                messages=[
+                    {"role": "system", "content": sys_prompt},
+                    {
+                        "role": "user",
+                        "content": f"{instruction}\n\nTitle: {fetched.title or url_str}\nURL: {fetched.final_url}\n\n{doc_text[:12000]}",
+                    },
+                ],
+                enable_thinking=enable_thinking,
+                max_tokens=max_tokens or 768,
+            )
+            self.batch_manager.complete_item(
+                batch_id,
+                item_id,
+                raw_text=text,
+                parsed={
+                    "url": fetched.final_url,
+                    "title": fetched.title or "",
+                    "summary": text,
+                },
+                usage=_usage_payload(stats),
+            )
+            return
+
+        if preset == "extract_table":
+            fields = schema_fields or [
+                "date",
+                "vendor",
+                "total",
+                "currency",
+                "category",
+                "notes",
+            ]
+            fields_desc = ", ".join(f'"{f}"' for f in fields)
+            sys_prompt = (
+                f"Extract structured data accurately in language '{lang}'. "
+                f"Return ONLY a valid JSON object with exact keys: {fields_desc}. "
+                "Use null or empty string if a field is missing. Do not wrap in markdown fences."
+            )
+            instruction = (
+                custom_prompt or "Extract the requested fields from this item."
+            )
+            is_image = mime_type.startswith("image/") or Path(
+                filename
+            ).suffix.lower() in (
+                ".jpg",
+                ".jpeg",
+                ".png",
+                ".webp",
+                ".gif",
+            )
+            if is_image:
+                text, stats = await self._run_batch_chat_turn(
+                    model_name=model_id,
+                    messages=[
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": f"<image>\n{instruction}"},
+                    ],
+                    enable_thinking=enable_thinking,
+                    max_tokens=max_tokens or 512,
+                    raw_images=[raw_bytes],
+                )
+            else:
+                doc_text = await asyncio.to_thread(
+                    extract_document_text_from_bytes,
+                    raw_bytes,
+                    filename=filename,
+                    mime_type=mime_type,
+                )
+                text, stats = await self._run_batch_chat_turn(
+                    model_name=model_id,
+                    messages=[
+                        {"role": "system", "content": sys_prompt},
+                        {
+                            "role": "user",
+                            "content": f"{instruction}\n\nDocument ({filename}):\n{doc_text[:12000]}",
+                        },
+                    ],
+                    enable_thinking=enable_thinking,
+                    max_tokens=max_tokens or 512,
+                )
+            parsed_fields = parse_json_fields_lenient(text, expected_fields=fields)
+            self.batch_manager.complete_item(
+                batch_id,
+                item_id,
+                raw_text=text,
+                parsed=parsed_fields,
+                usage=_usage_payload(stats),
+            )
+            return
+
+        if preset == "summarize_docs":
+            doc_text = await asyncio.to_thread(
+                extract_document_text_from_bytes,
+                raw_bytes,
+                filename=filename,
+                mime_type=mime_type,
+            )
+            if not doc_text:
+                raise BatchError(f"No readable text extracted from '{filename}'.")
+            chunks = chunk_text_for_summary(
+                doc_text, chunk_chars=8000, overlap_chars=300
+            )
+            sys_prompt = (
+                f"You summarize documents accurately and concisely in language '{lang}'. "
+                "Preserve key facts, numbers, dates, and decisions."
+            )
+            instruction = custom_prompt or "Summarize this document with key takeaways."
+            total_prompt_tok = 0
+            total_comp_tok = 0
+            total_cached_tok = 0
+
+            if len(chunks) == 1:
+                summary_text, stats = await self._run_batch_chat_turn(
+                    model_name=model_id,
+                    messages=[
+                        {"role": "system", "content": sys_prompt},
+                        {
+                            "role": "user",
+                            "content": f"{instruction}\n\nDocument ({filename}):\n{chunks[0]}",
+                        },
+                    ],
+                    enable_thinking=enable_thinking,
+                    max_tokens=max_tokens or 1024,
+                )
+                usage_out = _usage_payload(stats)
+            else:
+                partials: list[str] = []
+                for c_idx, chunk in enumerate(chunks, start=1):
+                    p_txt, p_stats = await self._run_batch_chat_turn(
+                        model_name=model_id,
+                        messages=[
+                            {"role": "system", "content": sys_prompt},
+                            {
+                                "role": "user",
+                                "content": f"Summarize part {c_idx}/{len(chunks)} of '{filename}' concisely:\n\n{chunk}",
+                            },
+                        ],
+                        enable_thinking=enable_thinking,
+                        max_tokens=512,
+                    )
+                    partials.append(f"Part {c_idx}: {p_txt}")
+                    total_prompt_tok += p_stats.prompt_tokens
+                    total_comp_tok += p_stats.completion_tokens
+                    total_cached_tok += p_stats.cached_tokens
+
+                combined_notes = "\n\n".join(partials)
+                summary_text, f_stats = await self._run_batch_chat_turn(
+                    model_name=model_id,
+                    messages=[
+                        {"role": "system", "content": sys_prompt},
+                        {
+                            "role": "user",
+                            "content": f"{instruction}\n\nCombine these section summaries for '{filename}' into one coherent summary:\n\n{combined_notes[:12000]}",
+                        },
+                    ],
+                    enable_thinking=enable_thinking,
+                    max_tokens=max_tokens or 1024,
+                )
+                total_prompt_tok += f_stats.prompt_tokens
+                total_comp_tok += f_stats.completion_tokens
+                total_cached_tok += f_stats.cached_tokens
+                usage_out = {
+                    "prompt_tokens": total_prompt_tok,
+                    "completion_tokens": total_comp_tok,
+                    "total_tokens": total_prompt_tok + total_comp_tok,
+                    "prompt_tokens_details": {"cached_tokens": total_cached_tok},
+                }
+
+            self.batch_manager.complete_item(
+                batch_id,
+                item_id,
+                raw_text=summary_text,
+                parsed={"summary": summary_text, "chunks": len(chunks)},
+                usage=usage_out,
+            )
+            return
+
+        # Default: "custom" preset (works on images, docs, or plain text)
+        is_image = mime_type.startswith("image/") or Path(filename).suffix.lower() in (
+            ".jpg",
+            ".jpeg",
+            ".png",
+            ".webp",
+            ".gif",
+        )
+        sys_prompt = f"Respond accurately in language '{lang}'."
+        if schema_fields:
+            fields_desc = ", ".join(f'"{f}"' for f in schema_fields)
+            sys_prompt += (
+                f" Return ONLY a valid JSON object with keys: {fields_desc}. "
+                "Do not wrap in markdown fences."
+            )
+        instruction = custom_prompt or "Process this input."
+        if is_image:
+            text, stats = await self._run_batch_chat_turn(
+                model_name=model_id,
+                messages=[
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": f"<image>\n{instruction}"},
+                ],
+                enable_thinking=enable_thinking,
+                max_tokens=max_tokens or 1024,
+                raw_images=[raw_bytes],
+            )
+        else:
+            doc_text = await asyncio.to_thread(
+                extract_document_text_from_bytes,
+                raw_bytes,
+                filename=filename,
+                mime_type=mime_type,
+            )
+            text, stats = await self._run_batch_chat_turn(
+                model_name=model_id,
+                messages=[
+                    {"role": "system", "content": sys_prompt},
+                    {
+                        "role": "user",
+                        "content": f"{instruction}\n\nInput ({filename}):\n{doc_text[:12000]}",
+                    },
+                ],
+                enable_thinking=enable_thinking,
+                max_tokens=max_tokens or 1024,
+            )
+        parsed_custom = (
+            parse_json_fields_lenient(text, expected_fields=schema_fields)
+            if schema_fields
+            else {"text": text}
+        )
+        self.batch_manager.complete_item(
+            batch_id,
+            item_id,
+            raw_text=text,
+            parsed=parsed_custom,
+            usage=_usage_payload(stats),
+        )
+
+    async def _execute_batch_reduce(self, batch_id: str) -> None:
+        assert self.batch_manager is not None
+        batch = self.batch_manager.get_batch(batch_id, include_results=True)
+        reduce_prompt = str(batch.get("reduce_prompt") or "").strip()
+        if not reduce_prompt:
+            self.batch_manager.complete_reduce(batch_id, raw_text="")
+            return
+        model_id = str(batch.get("model") or self.active_model_name)
+        lang = str(batch.get("language") or "en")
+        enable_thinking = bool(batch.get("enable_thinking", False))
+        max_tokens = batch.get("max_tokens") or 1536
+
+        sections: list[str] = []
+        for it in batch.get("items") or []:
+            if it.get("status") != "completed":
+                continue
+            res = it.get("result") or {}
+            fname = it.get("filename") or it.get("item_id")
+            raw = str(res.get("raw_text") or "").strip()
+            if raw:
+                sections.append(f"### {fname}\n{raw}")
+        if not sections:
+            self.batch_manager.complete_reduce(
+                batch_id, raw_text="No completed items to synthesize."
+            )
+            return
+
+        joined = "\n\n".join(sections)[:24000]
+        text, stats = await self._run_batch_chat_turn(
+            model_name=model_id,
+            messages=[
+                {
+                    "role": "system",
+                    "content": f"You synthesize batch outputs accurately in language '{lang}'.",
+                },
+                {
+                    "role": "user",
+                    "content": f"{reduce_prompt}\n\nItem outputs:\n\n{joined}",
+                },
+            ],
+            enable_thinking=enable_thinking,
+            max_tokens=max_tokens,
+        )
+        self.batch_manager.complete_reduce(
+            batch_id, raw_text=text, usage=_usage_payload(stats)
+        )
+
     def get_stats_snapshot(self) -> dict[str, Any]:
         now = time.perf_counter()
         with self._stats_lock:
@@ -854,6 +1870,9 @@ class RKLLMServerEngine:
         if self.vision_encoder is not None and not self._external_vision:
             self.vision_encoder.stop()
             self.vision_encoder = None
+        if self.audio_encoder is not None and not self._external_audio:
+            self.audio_encoder.release()
+            self.audio_encoder = None
         if self.model is not None and not self._external_model:
             self.model.release()
             self.model = None
@@ -881,15 +1900,18 @@ class RKLLMServerEngine:
 
         if self.model is None:
             resolved_path = self._resolve_profile_model_path(profile)
-            # On RK3588/RK3576, running RKNN vision encoder alongside RKLLM requires
+            # On RK3588/RK3576, running RKNN vision or audio encoders alongside RKLLM requires
             # base_domain_id=1 so RKNN and RKLLM do not share NPU domain 0.
-            will_have_vision = self.vision_encoder is not None or bool(
-                profile.vision_model_path
+            will_have_rknn = (
+                self.vision_encoder is not None
+                or bool(profile.vision_model_path)
+                or self.audio_encoder is not None
+                or bool(profile.audio_model_path)
             )
             effective_domain_id = (
                 profile.base_domain_id
                 if profile.base_domain_id is not None
-                else (1 if will_have_vision else 0)
+                else (1 if will_have_rknn else 0)
             )
             self.model = RKLLM(
                 resolved_path,
@@ -919,6 +1941,20 @@ class RKLLMServerEngine:
             )
         if self.vision_encoder is not None and not self._external_vision:
             self.vision_encoder.start()
+
+        if self.audio_encoder is None and profile.audio_model_path:
+            self.audio_encoder = RKNNAudioEncoder(
+                profile.audio_model_path,
+                core_num=profile.audio_core_num,
+                keep_loaded=profile.audio_keep_loaded,
+                rknn_lib=self._rknn_lib,
+            )
+        if (
+            self.audio_encoder is not None
+            and not self._external_audio
+            and profile.audio_keep_loaded
+        ):
+            self.audio_encoder.load()
 
         if self.chat_template in ("chatml", "gemma4"):
             # We render complete role-delimited prompts ourselves; disable
@@ -1317,13 +2353,14 @@ class RKLLMServerEngine:
         system_prompt: str = "",
         runtime_tools_json: str | None = None,
         raw_images: list[bytes] | None = None,
+        multimodal_audio: MultimodalAudioPayload | None = None,
         prompt_cache_key: str | None = None,
     ) -> tuple[asyncio.Queue[tuple[str, Any]], asyncio.Future[GenerationStats]]:
         assert self.model is not None
         model = self.model
         loop = asyncio.get_running_loop()
         event_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
-        multimodal_active = bool(raw_images)
+        multimodal_active = bool(raw_images) or (multimodal_audio is not None)
         checkpoint_params = None if multimodal_active else self._checkpoint_params()
         self._abort_requested = False
         self._stopped_by_seq = False
@@ -1496,6 +2533,7 @@ class RKLLMServerEngine:
                         str(temp_save_path) if temp_save_path is not None else None
                     ),
                     multimodal_image=multimodal_image,
+                    multimodal_audio=multimodal_audio,
                     callback=on_result,
                 )
             except Exception as exc:
@@ -2177,6 +3215,40 @@ class _ScopedCORSMiddleware:
         await self._app(scope, receive, send)
 
 
+def _parse_multipart_form(
+    body: bytes, content_type: str
+) -> tuple[dict[str, str], dict[str, tuple[str, str, bytes]], dict[str, list[str]]]:
+    """Parse multipart/form-data using Python stdlib without requiring python-multipart."""
+    raw_msg = (
+        f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1")
+        + body
+    )
+    msg = BytesParser(policy=email_default_policy).parsebytes(raw_msg)
+    if not msg.is_multipart():
+        raise ValueError("Request body is not valid multipart/form-data.")
+    fields: dict[str, str] = {}
+    multi_fields: dict[str, list[str]] = {}
+    files: dict[str, tuple[str, str, bytes]] = {}
+    for part in msg.iter_parts():
+        name = part.get_param("name", header="content-disposition")
+        if not name:
+            continue
+        filename = part.get_param("filename", header="content-disposition")
+        payload = part.get_payload(decode=True)
+        if payload is None:
+            payload = b""
+        if filename is not None:
+            ctype = part.get_content_type() or "application/octet-stream"
+            files[str(name)] = (str(filename), str(ctype), payload)
+        else:
+            charset = part.get_content_charset() or "utf-8"
+            val = payload.decode(charset, errors="replace")
+            key = str(name)
+            fields[key] = val
+            multi_fields.setdefault(key, []).append(val)
+    return fields, files, multi_fields
+
+
 def create_app(
     engine: RKLLMServerEngine,
     *,
@@ -2187,9 +3259,12 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         engine.start()
+        await engine.start_asr()
+        engine.start_batch_worker()
         try:
             yield
         finally:
+            await engine.shutdown_batches()
             await engine.shutdown_jobs()
             engine.stop()
 
@@ -2314,11 +3389,17 @@ def create_app(
             "status": "ok",
             "model": engine.active_model_name,
             "models": list(engine.model_profiles.keys()),
+            "models_info": engine.models_info(),
             "switching_to": engine.switching_to,
             "busy": engine.busy,
             "queued": engine.queued,
             "queue": engine.get_queue_snapshot(),
             "async_jobs": True,
+            "batches": (
+                engine.batch_manager.stats_summary()
+                if engine.batch_manager is not None
+                else None
+            ),
             "max_context_len": engine.config.max_context_len,
             "chat_template": engine.chat_template,
             "prefix_cache": engine.config.prefix_cache,
@@ -2338,6 +3419,11 @@ def create_app(
             ),
             "docs": docs_available,
             "vision": engine.has_vision,
+            "audio": engine.has_audio,
+            "asr": engine.has_asr,
+            "asr_backend": engine.effective_asr_backend_name,
+            "asr_model": engine.asr_model_name,
+            "asr_stream": engine.asr_stream_available,
             "stats": engine.get_stats_snapshot(),
         }
 
@@ -2347,20 +3433,39 @@ def create_app(
 
     @app.get("/v1/models", dependencies=[Depends(verify_auth)])
     async def list_models():
-        return {
-            "object": "list",
-            "data": [
+        data = [
+            {
+                "id": mid,
+                "object": "model",
+                "created": engine.config.created,
+                "owned_by": "rkllm",
+                "active": mid == engine.active_model_name,
+                "interactive": bool(prof.interactive),
+                "vision": bool(prof.vision_model_path),
+                "audio": bool(prof.audio_model_path),
+                "asr": bool(prof.audio_model_path) or is_qwen3_asr_model(mid),
+            }
+            for mid, prof in engine.model_profiles.items()
+        ]
+        if (
+            engine.effective_asr_backend_name == "parakeet"
+            and engine.parakeet_asr is not None
+            and not any(m["id"] == engine.parakeet_asr.model_label for m in data)
+        ):
+            data.append(
                 {
-                    "id": mid,
+                    "id": engine.parakeet_asr.model_label,
                     "object": "model",
                     "created": engine.config.created,
-                    "owned_by": "rkllm",
-                    "active": mid == engine.active_model_name,
-                    "vision": bool(prof.vision_model_path),
+                    "owned_by": "local",
+                    "active": True,
+                    "interactive": False,
+                    "vision": False,
+                    "audio": True,
+                    "asr": True,
                 }
-                for mid, prof in engine.model_profiles.items()
-            ],
-        }
+            )
+        return {"object": "list", "data": data}
 
     @app.post(
         "/v1/models/select",
@@ -2391,8 +3496,567 @@ def create_app(
             "created": engine.config.created,
             "owned_by": "rkllm",
             "active": model_id == engine.active_model_name,
+            "interactive": bool(prof.interactive),
             "vision": bool(prof.vision_model_path),
+            "audio": bool(prof.audio_model_path),
+            "asr": bool(prof.audio_model_path) or is_qwen3_asr_model(model_id),
         }
+
+    @app.post(
+        "/v1/audio/transcriptions",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def audio_transcriptions(request: Request):
+        ctype = (request.headers.get("content-type") or "").strip()
+        body = await request.body()
+        max_upload_bytes = max(1, int(engine.config.asr_max_upload_mb)) * 1024 * 1024
+        if len(body) > max_upload_bytes + (1024 * 1024):
+            return _openai_error(413, "Audio upload exceeds size limit.")
+        filename: str | None = None
+        raw_audio: bytes | None = None
+        model_id: str | None = None
+        language: str | None = None
+        prompt: str | None = None
+        response_format = "json"
+        timestamp_granularities: list[str] | None = None
+
+        if ctype.lower().startswith("multipart/form-data"):
+            try:
+                fields, files, multi_fields = _parse_multipart_form(body, ctype)
+            except Exception as exc:
+                return _openai_error(400, f"Invalid multipart upload: {exc}")
+            file_entry = files.get("file") or (
+                next(iter(files.values())) if files else None
+            )
+            if file_entry is None:
+                return _openai_error(400, "Missing 'file' field in multipart upload.")
+            filename, _fctype, raw_audio = file_entry
+            model_id = fields.get("model")
+            language = fields.get("language")
+            prompt = fields.get("prompt")
+            response_format = (fields.get("response_format") or "json").strip().lower()
+            grans = multi_fields.get("timestamp_granularities[]") or multi_fields.get(
+                "timestamp_granularities"
+            )
+            if grans:
+                timestamp_granularities = [
+                    g.strip().lower() for g in grans if g.strip()
+                ]
+        elif ctype.lower().startswith("application/json"):
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except Exception as exc:
+                return _openai_error(400, f"Invalid JSON body: {exc}")
+            if not isinstance(payload, dict):
+                return _openai_error(400, "JSON body must be an object.")
+            b64 = payload.get("audio_base64") or payload.get("data_base64")
+            if not isinstance(b64, str) or not b64.strip():
+                return _openai_error(400, "Missing 'audio_base64' field.")
+            try:
+                raw_audio = base64.b64decode(b64.strip(), validate=False)
+            except Exception as exc:
+                return _openai_error(400, f"Invalid base64 audio data: {exc}")
+            filename = payload.get("filename")
+            model_id = payload.get("model")
+            language = payload.get("language")
+            prompt = payload.get("prompt")
+            response_format = (
+                str(payload.get("response_format") or "json").strip().lower()
+            )
+            raw_grans = payload.get("timestamp_granularities")
+            if isinstance(raw_grans, list):
+                timestamp_granularities = [
+                    str(g).strip().lower() for g in raw_grans if str(g).strip()
+                ]
+        else:
+            raw_audio = body
+            filename = request.headers.get("x-filename") or "audio.wav"
+            model_id = request.query_params.get("model")
+            language = request.query_params.get("language")
+            prompt = request.query_params.get("prompt")
+            response_format = (
+                (request.query_params.get("response_format") or "json").strip().lower()
+            )
+            q_grans = request.query_params.getlist(
+                "timestamp_granularities[]"
+            ) or request.query_params.getlist("timestamp_granularities")
+            if q_grans:
+                timestamp_granularities = [
+                    g.strip().lower() for g in q_grans if g.strip()
+                ]
+
+        if response_format not in {"json", "text", "verbose_json", "srt", "vtt"}:
+            return _openai_error(400, f"Unsupported response_format: {response_format}")
+        if not raw_audio:
+            return _openai_error(400, "Audio payload is empty.")
+        if len(raw_audio) > max_upload_bytes:
+            return _openai_error(413, "Audio file exceeds size limit.")
+
+        try:
+            result = await engine.transcribe_audio(
+                raw_audio,
+                filename=filename,
+                model=model_id,
+                language=language,
+                prompt=prompt,
+            )
+        except AudioError as exc:
+            return _openai_error(exc.status_code, exc.message)
+        except Exception as exc:
+            logger.exception("Audio transcription failed")
+            return _openai_error(500, f"Audio transcription failed: {exc}")
+
+        if response_format == "text":
+            return PlainTextResponse(result.text)
+        if response_format == "srt":
+            return PlainTextResponse(
+                result.to_srt(), media_type="text/plain; charset=utf-8"
+            )
+        if response_format == "vtt":
+            return PlainTextResponse(
+                result.to_vtt(), media_type="text/vtt; charset=utf-8"
+            )
+        if response_format == "verbose_json":
+            return JSONResponse(
+                result.to_openai_verbose_json(
+                    timestamp_granularities=timestamp_granularities
+                )
+            )
+        return JSONResponse(result.to_openai_json())
+
+    @app.websocket("/v1/audio/stream")
+    async def audio_stream_ws(websocket: WebSocket):
+        """Near-real-time VAD-gated streaming transcription (asr-parakeet-api.md Section 7).
+
+        Client sends binary 16 kHz mono pcm_s16le frames and optional JSON {"type": "eof"} to flush.
+        Server emits JSON {"type": "final", "start": ..., "end": ..., "text": ..., "words": [...]} frames.
+        """
+        sec_fetch_site = (websocket.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch_site in ("cross-site", "same-site"):
+            await websocket.close(code=1008, reason="Cross-origin WebSocket forbidden")
+            return
+        origin = (websocket.headers.get("origin") or "").strip()
+        if origin:
+            if origin.lower() == "null":
+                await websocket.close(
+                    code=1008, reason="Null-origin WebSocket forbidden"
+                )
+                return
+            parsed_origin = urlparse(origin)
+            origin_host = _normalize_netloc(parsed_origin.netloc, parsed_origin.scheme)
+            allowed_hosts: set[str] = set()
+            for hdr in ("host", "x-forwarded-host"):
+                raw = (websocket.headers.get(hdr) or "").strip()
+                if raw:
+                    first = raw.split(",", 1)[0].strip()
+                    allowed_hosts.add(_normalize_netloc(first, parsed_origin.scheme))
+                    allowed_hosts.add(first.lower())
+            if not origin_host or origin_host not in allowed_hosts:
+                await websocket.close(
+                    code=1008, reason="Cross-origin WebSocket forbidden"
+                )
+                return
+
+        expected_key = engine.config.api_key
+        if expected_key:
+            auth_hdr = (websocket.headers.get("authorization") or "").strip()
+            token = (
+                auth_hdr[len("Bearer ") :].strip()
+                if auth_hdr.startswith("Bearer ")
+                else (websocket.query_params.get("api_key") or "").strip()
+            )
+            if not token or not hmac.compare_digest(token, expected_key):
+                await websocket.close(code=1008, reason="Unauthorized")
+                return
+
+        if (
+            engine.effective_asr_backend_name != "parakeet"
+            or engine.parakeet_asr is None
+            or not engine.parakeet_asr.has_vad
+        ):
+            await websocket.close(
+                code=1013,
+                reason="Streaming ASR requires Parakeet TDT + Silero VAD",
+            )
+            return
+
+        await websocket.accept()
+        parakeet = engine.parakeet_asr
+        try:
+            min_sil = float(websocket.query_params.get("min_silence_duration") or 0.35)
+            min_sil = max(0.1, min(3.0, min_sil))
+        except ValueError:
+            min_sil = 0.35
+
+        try:
+            vad = await asyncio.to_thread(
+                parakeet.create_vad,
+                min_silence_duration=min_sil,
+                buffer_size_in_seconds=120.0,
+            )
+        except Exception as exc:
+            await websocket.send_json({"type": "error", "message": str(exc)})
+            await websocket.close(code=1011)
+            return
+
+        seg_id = 0
+
+        async def _drain_vad() -> None:
+            nonlocal seg_id
+            while not vad.empty():
+                seg_obj = vad.front
+                seg_samples = np.asarray(seg_obj.samples, dtype=np.float32)
+                offset_sec = float(seg_obj.start) / float(DEFAULT_ASR_SAMPLE_RATE)
+                vad.pop()
+                async with engine._get_asr_semaphore():
+                    decoded = await asyncio.to_thread(
+                        parakeet.decode_slice, seg_samples, offset_sec, seg_id
+                    )
+                if decoded is not None:
+                    seg_id += 1
+                    await websocket.send_json(
+                        {
+                            "type": "final",
+                            "id": decoded.id,
+                            "start": decoded.start,
+                            "end": decoded.end,
+                            "text": decoded.text,
+                            "words": [w.to_openai_dict() for w in decoded.words],
+                        }
+                    )
+
+        try:
+            while True:
+                msg = await websocket.receive()
+                if msg.get("type") == "websocket.disconnect":
+                    break
+                raw_bytes = msg.get("bytes")
+                if raw_bytes:
+                    usable = (len(raw_bytes) // 2) * 2
+                    if usable > 0:
+                        chunk = (
+                            np.frombuffer(raw_bytes[:usable], dtype="<i2").astype(
+                                np.float32
+                            )
+                            / 32768.0
+                        )
+                        vad.accept_waveform(chunk)
+                        await _drain_vad()
+                    continue
+                txt = msg.get("text")
+                if txt:
+                    try:
+                        ctrl = json.loads(txt)
+                    except Exception:
+                        ctrl = {}
+                    if isinstance(ctrl, dict) and ctrl.get("type") == "eof":
+                        vad.flush()
+                        await _drain_vad()
+                        await websocket.send_json({"type": "done"})
+                        break
+        except WebSocketDisconnect:
+            pass
+        except Exception as exc:
+            logger.exception("WebSocket /v1/audio/stream error")
+            try:
+                await websocket.send_json({"type": "error", "message": str(exc)})
+            except Exception:
+                pass
+        finally:
+            try:
+                await websocket.close()
+            except Exception:
+                pass
+
+    # --- Server-side NVMe-backed batch queue endpoints ---
+
+    def _require_batch_manager() -> BatchQueueManager:
+        if engine.batch_manager is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Batch queue is disabled on this server.",
+            )
+        return engine.batch_manager
+
+    @app.post(
+        "/v1/batches",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def create_batch_route(req: CreateBatchRequest):
+        mgr = _require_batch_manager()
+        target_model = (req.model or "").strip() or engine.active_model_name
+        if target_model not in engine.model_profiles:
+            return _openai_error(
+                404,
+                f"Model '{target_model}' not found. Available: {', '.join(engine.model_profiles.keys())}",
+            )
+        try:
+            manifest = mgr.create_batch(
+                preset=req.preset,
+                model=target_model,
+                asr_model=req.asr_model,
+                title=req.title,
+                language=req.language,
+                prompt=req.prompt,
+                schema_fields=req.schema_fields,
+                reduce_prompt=req.reduce_prompt,
+                enable_thinking=req.enable_thinking,
+                max_tokens=req.max_tokens,
+                ttl_hours=req.ttl_hours,
+                delete_inputs_on_complete=req.delete_inputs_on_complete,
+            )
+        except BatchError as exc:
+            return _openai_error(exc.status_code, exc.message)
+        return JSONResponse(status_code=201, content=manifest)
+
+    @app.get(
+        "/v1/batches",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def list_batches_route():
+        mgr = _require_batch_manager()
+        return {
+            "object": "list",
+            "summary": mgr.stats_summary(),
+            "data": mgr.list_batches(),
+        }
+
+    @app.get(
+        "/v1/batches/{batch_id}",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def get_batch_route(batch_id: str, include_results: bool = True):
+        mgr = _require_batch_manager()
+        try:
+            return mgr.get_batch(batch_id, include_results=include_results)
+        except BatchError as exc:
+            return _openai_error(exc.status_code, exc.message)
+
+    @app.post(
+        "/v1/batches/{batch_id}/items",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def add_batch_item_route(batch_id: str, request: Request):
+        mgr = _require_batch_manager()
+        ctype = (request.headers.get("content-type") or "").strip()
+        body = await request.body()
+        filename: str | None = None
+        mime_type: str | None = None
+        raw_bytes: bytes | None = None
+        text_val: str | None = None
+        source_url: str | None = None
+        client_item_id: str | None = None
+
+        if ctype.lower().startswith("multipart/form-data"):
+            try:
+                fields, files, _multi = _parse_multipart_form(body, ctype)
+            except Exception as exc:
+                return _openai_error(400, f"Invalid multipart upload: {exc}")
+            file_entry = files.get("file") or (
+                next(iter(files.values())) if files else None
+            )
+            if file_entry is not None:
+                filename, mime_type, raw_bytes = file_entry
+            if fields.get("filename"):
+                filename = fields["filename"]
+            if fields.get("mime_type"):
+                mime_type = fields["mime_type"]
+            text_val = fields.get("text")
+            source_url = fields.get("url")
+            client_item_id = fields.get("client_item_id")
+        elif ctype.lower().startswith("application/json"):
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except Exception as exc:
+                return _openai_error(400, f"Invalid JSON body: {exc}")
+            if not isinstance(payload, dict):
+                return _openai_error(400, "JSON body must be an object.")
+            filename = payload.get("filename")
+            mime_type = payload.get("mime_type")
+            client_item_id = payload.get("client_item_id")
+            source_url = payload.get("url")
+            text_val = payload.get("text")
+            if isinstance(payload.get("data_base64"), str):
+                try:
+                    raw_bytes = base64.b64decode(payload["data_base64"], validate=False)
+                except Exception as exc:
+                    return _openai_error(400, f"Invalid base64 data: {exc}")
+        else:
+            raw_bytes = body
+            filename = request.headers.get("x-filename")
+            mime_type = ctype or "application/octet-stream"
+            client_item_id = request.headers.get("x-client-item-id")
+
+        try:
+            meta = mgr.add_item(
+                batch_id,
+                filename=filename,
+                raw_bytes=raw_bytes,
+                text=text_val,
+                source_url=source_url,
+                mime_type=mime_type,
+                client_item_id=client_item_id,
+            )
+        except BatchError as exc:
+            return _openai_error(exc.status_code, exc.message)
+        return JSONResponse(status_code=201, content=meta)
+
+    @app.post(
+        "/v1/batches/{batch_id}/start",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def start_batch_route(batch_id: str):
+        mgr = _require_batch_manager()
+        try:
+            return mgr.start_batch(batch_id)
+        except BatchError as exc:
+            return _openai_error(exc.status_code, exc.message)
+
+    @app.post(
+        "/v1/batches/{batch_id}/pause",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def pause_batch_route(batch_id: str):
+        mgr = _require_batch_manager()
+        try:
+            return mgr.pause_batch(batch_id)
+        except BatchError as exc:
+            return _openai_error(exc.status_code, exc.message)
+
+    @app.post(
+        "/v1/batches/{batch_id}/resume",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def resume_batch_route(batch_id: str):
+        mgr = _require_batch_manager()
+        try:
+            return mgr.resume_batch(batch_id)
+        except BatchError as exc:
+            return _openai_error(exc.status_code, exc.message)
+
+    @app.post(
+        "/v1/batches/{batch_id}/cancel",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def cancel_batch_route(batch_id: str):
+        mgr = _require_batch_manager()
+        try:
+            manifest = mgr.cancel_batch(batch_id)
+        except BatchError as exc:
+            return _openai_error(exc.status_code, exc.message)
+        if engine._active_batch_id == batch_id:
+            engine.abort_current()
+        return manifest
+
+    @app.post(
+        "/v1/batches/{batch_id}/retry-failed",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def retry_failed_batch_route(batch_id: str):
+        mgr = _require_batch_manager()
+        try:
+            return mgr.retry_failed(batch_id)
+        except BatchError as exc:
+            return _openai_error(exc.status_code, exc.message)
+
+    @app.get(
+        "/v1/batches/{batch_id}/items/{item_id}/input",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def get_batch_item_input_route(batch_id: str, item_id: str):
+        mgr = _require_batch_manager()
+        try:
+            in_path, meta = mgr.get_item_input_path(batch_id, item_id)
+        except BatchError as exc:
+            return _openai_error(exc.status_code, exc.message)
+        media_type = str(meta.get("mime_type") or "application/octet-stream")
+        return FileResponse(
+            in_path,
+            media_type=media_type,
+            headers={"Cache-Control": "private, max-age=3600"},
+        )
+
+    @app.get(
+        "/v1/batches/{batch_id}/export",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def export_batch_route(batch_id: str, format: str = "json"):
+        mgr = _require_batch_manager()
+        try:
+            content, media_type, fname = mgr.export_batch(batch_id, format)
+        except BatchError as exc:
+            return _openai_error(exc.status_code, exc.message)
+        return Response(
+            content=content,
+            media_type=media_type,
+            headers={
+                "Content-Disposition": f'attachment; filename="{fname}"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.get(
+        "/v1/batches/{batch_id}/events",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def stream_batch_events_route(batch_id: str, request: Request):
+        mgr = _require_batch_manager()
+        try:
+            initial = mgr.get_batch(batch_id, include_results=True)
+        except BatchError as exc:
+            return _openai_error(exc.status_code, exc.message)
+
+        sub_q = mgr.subscribe(batch_id)
+
+        async def event_gen() -> AsyncIterator[str]:
+            try:
+                yield _sse_line({"type": "snapshot", "batch": initial})
+                if initial.get("status") in ("completed", "failed", "cancelled"):
+                    yield "data: [DONE]\n\n"
+                    return
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        ev = await asyncio.wait_for(sub_q.get(), timeout=10.0)
+                    except TimeoutError:
+                        yield ": keepalive\n\n"
+                        continue
+                    yield _sse_line(ev)
+                    ev_type = ev.get("type")
+                    if ev_type in ("batch_finished", "batch_deleted") or (
+                        ev_type == "batch_status"
+                        and (ev.get("batch") or {}).get("status")
+                        in ("completed", "failed", "cancelled")
+                    ):
+                        yield "data: [DONE]\n\n"
+                        return
+            finally:
+                mgr.unsubscribe(batch_id, sub_q)
+
+        return StreamingResponse(
+            event_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.delete(
+        "/v1/batches/{batch_id}",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def delete_batch_route(batch_id: str):
+        mgr = _require_batch_manager()
+        if engine._active_batch_id == batch_id:
+            engine.abort_current()
+        try:
+            mgr.delete_batch(batch_id)
+        except BatchError as exc:
+            return _openai_error(exc.status_code, exc.message)
+        return {"status": "deleted", "batch_id": batch_id}
 
     @app.post("/v1/kv_cache/clear", dependencies=[Depends(verify_auth)])
     async def clear_kv_cache(keep_system_prompt: bool = False):

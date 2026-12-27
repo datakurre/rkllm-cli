@@ -695,6 +695,119 @@ def serve(
             help="Maximum number of concurrent queued/active async chat jobs.",
         ),
     ] = 16,
+    batches_dir: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_BATCHES_DIR",
+            help="NVMe/disk directory for offline server-side batch queues (defaults to ~/.cache/rkllm/batches).",
+        ),
+    ] = None,
+    batches_max_gb: Annotated[
+        float,
+        typer.Option(
+            envvar="RKLLM_BATCHES_MAX_GB",
+            help="Maximum disk quota in GiB for server-side batch queues (default 128; e.g. 512 on NVMe).",
+        ),
+    ] = 128.0,
+    batches_ttl_hours: Annotated[
+        float,
+        typer.Option(
+            envvar="RKLLM_BATCHES_TTL_HOURS",
+            help="Auto-cleanup retention TTL in hours for completed/failed/cancelled batches (default 72h).",
+        ),
+    ] = 72.0,
+    batches_upload_ttl_hours: Annotated[
+        float,
+        typer.Option(
+            help="Auto-cleanup TTL in hours for abandoned uploading batches (default 2h).",
+        ),
+    ] = 2.0,
+    audio_model: Annotated[
+        str | None,
+        typer.Option(
+            help="Optional RKNN audio encoder .rknn path for native RKLLM multimodal ASR (e.g. Gemma 4 / Qwen3-ASR).",
+        ),
+    ] = None,
+    audio_core_num: Annotated[
+        int,
+        typer.Option(
+            help="Number of RKNN NPU cores for the audio encoder (1, 2, or 3)."
+        ),
+    ] = 3,
+    audio_keep_loaded: Annotated[
+        bool,
+        typer.Option(
+            "--audio-keep-loaded/--no-audio-keep-loaded",
+            help="Keep RKNN audio encoder loaded in RAM (use --no-audio-keep-loaded to load on demand).",
+        ),
+    ] = True,
+    asr_backend: Annotated[
+        str,
+        typer.Option(
+            envvar="RKLLM_ASR_BACKEND",
+            help="ASR transcription backend: auto, parakeet, rkllm, command, or none.",
+        ),
+    ] = "auto",
+    asr_model_dir: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_ASR_MODEL_DIR",
+            help="Path to Parakeet TDT 0.6B v3 sherpa-onnx model directory (encoder.int8.onnx, decoder.int8.onnx, joiner.int8.onnx, tokens.txt).",
+        ),
+    ] = None,
+    asr_vad_model: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_ASR_VAD_MODEL",
+            help="Path to silero_vad.onnx for long-audio VAD chunking and /v1/audio/stream (auto-detected next to --asr-model-dir if omitted).",
+        ),
+    ] = None,
+    asr_num_threads: Annotated[
+        int,
+        typer.Option(
+            envvar="RKLLM_ASR_NUM_THREADS",
+            help="CPU thread count for Parakeet sherpa-onnx recognizer (4 recommended on RK3588 Cortex-A76 cores).",
+        ),
+    ] = 4,
+    asr_max_concurrent: Annotated[
+        int,
+        typer.Option(
+            envvar="RKLLM_ASR_MAX_CONCURRENT",
+            help="Maximum concurrent Parakeet CPU decode operations (1 recommended).",
+        ),
+    ] = 1,
+    asr_max_upload_mb: Annotated[
+        int,
+        typer.Option(
+            envvar="RKLLM_ASR_MAX_UPLOAD_MB",
+            help="Maximum upload size in MiB for /v1/audio/transcriptions.",
+        ),
+    ] = 50,
+    asr_max_duration_sec: Annotated[
+        float,
+        typer.Option(
+            envvar="RKLLM_ASR_MAX_DURATION_SEC",
+            help="Maximum audio duration in seconds accepted for transcription.",
+        ),
+    ] = 1800.0,
+    asr_command: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_ASR_COMMAND",
+            help="External ASR CLI template (e.g. 'whisper-cli -m /models/ggml-base.bin -f {input_wav} -l {language} -nt').",
+        ),
+    ] = None,
+    asr_model: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_ASR_MODEL",
+            help="Preferred RKLLM audio model ID (or label for external ASR backend).",
+        ),
+    ] = None,
+    asr_timeout_seconds: Annotated[
+        int,
+        typer.Option(help="Timeout in seconds for external ASR commands."),
+    ] = 600,
     offline: Annotated[
         bool,
         typer.Option(
@@ -913,6 +1026,84 @@ def serve(
             if (_from_cli("max_queued_jobs") or file_cfg.max_queued_jobs is None)
             else file_cfg.max_queued_jobs
         )
+        eff_batches_dir = (
+            batches_dir
+            if (_from_cli("batches_dir") or file_cfg.batches_dir is None)
+            else file_cfg.batches_dir
+        )
+        eff_batches_max_gb = (
+            batches_max_gb
+            if (_from_cli("batches_max_gb") or file_cfg.batches_max_gb is None)
+            else file_cfg.batches_max_gb
+        )
+        eff_batches_ttl_hours = (
+            batches_ttl_hours
+            if (_from_cli("batches_ttl_hours") or file_cfg.batches_ttl_hours is None)
+            else file_cfg.batches_ttl_hours
+        )
+        eff_batches_upload_ttl_hours = (
+            batches_upload_ttl_hours
+            if (
+                _from_cli("batches_upload_ttl_hours")
+                or file_cfg.batches_upload_ttl_hours is None
+            )
+            else file_cfg.batches_upload_ttl_hours
+        )
+        eff_asr_backend = (
+            asr_backend
+            if (_from_cli("asr_backend") or file_cfg.asr_backend is None)
+            else file_cfg.asr_backend
+        )
+        eff_asr_model_dir = (
+            asr_model_dir
+            if (_from_cli("asr_model_dir") or file_cfg.asr_model_dir is None)
+            else file_cfg.asr_model_dir
+        )
+        eff_asr_vad_model = (
+            asr_vad_model
+            if (_from_cli("asr_vad_model") or file_cfg.asr_vad_model is None)
+            else file_cfg.asr_vad_model
+        )
+        eff_asr_num_threads = (
+            asr_num_threads
+            if (_from_cli("asr_num_threads") or file_cfg.asr_num_threads is None)
+            else file_cfg.asr_num_threads
+        )
+        eff_asr_max_concurrent = (
+            asr_max_concurrent
+            if (_from_cli("asr_max_concurrent") or file_cfg.asr_max_concurrent is None)
+            else file_cfg.asr_max_concurrent
+        )
+        eff_asr_max_upload_mb = (
+            asr_max_upload_mb
+            if (_from_cli("asr_max_upload_mb") or file_cfg.asr_max_upload_mb is None)
+            else file_cfg.asr_max_upload_mb
+        )
+        eff_asr_max_duration_sec = (
+            asr_max_duration_sec
+            if (
+                _from_cli("asr_max_duration_sec")
+                or file_cfg.asr_max_duration_sec is None
+            )
+            else file_cfg.asr_max_duration_sec
+        )
+        eff_asr_command = (
+            asr_command
+            if (_from_cli("asr_command") or file_cfg.asr_command is None)
+            else file_cfg.asr_command
+        )
+        eff_asr_model = (
+            asr_model
+            if (_from_cli("asr_model") or file_cfg.asr_model is None)
+            else file_cfg.asr_model
+        )
+        eff_asr_timeout_seconds = (
+            asr_timeout_seconds
+            if (
+                _from_cli("asr_timeout_seconds") or file_cfg.asr_timeout_seconds is None
+            )
+            else file_cfg.asr_timeout_seconds
+        )
         eff_offline = (
             offline
             if (_from_cli("offline") or file_cfg.offline is None)
@@ -990,10 +1181,27 @@ def serve(
             vision_model_path=selected_profile.vision_model_path,
             vision_core_num=selected_profile.vision_core_num,
             vision_keep_loaded=selected_profile.vision_keep_loaded,
+            audio_model_path=selected_profile.audio_model_path,
+            audio_core_num=selected_profile.audio_core_num,
+            audio_keep_loaded=selected_profile.audio_keep_loaded,
+            interactive=selected_profile.interactive,
             base_domain_id=selected_profile.base_domain_id,
             image_start=selected_profile.image_start,
             image_end=selected_profile.image_end,
             image_content=selected_profile.image_content,
+            audio_start=selected_profile.audio_start,
+            audio_end=selected_profile.audio_end,
+            audio_content=selected_profile.audio_content,
+            asr_backend=eff_asr_backend,
+            asr_model_dir=eff_asr_model_dir,
+            asr_vad_model=eff_asr_vad_model,
+            asr_num_threads=eff_asr_num_threads,
+            asr_max_concurrent=eff_asr_max_concurrent,
+            asr_max_upload_mb=eff_asr_max_upload_mb,
+            asr_max_duration_sec=eff_asr_max_duration_sec,
+            asr_command=eff_asr_command,
+            asr_model=eff_asr_model,
+            asr_timeout_seconds=eff_asr_timeout_seconds,
             api_key=eff_api_key,
             webui_dir=eff_webui_dir if eff_webui else None,
             webui_title=eff_webui_title,
@@ -1006,6 +1214,10 @@ def serve(
             jobs_max_count=eff_jobs_max_count,
             jobs_ttl_seconds=eff_jobs_ttl_seconds,
             max_queued_jobs=eff_max_queued_jobs,
+            batches_dir=eff_batches_dir,
+            batches_max_gb=eff_batches_max_gb,
+            batches_ttl_hours=eff_batches_ttl_hours,
+            batches_upload_ttl_hours=eff_batches_upload_ttl_hours,
             offline=eff_offline,
             show_perf=eff_perf,
             trace_file=eff_trace_file,
@@ -1074,6 +1286,19 @@ def serve(
             vision_model_path=selected_profile.vision_model_path,
             vision_core_num=vision_core_num,
             vision_keep_loaded=vision_keep_loaded,
+            audio_model_path=audio_model,
+            audio_core_num=audio_core_num,
+            audio_keep_loaded=audio_keep_loaded,
+            asr_backend=asr_backend,
+            asr_model_dir=asr_model_dir,
+            asr_vad_model=asr_vad_model,
+            asr_num_threads=asr_num_threads,
+            asr_max_concurrent=asr_max_concurrent,
+            asr_max_upload_mb=asr_max_upload_mb,
+            asr_max_duration_sec=asr_max_duration_sec,
+            asr_command=asr_command,
+            asr_model=asr_model,
+            asr_timeout_seconds=asr_timeout_seconds,
             image_start=image_start,
             image_end=image_end,
             image_content=image_content,
@@ -1089,6 +1314,10 @@ def serve(
             jobs_max_count=jobs_max_count,
             jobs_ttl_seconds=jobs_ttl_seconds,
             max_queued_jobs=max_queued_jobs,
+            batches_dir=batches_dir,
+            batches_max_gb=batches_max_gb,
+            batches_ttl_hours=batches_ttl_hours,
+            batches_upload_ttl_hours=batches_upload_ttl_hours,
             offline=offline,
             show_perf=perf,
             trace_file=trace_file,
@@ -1163,6 +1392,19 @@ def serve(
         vision_model_path=vision_model,
         vision_core_num=vision_core_num,
         vision_keep_loaded=vision_keep_loaded,
+        audio_model_path=audio_model,
+        audio_core_num=audio_core_num,
+        audio_keep_loaded=audio_keep_loaded,
+        asr_backend=asr_backend,
+        asr_model_dir=asr_model_dir,
+        asr_vad_model=asr_vad_model,
+        asr_num_threads=asr_num_threads,
+        asr_max_concurrent=asr_max_concurrent,
+        asr_max_upload_mb=asr_max_upload_mb,
+        asr_max_duration_sec=asr_max_duration_sec,
+        asr_command=asr_command,
+        asr_model=asr_model,
+        asr_timeout_seconds=asr_timeout_seconds,
         image_start=image_start,
         image_end=image_end,
         image_content=image_content,
@@ -1178,6 +1420,10 @@ def serve(
         jobs_max_count=jobs_max_count,
         jobs_ttl_seconds=jobs_ttl_seconds,
         max_queued_jobs=max_queued_jobs,
+        batches_dir=batches_dir,
+        batches_max_gb=batches_max_gb,
+        batches_ttl_hours=batches_ttl_hours,
+        batches_upload_ttl_hours=batches_upload_ttl_hours,
         offline=offline,
         show_perf=perf,
         trace_file=trace_file,

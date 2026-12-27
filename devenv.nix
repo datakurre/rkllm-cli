@@ -11,12 +11,18 @@
   packages = [
     config.languages.python.uv.package
     config.outputs.python.virtualenv
+    pkgs.ffmpeg-headless
+    pkgs.poppler-utils
+    pkgs.exiftool
     (pkgs.buildFHSEnv {
       name = "rkllm-dev-shell";
       targetPkgs = pkgs: [
         config.outputs.airockchip.librknnrt
         config.outputs.airockchip.librkllmrt
         config.outputs.python.virtualenv
+        pkgs.ffmpeg-headless
+        pkgs.poppler-utils
+        pkgs.exiftool
       ];
       multiArch = true;
       runScript = "bash";
@@ -29,6 +35,9 @@
       config.outputs.airockchip.librknnrt
       config.outputs.airockchip.librkllmrt
       config.outputs.python.virtualenv
+      pkgs.ffmpeg-headless
+      pkgs.poppler-utils
+      pkgs.exiftool
     ];
     multiArch = true;
     runScript = "rkllm";

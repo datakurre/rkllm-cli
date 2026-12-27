@@ -170,10 +170,17 @@ class ModelProfile:
     vision_model_path: str | None = None
     vision_core_num: int = 3
     vision_keep_loaded: bool = True
+    audio_model_path: str | None = None
+    audio_core_num: int = 3
+    audio_keep_loaded: bool = True
+    interactive: bool = True
     base_domain_id: int | None = None
     image_start: str | None = None
     image_end: str | None = None
     image_content: str | None = None
+    audio_start: str | None = None
+    audio_end: str | None = None
+    audio_content: str | None = None
 
 
 @dataclass
@@ -200,6 +207,20 @@ class ServeFileConfig:
     jobs_max_count: int | None = None
     jobs_ttl_seconds: int | None = None
     max_queued_jobs: int | None = None
+    batches_dir: str | None = None
+    batches_max_gb: float | None = None
+    batches_ttl_hours: float | None = None
+    batches_upload_ttl_hours: float | None = None
+    asr_backend: str | None = None
+    asr_model_dir: str | None = None
+    asr_vad_model: str | None = None
+    asr_num_threads: int | None = None
+    asr_max_concurrent: int | None = None
+    asr_max_upload_mb: int | None = None
+    asr_max_duration_sec: float | None = None
+    asr_command: str | None = None
+    asr_model: str | None = None
+    asr_timeout_seconds: int | None = None
     offline: bool | None = None
     tls_cert: str | None = None
     tls_key: str | None = None
@@ -271,6 +292,7 @@ def _parse_model_profile(
     lora_raw = _pick(entry, defaults, "lora_model_path", "lora_model")
     prompt_cache_raw = _pick(entry, defaults, "prompt_cache_path", "prompt_cache")
     vision_raw = _pick(entry, defaults, "vision_model", "vision_model_path")
+    audio_raw = _pick(entry, defaults, "audio_model", "audio_model_path")
 
     thinking_top_k_raw = _pick(entry, defaults, "thinking_top_k")
     thinking_top_p_raw = _pick(entry, defaults, "thinking_top_p")
@@ -338,10 +360,21 @@ def _parse_model_profile(
         vision_keep_loaded=bool(
             _pick(entry, defaults, "vision_keep_loaded", fallback=True)
         ),
+        audio_model_path=_resolve_path_value(audio_raw, base_dir),
+        audio_core_num=int(_pick(entry, defaults, "audio_core_num", fallback=3)),
+        audio_keep_loaded=bool(
+            _pick(entry, defaults, "audio_keep_loaded", fallback=True)
+        ),
+        interactive=bool(
+            _pick(entry, defaults, "interactive", "interactive_chat", fallback=True)
+        ),
         base_domain_id=base_domain_id,
         image_start=_pick(entry, defaults, "image_start"),
         image_end=_pick(entry, defaults, "image_end"),
         image_content=_pick(entry, defaults, "image_content"),
+        audio_start=_pick(entry, defaults, "audio_start"),
+        audio_end=_pick(entry, defaults, "audio_end"),
+        audio_content=_pick(entry, defaults, "audio_content"),
     )
 
 
@@ -482,6 +515,66 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
         max_queued_jobs=(
             int(server_sec["max_queued_jobs"])
             if "max_queued_jobs" in server_sec
+            else None
+        ),
+        batches_dir=_resolve_path_value(server_sec.get("batches_dir"), base_dir),
+        batches_max_gb=(
+            float(server_sec["batches_max_gb"])
+            if "batches_max_gb" in server_sec
+            else None
+        ),
+        batches_ttl_hours=(
+            float(server_sec["batches_ttl_hours"])
+            if "batches_ttl_hours" in server_sec
+            else None
+        ),
+        batches_upload_ttl_hours=(
+            float(server_sec["batches_upload_ttl_hours"])
+            if "batches_upload_ttl_hours" in server_sec
+            else None
+        ),
+        asr_backend=(
+            str(server_sec["asr_backend"]).strip().lower()
+            if server_sec.get("asr_backend") is not None
+            else None
+        ),
+        asr_model_dir=_resolve_path_value(server_sec.get("asr_model_dir"), base_dir),
+        asr_vad_model=_resolve_path_value(server_sec.get("asr_vad_model"), base_dir),
+        asr_num_threads=(
+            int(server_sec["asr_num_threads"])
+            if "asr_num_threads" in server_sec
+            else None
+        ),
+        asr_max_concurrent=(
+            int(server_sec["asr_max_concurrent"])
+            if "asr_max_concurrent" in server_sec
+            else None
+        ),
+        asr_max_upload_mb=(
+            int(server_sec["asr_max_upload_mb"])
+            if "asr_max_upload_mb" in server_sec
+            else None
+        ),
+        asr_max_duration_sec=(
+            float(server_sec["asr_max_duration_sec"])
+            if "asr_max_duration_sec" in server_sec
+            else None
+        ),
+        asr_command=(
+            str(server_sec["asr_command"]).strip()
+            if server_sec.get("asr_command") is not None
+            and str(server_sec["asr_command"]).strip()
+            else None
+        ),
+        asr_model=(
+            str(server_sec["asr_model"]).strip()
+            if server_sec.get("asr_model") is not None
+            and str(server_sec["asr_model"]).strip()
+            else None
+        ),
+        asr_timeout_seconds=(
+            int(server_sec["asr_timeout_seconds"])
+            if "asr_timeout_seconds" in server_sec
             else None
         ),
         offline=bool(server_sec["offline"]) if "offline" in server_sec else None,

@@ -68,6 +68,11 @@
                 );
             librkllmrt = pkgsAarch64.callPackage ./pkgs/librkllmrt.nix { };
             librknnrt = pkgsAarch64.callPackage ./pkgs/librknnrt.nix { };
+            runtimeTools = [
+              pkgsAarch64.ffmpeg-headless
+              pkgsAarch64.poppler-utils
+              pkgsAarch64.exiftool
+            ];
             inherit (pkgsAarch64.callPackages pyproject-nix.build.util { }) mkApplication;
           in
           (mkApplication {
@@ -76,8 +81,10 @@
           }).overrideAttrs
             (old: {
               nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgsAarch64.makeWrapper ];
+              propagatedBuildInputs = (old.propagatedBuildInputs or [ ]) ++ runtimeTools;
               postInstall = (old.postInstall or "") + ''
                 wrapProgram $out/bin/rkllm \
+                  --prefix PATH : ${pkgsAarch64.lib.makeBinPath runtimeTools} \
                   --set-default LIBRKLLMRT_PATH ${librkllmrt}/lib/librkllmrt.so \
                   --set-default LIBRKNNRT_PATH ${librknnrt}/lib/librknnrt.so \
                   --set-default RKLLM_WEBUI_DIR ${webuiAarch64}

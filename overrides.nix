@@ -102,4 +102,15 @@ final: prev: {
         "setuptools" = [ ];
       });
   });
+  "sherpa-onnx-core" = prev."sherpa-onnx-core".overrideAttrs (old: {
+    postInstall = (old.postInstall or "") + ''
+      mkdir -p $out/lib
+      find $out/lib/python* -name "*.so*" -print0 | xargs -0 -Ifoo ln -sf foo $out/lib
+    '';
+  });
+  "sherpa-onnx" = prev."sherpa-onnx".overrideAttrs (old: {
+    buildInputs = (old.buildInputs or [ ]) ++ [
+      final."sherpa-onnx-core"
+    ];
+  });
 }

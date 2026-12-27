@@ -126,6 +126,9 @@ Key options:
 - `--web-fetch / --no-web-fetch` — enables the SSRF-hardened `POST /v1/tools/fetch` endpoint for the web UI's `web_fetch` tool.
 - `--pyodide-cache / --no-pyodide-cache`, `--pyodide-cache-dir` (`RKLLM_PYODIDE_CACHE_DIR`), `--pyodide-max-cache-mb` — SHA-256 verified pull-through cache at `/vendor/pyodide/*` for in-browser Python analysis.
 - `--vision-model` (`RKLLM_VISION_MODEL`), `--vision-core-num`, `--vision-keep-loaded / --no-vision-keep-loaded`, `--image-start`, `--image-end`, `--image-content` — matching `.rknn` vision encoder for multimodal photo/image input (defaults to `<|vision_start|>`, `<|vision_end|>`, `<|image_pad|>` for Ornith-1.5 and Qwen3.5, enables OpenAI `image_url` base64 data URIs and the web UI **+ Photo** camera button).
+- `--audio-model` (`RKLLM_AUDIO_MODEL`), `--audio-core-num`, `--audio-keep-loaded / --no-audio-keep-loaded` — matching `.rknn` audio encoder for native RKLLM v2.0.0 multimodal audio models (e.g. Gemma 4 audio / Qwen3-ASR) via `POST /v1/audio/transcriptions`.
+- `--asr-backend auto|parakeet|rkllm|command|none` (`RKLLM_ASR_BACKEND`), `--asr-model-dir` (`RKLLM_ASR_MODEL_DIR`), `--asr-vad-model` (`RKLLM_ASR_VAD_MODEL`), `--asr-num-threads` (default `4`), `--asr-max-concurrent` (default `1`), `--asr-max-upload-mb` (default `50`), `--asr-max-duration-sec` (default `1800`) — built-in **NVIDIA Parakeet TDT 0.6B v3 (`sherpa-onnx`)** CPU ASR backend with per-request **Silero VAD** segmentation and word-level timestamps (25 European languages including Finnish and English with automatic language detection; runs on RK3588 Cortex-A76 CPU cores so the NPU stays 100% free for RKLLM models). Also supports `--asr-command` (`RKLLM_ASR_COMMAND`) for external local CLI runners and `--audio-model` (`.rknn`) for native RKLLM audio models.
+- `--batches-dir` (`RKLLM_BATCHES_DIR`, default `~/.cache/rkllm/batches`), `--batches-max-gb` (`RKLLM_BATCHES_MAX_GB`, default `64`, configurable up to e.g. `512` on NVMe), `--batches-ttl-hours` (default `72`), `--batches-upload-ttl-hours` (default `6`) — file-based offline-resilient batch queue with crash recovery, TTL reaping, and disk-quota auto-cleanup.
 
 #### Configuration file & dynamic model switching (`--config`)
 
@@ -136,10 +139,20 @@ cat <<'EOF' > rkllm.toml
 [server]
 host = "127.0.0.1"
 port = 8080
-default_model = "ornith-ai/Ornith-1.5-9B"
+default_model = "Qwen/Qwen3.5-4B"
 perf = true
 auto_prompt_cache = true
 prompt_cache_max_mb = 1024
+batches_dir = "/var/cache/rkllm/batches"
+batches_max_gb = 512
+batches_ttl_hours = 72
+batches_upload_ttl_hours = 6
+# Built-in Parakeet TDT 0.6B v3 (sherpa-onnx CPU + Silero VAD; Finnish, English & 23 EU languages):
+asr_backend = "parakeet"
+asr_model_dir = "./parakeet-tdt-0.6b-v3-int8"
+asr_vad_model = "./silero_vad.onnx"
+asr_num_threads = 4
+asr_max_concurrent = 1
 
 [defaults]
 max_context_len = 16384
@@ -153,18 +166,21 @@ thinking_presence_penalty = 1.5   # applied automatically only when thinking mod
 vision_core_num = 3
 vision_keep_loaded = true         # set to false to load .rknn on demand and save RAM
 
+[models."Qwen/Qwen3.5-4B"]
+model = "./Qwen3.5-4B-rk3588-w8a8-opt-1-hybrid-ratio-0.0.rkllm"
+vision_model = "./Qwen3.5-4B-vision-rk3588.rknn"
+interactive = true                # shown in WebUI interactive Chat model picker
+max_new_tokens = 4096             # keeps single-turn replies bounded when clients leave max_tokens=Auto
+
 [models."ornith-ai/Ornith-1.5-9B"]
 model = "./Ornith-1.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm"
 vision_model = "./Ornith-1.5-9B-vision-rk3588.rknn"
+interactive = false               # hidden from interactive Chat picker; selectable in Batches / API
 
 [models."Qwen/Qwen3.5-9B"]
 model = "./Qwen3.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm"
 vision_model = "./Qwen3.5-9B-vision-rk3588.rknn"
-
-[models."Qwen/Qwen3.5-4B"]
-model = "./Qwen3.5-4B-rk3588-w8a8-opt-1-hybrid-ratio-0.0.rkllm"
-vision_model = "./Qwen3.5-4B-vision-rk3588.rknn"
-max_new_tokens = 4096             # keeps single-turn replies bounded when clients leave max_tokens=Auto
+interactive = false               # hidden from interactive Chat picker; selectable in Batches / API
 EOF
 ```
 
@@ -192,7 +208,17 @@ Because RK3588 shares unified RAM with the NPU, only one model is resident at a 
   - **Python WASM:** runs Python (`numpy`, `pandas`, inline `matplotlib` charts) inside the same isolated browser sandbox using packages cached and SHA-256 verified by your server (no direct third-party CDN requests from your browser).
   - **Local document & file attachments (`+ File`):** attach **PDF** (`.pdf`), **Office** (`.docx`, `.pptx`, `.xlsx`, `.xls`, `.odt`, `.ods`, `.odp` up to 15 MB), and `.csv`/`.json`/`.txt`/log/code files (up to 2 MB) directly in browser memory so the model can search, read sections/sheets/slides/pages, or analyze them in JS/Python.
   - **Multimodal camera & photo input (`+ Photo`):** automatically enabled when a matching `.rknn` vision encoder is configured—take a photo on mobile, pick images, or paste from the clipboard.
+  - **Voice / audio input in Chat (microphone button):** automatically enabled when an ASR backend (`audio_model` or `asr_command`) is configured—record voice directly in the browser (client-side 16 kHz PCM WAV encoding via Web Audio API, with automatic audio file picker fallback if microphone capture is unavailable) and transcribe into the message composer via `POST /v1/audio/transcriptions`.
 - **Installable mobile PWA:** install to your phone or desktop home screen over Tailscale Serve HTTPS; offline shell caching never interferes with live streaming or authenticated API calls.
+- **Offline-resilient server-side Batch Queue (`Batches` tab & `/v1/batches`):**
+  - Upload photos, PDF/Office/text documents, audio files, or URLs once into a file-based NVMe queue (`batches_dir`, configurable up to e.g. `512 GB`), then close the browser or go offline while Mind2 processes the batch in the background.
+  - Presets: **Describe Images** (vision → structured JSON/CSV/XMP sidecar ZIP), **Summarize Documents**, **Extract Structured Table** (receipts/forms → CSV/JSON), **URL Digest** (SSRF-safe `web_fetch` + summary), **Transcribe Audio (ASR)**, and **Custom Prompt**, with an optional **Final Reduce synthesis** pass across all completed items.
+  - Yields to interactive chat requests between items, recovers cleanly after restarts/power loss, supports Pause / Resume / Cancel / Retry Failed / Delete, and automatically reaps abandoned uploads, expired terminal batches (`batches_ttl_hours`), orphan files, and oldest completed batches when approaching `batches_max_gb`.
+  - Setting `interactive = false` on larger/slower models (such as 9B or ASR-only models) in `rkllm.toml` hides them from the interactive Chat model dropdown while keeping them selectable for background Batch jobs.
+- **Speech-to-text ASR (`POST /v1/audio/transcriptions` & `WS /v1/audio/stream`):**
+  - Built-in **NVIDIA Parakeet TDT 0.6B v3 (`sherpa-onnx`)** CPU backend with per-request **Silero VAD** chunking (`asr_model_dir` + `asr_vad_model`), automatic language detection across 25 European languages (including Finnish and English), SentencePiece word-level timestamps (`timestamp_granularities[]=segment` / `word`), and zero NPU contention with RKLLM.
+  - OpenAI-compatible `POST /v1/audio/transcriptions` supporting multipart uploads, JSON `audio_base64`, or raw audio bodies (decoded via built-in WAV reader or `ffmpeg`, bundled on `PATH` by `flake.nix`), and output formats `json`, `verbose_json`, `text`, `srt`, and `vtt`, plus near-real-time VAD-gated streaming over `WS /v1/audio/stream` (16 kHz mono `pcm_s16le` frames).
+  - Also supports native RKLLM v2.0.0 + `.rknn` audio encoders (`audio_model`) or an external CLI command (`asr_command`), and powers both the Chat microphone button and the **Transcribe Audio** batch preset.
 
 ### Prompt Cache CLI (`rkllm cache`)
 
