@@ -36,9 +36,13 @@ lines_after_imports = 2
 lines_between_types = 0
 no_sections = true
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
 [dependency-groups]
 dev = [
     "black>=25.1.0",
+    "httpx>=0.27.0",
     "isort>=5.13.2",
     "pytest>=8.0.0",
 ]

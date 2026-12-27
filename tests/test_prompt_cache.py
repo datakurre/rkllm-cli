@@ -326,14 +326,10 @@ def test_server_auto_disk_cache_in_memory_reuse_and_openai_cached_tokens(tmp_pat
         cache_file_bytes=b"CACHE-BIN-DATA" * 8,
     )
     cfg = ServerConfig(
-        model_path="/models/Qwen3.5-9B.rkllm",
-        model_name="Qwen/Qwen3.5-9B",
+        model_path="/models/gemma-4-12B-it.rkllm",
+        model_name="google/gemma-4-12B-it",
         prefix_cache=True,
-        checkpoint=True,
-        checkpoint_start_pos=128,
-        checkpoint_interval=256,
-        checkpoint_max_count=6,
-        checkpoint_tail_overwrite=False,
+        checkpoint=False,
         auto_prompt_cache=True,
         prompt_cache_dir=str(cache_dir),
         prompt_cache_min_chars=80,
@@ -368,7 +364,7 @@ def test_server_auto_disk_cache_in_memory_reuse_and_openai_cached_tokens(tmp_pat
             "POST",
             "/v1/chat/completions",
             json_body={
-                "model": "Qwen/Qwen3.5-9B",
+                "model": "google/gemma-4-12B-it",
                 "messages": [sys_msg, u1],
                 "prompt_cache_key": "pi-session-1",
             },
@@ -378,12 +374,7 @@ def test_server_auto_disk_cache_in_memory_reuse_and_openai_cached_tokens(tmp_pat
         assert d1["usage"]["prompt_tokens"] == 200
         assert d1["usage"]["prompt_tokens_details"]["cached_tokens"] == 0
         assert fake.runs[0]["save_prompt_cache_path"] is not None
-        assert fake.runs[0]["checkpoint"] == {
-            "start_pos": 128,
-            "interval": 256,
-            "max_count": 6,
-            "tail_overwrite": False,
-        }
+        assert fake.runs[0]["has_checkpoint"] is False
         assert len(fake.loaded_caches) == 0
 
         # Turn 2: immediately follows Turn 1 -> uses in-memory prefix (NO disk load!),
@@ -393,7 +384,7 @@ def test_server_auto_disk_cache_in_memory_reuse_and_openai_cached_tokens(tmp_pat
             "POST",
             "/v1/chat/completions",
             json_body={
-                "model": "Qwen/Qwen3.5-9B",
+                "model": "google/gemma-4-12B-it",
                 "messages": [sys_msg, u1, a1, u2],
                 "prompt_cache_key": "pi-session-1",
                 "stream": True,
@@ -418,7 +409,7 @@ def test_server_auto_disk_cache_in_memory_reuse_and_openai_cached_tokens(tmp_pat
             "POST",
             "/v1/chat/completions",
             json_body={
-                "model": "Qwen/Qwen3.5-9B",
+                "model": "google/gemma-4-12B-it",
                 "messages": [{"role": "user", "content": "Title?"}],
             },
         )
@@ -431,7 +422,7 @@ def test_server_auto_disk_cache_in_memory_reuse_and_openai_cached_tokens(tmp_pat
             "POST",
             "/v1/chat/completions",
             json_body={
-                "model": "Qwen/Qwen3.5-9B",
+                "model": "google/gemma-4-12B-it",
                 "messages": [sys_msg, u1, a1, u2, a2, u3],
                 "prompt_cache_key": "pi-session-1",
             },
@@ -458,6 +449,125 @@ def test_server_auto_disk_cache_in_memory_reuse_and_openai_cached_tokens(tmp_pat
     # Prompt cache was loaded so release_prompt_cache must be called before rkllm_destroy
     assert fake.released_caches == 1
     assert fake.destroyed == 1
+
+
+def test_server_checkpoint_skips_inline_auto_save_and_reloads_pinned_cache(tmp_path):
+    cache_dir = tmp_path / "ckpt_cache"
+    fake = PromptCacheMockRKLLMLib(
+        responses=[[b"A1"], [b"A2"], [b"x"], [b"B1"], [b"B2"]],
+        prefill_tokens_seq=[256, 32, 256, 24, 40],
+        kv_size_seq=[257, 289, 257, 281, 297],
+        cache_file_bytes=b"CKPT-BIN-DATA" * 8,
+    )
+    cfg = ServerConfig(
+        model_path="/models/Qwen3.5-4B.rkllm",
+        model_name="Qwen/Qwen3.5-4B",
+        prefix_cache=True,
+        checkpoint=True,
+        checkpoint_start_pos=0,
+        checkpoint_interval=128,
+        checkpoint_max_count=4,
+        checkpoint_tail_overwrite=True,
+        auto_prompt_cache=True,
+        prompt_cache_dir=str(cache_dir),
+        prompt_cache_min_chars=40,
+    )
+    engine = RKLLMServerEngine(
+        cfg,
+        rkllm_lib=fake,
+        prompt_cache_manager=PromptCacheManager(
+            cache_dir=cache_dir,
+            min_chars=40,
+            min_delta_chars=40,
+        ),
+    )
+
+    sys_msg = {
+        "role": "system",
+        "content": "You are a concise RK3588 coding assistant with tools.",
+    }
+    u1 = {"role": "user", "content": "Inspect the current workspace."}
+    a1 = {"role": "assistant", "content": "A1"}
+    u2 = {"role": "user", "content": "Now write hello.py and run it."}
+
+    async def scenario(app):
+        # /health reports inline auto_save=False when checkpointing is active
+        sh, _, bh = await asgi_request(app, "GET", "/health")
+        assert sh == 200
+        h = json.loads(bh)
+        assert h["checkpoint"] is True
+        assert h["prompt_cache"]["auto_save"] is False
+
+        # Turn 1 & Turn 2: inline save_prompt_cache_path is NOT passed so RKLLM
+        # retains in-memory checkpoints cleanly across Turn 1 -> Turn 2
+        s1, _, b1 = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={"model": "Qwen/Qwen3.5-4B", "messages": [sys_msg, u1]},
+        )
+        assert s1 == 200
+        assert fake.runs[0]["checkpoint"] == {
+            "start_pos": 0,
+            "interval": 128,
+            "max_count": 4,
+            "tail_overwrite": True,
+        }
+        assert fake.runs[0]["save_prompt_cache_path"] is None
+        assert len(engine.prompt_cache_manager.list_entries()) == 0
+
+        s2, _, b2 = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-4B",
+                "messages": [sys_msg, u1, a1, u2],
+            },
+        )
+        assert s2 == 200
+        d2 = json.loads(b2)
+        assert d2["usage"]["prompt_tokens_details"]["cached_tokens"] == 256
+        assert fake.runs[1]["save_prompt_cache_path"] is None
+        assert len(fake.loaded_caches) == 0
+
+        # Explicit POST /v1/prompt_cache/save still saves a pinned cache AND
+        # clears _last_in_memory_prompt so the immediately following chat request
+        # loads the saved .bin file instead of assuming RAM checkpoints survived
+        s_save, _, _ = await asgi_request(
+            app,
+            "POST",
+            "/v1/prompt_cache/save",
+            json_body={"system": sys_msg["content"], "label": "sys", "pinned": True},
+        )
+        assert s_save == 200
+
+        s3, _, b3 = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={"model": "Qwen/Qwen3.5-4B", "messages": [sys_msg, u1]},
+        )
+        assert s3 == 200
+        assert len(fake.loaded_caches) == 1
+        assert json.loads(b3)["usage"]["prompt_tokens_details"]["cached_tokens"] == 256
+
+        # Because loading from disk on a checkpointed model does not leave live
+        # RAM checkpoints intact, the next matching turn also loads the pinned cache
+        s4, _, b4 = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-4B",
+                "messages": [sys_msg, u1, {"role": "assistant", "content": "B1"}, u2],
+            },
+        )
+        assert s4 == 200
+        assert len(fake.loaded_caches) == 2
+        assert json.loads(b4)["usage"]["prompt_tokens_details"]["cached_tokens"] == 256
+
+    run_with_engine(engine, scenario)
 
 
 def test_server_corrupt_disk_cache_falls_back_cleanly(tmp_path):

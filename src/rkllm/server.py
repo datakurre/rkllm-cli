@@ -927,7 +927,11 @@ class RKLLMServerEngine:
                 if self.config.checkpoint
                 else "off"
             ),
-            "on" if self.config.auto_prompt_cache else "off",
+            (
+                "on"
+                if self._inline_auto_prompt_cache_enabled()
+                else ("pinned-only" if self.config.auto_prompt_cache else "off")
+            ),
             "on" if profile.enable_thinking else "off",
             profile.temperature,
             profile.top_k,
@@ -1118,6 +1122,18 @@ class RKLLMServerEngine:
     def _allow_partial_disk_prefix(self) -> bool:
         return not (self.config.checkpoint or is_qwen3_5_model(self._model_hint))
 
+    def _inline_auto_prompt_cache_enabled(self) -> bool:
+        """Return True when inline disk prompt-cache saves should run on chat turns.
+
+        On RKLLM Runtime v2.0.0, passing `save_prompt_cache=1` alongside
+        `save_checkpoint` invalidates live in-memory checkpoints for the next
+        turn, causing a full cold re-prefill. Checkpointed models therefore skip
+        inline auto-saves and rely on fast in-memory checkpoints while still
+        loading explicit/pinned disk caches created via `rkllm cache save` or
+        `POST /v1/prompt_cache/save`.
+        """
+        return bool(self.config.auto_prompt_cache and self._checkpoint_params() is None)
+
     async def save_prompt_cache_prefix(
         self,
         *,
@@ -1253,10 +1269,17 @@ class RKLLMServerEngine:
                     pinned=pinned,
                     prompt_tokens=stats.prompt_tokens,
                 )
-                if entry is not None and (
-                    self.config.prefix_cache or self._checkpoint_params() is not None
+                if (
+                    entry is not None
+                    and self.config.prefix_cache
+                    and self._checkpoint_params() is None
                 ):
                     self._last_in_memory_prompt = normalize_reusable_prefix(prompt_text)
+                else:
+                    # On RKLLM v2.0.0, save_prompt_cache=1 does not leave live
+                    # in-memory checkpoints intact; let the next matching request
+                    # load the saved .bin file from disk.
+                    self._last_in_memory_prompt = None
                 return entry, stats
 
             entry, stats = await loop.run_in_executor(self._executor, _do_save)
@@ -1423,7 +1446,7 @@ class RKLLMServerEngine:
                         self._last_in_memory_prompt = None
 
                     if (
-                        self.config.auto_prompt_cache
+                        self._inline_auto_prompt_cache_enabled()
                         and isinstance(prompt_or_tokens, str)
                         and self.prompt_cache_manager.should_auto_save(
                             model_key=self.active_model_cache_key,
@@ -1641,6 +1664,15 @@ class RKLLMServerEngine:
                             exc_info=True,
                         )
                 elif multimodal_active:
+                    self._last_in_memory_prompt = None
+                elif checkpoint_params is not None and (
+                    temp_save_path is not None
+                    or disk_cache_loaded_id is not None
+                    or used_static_cache
+                ):
+                    # On RKLLM v2.0.0, neither save_prompt_cache=1 nor
+                    # rkllm_load_prompt_cache() leaves live in-memory checkpoints
+                    # intact for the following turn.
                     self._last_in_memory_prompt = None
                 elif isinstance(prompt_or_tokens, str) and (
                     self.config.prefix_cache or checkpoint_params is not None
@@ -2261,7 +2293,7 @@ def create_app(
 
     def _health_payload() -> dict[str, Any]:
         cache_summary = engine.prompt_cache_manager.stats_summary()
-        cache_summary["auto_save"] = engine.config.auto_prompt_cache
+        cache_summary["auto_save"] = engine._inline_auto_prompt_cache_enabled()
         cache_summary["static_path"] = engine.config.prompt_cache_path
         return {
             "status": "ok",

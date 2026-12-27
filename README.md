@@ -118,7 +118,7 @@ Key options:
 - `--prefix-cache / --no-prefix-cache` — keeps the in-memory KV cache across text turns for automatic prefix reuse (enabled by default; multimodal turns still clear KV cache for safety).
 - `--checkpoint / --no-checkpoint`, `--checkpoint-start-pos`, `--checkpoint-interval`, `--checkpoint-max-count` (default `4`), `--checkpoint-tail-overwrite / --no-checkpoint-tail-overwrite` — controls RKLLM v2.0.0 in-memory prefix checkpointing (enabled automatically for Ornith-1.5 and Qwen3.5 linear-attention models unless `--no-checkpoint` / `checkpoint = false` is set).
 - `--thinking-presence-penalty`, `--thinking-temperature`, `--thinking-top-p`, `--thinking-top-k` — optional sampling overrides applied only when thinking mode is active, so non-thinking coding requests can keep `presence_penalty = 0.0` (avoiding repeated-token corruption in filenames and indentation on smaller models like 4B) while thinking requests still use a higher penalty (e.g. `1.5`) to prevent reasoning loops.
-- `--auto-prompt-cache / --no-auto-prompt-cache` (`RKLLM_AUTO_PROMPT_CACHE`), `--prompt-cache-dir` (`RKLLM_PROMPT_CACHE_DIR`), `--prompt-cache-max-mb` (default `1024`), `--prompt-cache-min-chars` (default `1024`) — bounded LRU disk prompt cache that saves qualifying prefixes inline and restores them automatically after interleaved requests, images, model switches, or restarts. OpenAI `prompt_cache_key` hints are supported, and cache hits are reported in `usage.prompt_tokens_details.cached_tokens`, `/health`, `--perf`, WebUI stats, and `rkllm top`.
+- `--auto-prompt-cache / --no-auto-prompt-cache` (`RKLLM_AUTO_PROMPT_CACHE`), `--prompt-cache-dir` (`RKLLM_PROMPT_CACHE_DIR`), `--prompt-cache-max-mb` (default `1024`), `--prompt-cache-min-chars` (default `1024`) — bounded LRU disk prompt cache that saves qualifying prefixes inline on full-attention models and restores matching disk entries automatically after interleaved requests, images, model switches, or restarts. Checkpointed linear-attention models (Qwen3.5 / Ornith-1.5) skip inline disk saves so in-memory checkpoints stay intact across consecutive turns, while still loading explicit/pinned caches created via `rkllm cache save` or `POST /v1/prompt_cache/save`. OpenAI `prompt_cache_key` hints are supported, and cache hits are reported in `usage.prompt_tokens_details.cached_tokens`, `/health`, `--perf`, WebUI stats, and `rkllm top`.
 - `--prompt-cache-path` — optional static `.bin` prompt cache file to reuse on every text request.
 - `--thinking / --no-thinking` — default thinking mode (can be overridden per request via `enable_thinking`, `chat_template_kwargs.enable_thinking`, or `reasoning_effort`).
 - `--api-key` (or `RKLLM_API_KEY`) — optional Bearer token required on `/v1/*`.
@@ -164,7 +164,7 @@ vision_model = "./Qwen3.5-9B-vision-rk3588.rknn"
 [models."Qwen/Qwen3.5-4B"]
 model = "./Qwen3.5-4B-rk3588-w8a8-opt-1-hybrid-ratio-0.0.rkllm"
 vision_model = "./Qwen3.5-4B-vision-rk3588.rknn"
-max_new_tokens = 2048             # keeps single-turn replies bounded when clients leave max_tokens=Auto
+max_new_tokens = 4096             # keeps single-turn replies bounded when clients leave max_tokens=Auto
 EOF
 ```
 
@@ -435,8 +435,8 @@ Register your Mind2 / RK3588 server as a custom `openai-completions` provider in
           "name": "Qwen3.5 4B (Mind2 NPU)",
           "reasoning": true,
           "input": ["text", "image"],
-          "contextWindow": 12288,
-          "maxTokens": 2048
+          "contextWindow": 16384,
+          "maxTokens": 4096
         }
       ]
     }
@@ -447,7 +447,7 @@ Register your Mind2 / RK3588 server as a custom `openai-completions` provider in
 Notes for Pi:
 - **`apiKey`**: Use `"-"` when `rkllm serve` is running without `--api-key`, or `"$RKLLM_API_KEY"` (env var reference) if you enabled `--api-key` / `RKLLM_API_KEY`.
 - **`thinkingFormat: "qwen-chat-template"`**: Lets Pi's thinking-level toggle (`Shift+Tab` / `--thinking`) dynamically switch `chat_template_kwargs.enable_thinking` per request without restarting `rkllm serve`. (If you omit `thinkingFormat`, `rkllm serve` also maps OpenAI `reasoning_effort`.)
-- **`contextWindow` & `maxTokens`**: Match `contextWindow` to `max_context_len` (`16384`, or `12288` with `maxTokens: 2048` on `Qwen/Qwen3.5-4B` so Pi compacts earlier and avoids long single-turn writes) configured in `rkllm.toml` / `rkllm serve` (with `maxTokens` `<= contextWindow`) so Pi triggers auto-compaction before hitting the NPU runtime context limit.
+- **`contextWindow` & `maxTokens`**: Match `contextWindow` to `max_context_len` (`16384`, with `maxTokens: 4096`, `<= contextWindow`) configured in `rkllm.toml` / `rkllm serve` so Pi triggers auto-compaction before hitting the NPU runtime context limit.
 - **`input: ["text", "image"]`**: Enables sending images when the matching `.rknn` vision encoder is configured (change to `["text"]` if running text-only).
 
 Select any registered model by its Server model ID:
@@ -572,8 +572,8 @@ Add your Mind2 / RK3588 server as a custom OpenAI-compatible provider in `~/.con
             "output": ["text"]
           },
           "limit": {
-            "context": 12288,
-            "output": 2048
+            "context": 16384,
+            "output": 4096
           }
         }
       }
@@ -585,7 +585,7 @@ Add your Mind2 / RK3588 server as a custom OpenAI-compatible provider in `~/.con
 Notes for OpenCode:
 - **`apiKey`**: Use `"-"` when `rkllm serve` is running without `--api-key`, or `"{env:RKLLM_API_KEY}"` if you enabled `--api-key` / `RKLLM_API_KEY`.
 - **Timeouts & `--checkpoint`**: OpenCode sends a large system prompt + tool definitions on every turn. Run `rkllm serve` with `--checkpoint` (enabled automatically for Ornith-1.5 and Qwen3.5) and keep generous `timeout` / `headerTimeout` / `chunkTimeout` values (or `false`) so long RK3588 prefills and FIFO-queued background requests don't time out.
-- **`limit.context` & `limit.output`**: Match `limit.context` to `max_context_len` (`16384`, or `12288` with `output: 2048` on `Qwen/Qwen3.5-4B` to trigger earlier compaction and keep single-turn writes short) configured in `rkllm.toml` / `rkllm serve` (with `limit.output` `<= limit.context`) so OpenCode compacts context before hitting the NPU limit.
+- **`limit.context` & `limit.output`**: Match `limit.context` to `max_context_len` (`16384`, with `output: 4096`, `<= limit.context`) configured in `rkllm.toml` / `rkllm serve` so OpenCode compacts context before hitting the NPU limit.
 - **`small_model`**: Pointing `small_model` at the same local model avoids unloading/reloading models on the RK3588 NPU for background title/summary requests; `rkllm serve` serializes concurrent requests cleanly in FIFO order.
 - **Older OpenCode versions**: If your OpenCode release uses the older deprecated `provider` key instead of `providers`, rename `providers` → `provider`, `package` → `npm`, and `settings` → `options`.
 
