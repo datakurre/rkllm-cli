@@ -36,13 +36,17 @@
       pkgsX86_64 = pkgsFor "x86_64-linux";
       webuiAarch64 = pkgsAarch64.callPackage ./pkgs/webui.nix { };
       webuiX86_64 = pkgsX86_64.callPackage ./pkgs/webui.nix { };
+      tonttuAarch64 = pkgsAarch64.callPackage ./pkgs/tonttu.nix { };
+      tonttuX86_64 = pkgsX86_64.callPackage ./pkgs/tonttu.nix { };
     in
     {
       packages.x86_64-linux = {
         webui = webuiX86_64;
+        tonttu = tonttuX86_64;
       };
       packages.aarch64-linux = {
         webui = webuiAarch64;
+        tonttu = tonttuAarch64;
         rkllm-cli =
           let
             workspace = uv2nix.lib.workspace.loadWorkspace {

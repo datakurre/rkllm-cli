@@ -453,18 +453,18 @@ def extract_readable_text(body: bytes, content_type: str) -> tuple[str, str]:
     return "", text.strip()
 
 
-def safe_web_fetch(
+def fetch_public_bytes(
     url: str,
     *,
-    max_chars: int = DEFAULT_MAX_CHARS,
+    allowed_content_types: tuple[str, ...] | frozenset[str] = ALLOWED_CONTENT_TYPES,
+    accept_header: str = "text/html, text/markdown, text/plain, application/json;q=0.9, */*;q=0.1",
     max_bytes: int = DEFAULT_MAX_BYTES,
     timeout: float = DEFAULT_TIMEOUT_S,
     max_redirects: int = DEFAULT_MAX_REDIRECTS,
     resolver=socket.getaddrinfo,
     connection_factory=None,
-) -> WebFetchResult:
-    """Fetch a public HTTP/HTTPS URL with strict SSRF, DNS-pinning, and size guardrails."""
-    clamped_chars = max(500, min(32_000, int(max_chars)))
+) -> tuple[str, int, str, bytes]:
+    """Fetch raw bytes from a public HTTP/HTTPS URL with strict SSRF, DNS-pinning, and size guardrails."""
     current_url = url.strip()
     deadline = time.monotonic() + max(0.1, float(timeout))
 
@@ -497,7 +497,7 @@ def safe_web_fetch(
                     headers={
                         "Host": host_header,
                         "User-Agent": USER_AGENT,
-                        "Accept": "text/html, text/markdown, text/plain, application/json;q=0.9, */*;q=0.1",
+                        "Accept": accept_header,
                         "Accept-Encoding": "gzip, identity",
                         "Connection": "close",
                     },
@@ -524,7 +524,7 @@ def safe_web_fetch(
 
                 content_type = resp.getheader("Content-Type") or "text/plain"
                 mime = content_type.split(";", 1)[0].strip().lower()
-                if mime not in ALLOWED_CONTENT_TYPES:
+                if mime not in allowed_content_types:
                     raise WebFetchError(
                         f"Unsupported content type '{mime}'.",
                         status_code=415,
@@ -536,19 +536,7 @@ def safe_web_fetch(
                     deadline=deadline,
                     sock=getattr(conn, "sock", None),
                 )
-                title, text = extract_readable_text(body, content_type)
-                truncated = len(text) > clamped_chars
-                if truncated:
-                    text = text[:clamped_chars]
-                return WebFetchResult(
-                    url=url,
-                    final_url=current_url,
-                    status=status,
-                    content_type=mime,
-                    title=title,
-                    content=text,
-                    truncated=truncated,
-                )
+                return current_url, status, content_type, body
             except WebFetchError:
                 raise
             except (TimeoutError, socket.timeout) as exc:
@@ -583,4 +571,41 @@ def safe_web_fetch(
     raise WebFetchError(
         f"Too many redirects (>{max_redirects}) fetching '{url}'.",
         status_code=502,
+    )
+
+
+def safe_web_fetch(
+    url: str,
+    *,
+    max_chars: int = DEFAULT_MAX_CHARS,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    timeout: float = DEFAULT_TIMEOUT_S,
+    max_redirects: int = DEFAULT_MAX_REDIRECTS,
+    resolver=socket.getaddrinfo,
+    connection_factory=None,
+) -> WebFetchResult:
+    """Fetch a public HTTP/HTTPS URL with strict SSRF, DNS-pinning, and size guardrails."""
+    clamped_chars = max(500, min(32_000, int(max_chars)))
+    final_url, status, content_type, body = fetch_public_bytes(
+        url,
+        allowed_content_types=ALLOWED_CONTENT_TYPES,
+        max_bytes=max_bytes,
+        timeout=timeout,
+        max_redirects=max_redirects,
+        resolver=resolver,
+        connection_factory=connection_factory,
+    )
+    mime = content_type.split(";", 1)[0].strip().lower()
+    title, text = extract_readable_text(body, content_type)
+    truncated = len(text) > clamped_chars
+    if truncated:
+        text = text[:clamped_chars]
+    return WebFetchResult(
+        url=url,
+        final_url=final_url,
+        status=status,
+        content_type=mime,
+        title=title,
+        content=text,
+        truncated=truncated,
     )

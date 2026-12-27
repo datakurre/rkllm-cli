@@ -42,6 +42,8 @@ from rkllm.prompt_cache import PromptCacheManager
 from rkllm.prompt_cache import PromptCacheMatch
 from rkllm.pyodide_cache import PyodideAssetCache
 from rkllm.pyodide_cache import PyodideCacheError
+from rkllm.pdf_extract import PdfExtractError
+from rkllm.pdf_extract import safe_pdf_extract
 from rkllm.RKLLM import RKLLM
 from rkllm.types import LLMCallState
 from rkllm.types import RKLLMCheckpointParam
@@ -119,6 +121,7 @@ class ServerConfig:
     webui_dir: str | None = None
     webui_title: str | None = None
     enable_web_fetch: bool = True
+    enable_pdf_extract: bool = True
     enable_pyodide_cache: bool = True
     pyodide_cache_dir: str | None = None
     pyodide_max_cache_mb: int = 500
@@ -282,6 +285,17 @@ class WebFetchRequest(BaseModel):
 
     url: str = Field(..., min_length=1, max_length=4096)
     max_chars: int = DEFAULT_MAX_CHARS
+
+
+class PdfExtractRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    data_base64: str | None = None
+    url: str | None = Field(default=None, min_length=1, max_length=4096)
+    start_page: int | None = Field(default=None, ge=1)
+    end_page: int | None = Field(default=None, ge=1)
+    max_chars: int = DEFAULT_MAX_CHARS
+    backend: str = "auto"
 
 
 class SelectModelRequest(BaseModel):
@@ -2167,6 +2181,7 @@ def create_app(
     engine: RKLLMServerEngine,
     *,
     web_fetcher=safe_web_fetch,
+    pdf_extractor=safe_pdf_extract,
     pyodide_cache: PyodideAssetCache | None = None,
 ) -> FastAPI:
     @asynccontextmanager
@@ -2313,6 +2328,7 @@ def create_app(
             "webui_title": ((engine.config.webui_title or "").strip() or "RKLLM Chat"),
             "offline": engine.config.offline,
             "web_fetch": engine.config.enable_web_fetch,
+            "pdf_extract": engine.config.enable_pdf_extract,
             "quickjs": quickjs_available,
             "pyodide": resolved_pyodide_cache is not None,
             "pyodide_cache_mode": (
@@ -2491,6 +2507,28 @@ def create_app(
                 web_fetcher, req.url, max_chars=req.max_chars
             )
         except WebFetchError as exc:
+            return _openai_error(exc.status_code, exc.message)
+        return result.to_dict()
+
+    @app.post(
+        "/v1/tools/pdf",
+        dependencies=[Depends(verify_harness_auth)],
+    )
+    async def tools_pdf_extract(req: PdfExtractRequest):
+        if not engine.config.enable_pdf_extract:
+            return _openai_error(403, "pdf_extract tool is disabled on this server.")
+        try:
+            result = await asyncio.to_thread(
+                pdf_extractor,
+                data_base64=req.data_base64,
+                url=req.url,
+                start_page=req.start_page,
+                end_page=req.end_page,
+                max_chars=req.max_chars,
+                backend=req.backend,
+                offline=engine.config.offline,
+            )
+        except PdfExtractError as exc:
             return _openai_error(exc.status_code, exc.message)
         return result.to_dict()
 
@@ -4478,6 +4516,30 @@ def create_app(
                 "image/svg+xml",
                 {"Cache-Control": "public, max-age=86400"},
             ),
+            "icon-maskable.svg": (
+                "image/svg+xml",
+                {"Cache-Control": "public, max-age=86400"},
+            ),
+            "favicon.ico": (
+                "image/x-icon",
+                {"Cache-Control": "public, max-age=86400"},
+            ),
+            "apple-touch-icon.png": (
+                "image/png",
+                {"Cache-Control": "public, max-age=86400"},
+            ),
+            "icon-192.png": (
+                "image/png",
+                {"Cache-Control": "public, max-age=86400"},
+            ),
+            "icon-512.png": (
+                "image/png",
+                {"Cache-Control": "public, max-age=86400"},
+            ),
+            "icon-maskable-512.png": (
+                "image/png",
+                {"Cache-Control": "public, max-age=86400"},
+            ),
         }
         _quickjs_assets: dict[str, str] = {
             "quickjs.js": "application/javascript; charset=utf-8",
@@ -4561,6 +4623,30 @@ def create_app(
         @app.get("/icon.svg", include_in_schema=False)
         async def webui_icon():
             return _serve_asset("icon.svg")
+
+        @app.get("/icon-maskable.svg", include_in_schema=False)
+        async def webui_icon_maskable():
+            return _serve_asset("icon-maskable.svg")
+
+        @app.get("/favicon.ico", include_in_schema=False)
+        async def webui_favicon():
+            return _serve_asset("favicon.ico")
+
+        @app.get("/apple-touch-icon.png", include_in_schema=False)
+        async def webui_apple_touch_icon():
+            return _serve_asset("apple-touch-icon.png")
+
+        @app.get("/icon-192.png", include_in_schema=False)
+        async def webui_icon_192():
+            return _serve_asset("icon-192.png")
+
+        @app.get("/icon-512.png", include_in_schema=False)
+        async def webui_icon_512():
+            return _serve_asset("icon-512.png")
+
+        @app.get("/icon-maskable-512.png", include_in_schema=False)
+        async def webui_icon_maskable_512():
+            return _serve_asset("icon-maskable-512.png")
 
         @app.get("/vendor/quickjs/{filename}", include_in_schema=False)
         async def vendor_quickjs_asset(filename: str):

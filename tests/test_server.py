@@ -1178,6 +1178,12 @@ def test_webui_static_serving(tmp_path):
     (tmp_path / "manifest.webmanifest").write_text('{"name":"RKLLM"}', encoding="utf-8")
     (tmp_path / "sw.js").write_text("// sw", encoding="utf-8")
     (tmp_path / "icon.svg").write_text("<svg></svg>", encoding="utf-8")
+    (tmp_path / "icon-maskable.svg").write_text("<svg>mask</svg>", encoding="utf-8")
+    (tmp_path / "favicon.ico").write_bytes(b"\x00\x00\x01\x00ICO")
+    (tmp_path / "apple-touch-icon.png").write_bytes(b"\x89PNGAPPLE")
+    (tmp_path / "icon-192.png").write_bytes(b"\x89PNG192")
+    (tmp_path / "icon-512.png").write_bytes(b"\x89PNG512")
+    (tmp_path / "icon-maskable-512.png").write_bytes(b"\x89PNGMASK512")
 
     fake = MockStreamingRKLLMLib()
     cfg = ServerConfig(
@@ -1199,6 +1205,12 @@ def test_webui_static_serving(tmp_path):
             ("/manifest.webmanifest", "application/manifest+json", b"RKLLM"),
             ("/sw.js", "application/javascript", b"// sw"),
             ("/icon.svg", "image/svg+xml", b"<svg>"),
+            ("/icon-maskable.svg", "image/svg+xml", b"<svg>mask</svg>"),
+            ("/favicon.ico", "image/x-icon", b"ICO"),
+            ("/apple-touch-icon.png", "image/png", b"PNGAPPLE"),
+            ("/icon-192.png", "image/png", b"PNG192"),
+            ("/icon-512.png", "image/png", b"PNG512"),
+            ("/icon-maskable-512.png", "image/png", b"PNGMASK512"),
         ]:
             status, headers, body = await asgi_request(app, "GET", path)
             assert status == 200, path

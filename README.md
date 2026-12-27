@@ -450,11 +450,9 @@ Notes for Pi:
 - **`contextWindow` & `maxTokens`**: Match `contextWindow` to `max_context_len` (`16384`, with `maxTokens: 4096`, `<= contextWindow`) configured in `rkllm.toml` / `rkllm serve` so Pi triggers auto-compaction before hitting the NPU runtime context limit.
 - **`input: ["text", "image"]`**: Enables sending images when the matching `.rknn` vision encoder is configured (change to `["text"]` if running text-only).
 
-Select any registered model by its Server model ID:
+Select `Qwen/Qwen3.5-4B` (recommended for Pi on Mind2 — W8A8 is significantly more reliable for tool calling than the W4A8 9B models with `--thinking off`), or any other registered model ID:
 
 ```bash
-pi --provider mind2 --model ornith-ai/Ornith-1.5-9B
-pi --provider mind2 --model Qwen/Qwen3.5-9B
 pi --provider mind2 --model Qwen/Qwen3.5-4B
 ```
 
@@ -464,7 +462,7 @@ Or switch interactively inside a running Pi session with `/model`, or set it as 
 {
   "$schema": "https://pi.dev/schemas/settings.schema.json",
   "defaultProvider": "mind2",
-  "defaultModel": "ornith-ai/Ornith-1.5-9B",
+  "defaultModel": "Qwen/Qwen3.5-4B",
   "defaultThinkingLevel": "off",
   "httpIdleTimeoutMs": 0,
   "retry": {
@@ -480,14 +478,14 @@ Or switch interactively inside a running Pi session with `/model`, or set it as 
 }
 ```
 
-##### Optional Pi Extension (`extensions/rkllm-local.ts`)
+##### Recommended Pi Extension (`extensions/rkllm-local.ts`)
 
-This repository includes a Pi extension at [`extensions/rkllm-local.ts`](extensions/rkllm-local.ts) tuned for local RKLLM models (especially `Qwen/Qwen3.5-4B`):
+This repository includes a Pi extension at [`extensions/rkllm-local.ts`](extensions/rkllm-local.ts) tuned for `Qwen/Qwen3.5-4B` on Mind2 / RKLLM:
 
-- Strips Pi's ~1 KB `<docs>` harness reference from the system prompt and appends concise small-model coding rules (small incremental `write` calls, no redundant `mkdir -p`/`find`, `node --check` verification) while keeping the prompt deterministic for prefix caching.
-- Sends a stable per-session `prompt_cache_key` so `rkllm serve`'s managed disk prompt cache keeps one up-to-date snapshot per Pi session.
-- Overrides `presence_penalty: 0.0` and `temperature: 0.4` when thinking is `off` (preventing high server-side `presence_penalty` from corrupting repeated tokens in filenames and indentation).
-- Blocks malformed trailing-dot `write` paths (such as `css/style.` or `js/sound.`) so the model immediately retries with the full filename.
+- Strips Pi's ~250-token `<docs>` harness reference from the system prompt and appends concise 4B coding rules (relative paths, prefer `write` over brittle `edit` on short files, built-in `assert` over Mocha/Jest, no redundant `mkdir -p`/`ls`/`find`, `node --check` verification) while keeping the prompt deterministic for prefix checkpoint reuse.
+- Forces clean non-thinking coding sampling (`repeat_penalty: 1.0`, `presence_penalty: 0.0`, `frequency_penalty: 0.0`, `temperature: 0.6`), preventing repetition penalties from causing double-space drift, failed `edit` whitespace matches, or dropped filename extensions.
+- Sends a stable per-session `prompt_cache_key` (used by full-attention models with inline disk prompt caching; harmless on checkpointed models).
+- Blocks malformed trailing-dot `write` paths (such as `css/style.` or `test_todo.`) with a content-inferred extension suggestion, and blocks stuck identical repeated tool calls after 2 retries.
 
 Install it using any of Pi's standard methods:
 

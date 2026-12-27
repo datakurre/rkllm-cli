@@ -188,6 +188,7 @@ class ServeFileConfig:
     webui_dir: str | None = None
     webui_title: str | None = None
     web_fetch: bool | None = None
+    pdf_extract: bool | None = None
     pyodide_cache: bool | None = None
     pyodide_cache_dir: str | None = None
     pyodide_max_cache_mb: int | None = None
@@ -431,6 +432,9 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
             else None
         ),
         web_fetch=bool(server_sec["web_fetch"]) if "web_fetch" in server_sec else None,
+        pdf_extract=(
+            bool(server_sec["pdf_extract"]) if "pdf_extract" in server_sec else None
+        ),
         pyodide_cache=(
             bool(server_sec["pyodide_cache"]) if "pyodide_cache" in server_sec else None
         ),

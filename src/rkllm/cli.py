@@ -643,6 +643,13 @@ def serve(
             help="Enable SSRF-hardened POST /v1/tools/fetch endpoint for WebUI web_fetch tool.",
         ),
     ] = True,
+    pdf_extract: Annotated[
+        bool,
+        typer.Option(
+            "--pdf-extract/--no-pdf-extract",
+            help="Enable POST /v1/tools/pdf endpoint for server-side PDF text extraction.",
+        ),
+    ] = True,
     pyodide_cache: Annotated[
         bool,
         typer.Option(
@@ -838,6 +845,11 @@ def serve(
             if (_from_cli("web_fetch") or file_cfg.web_fetch is None)
             else file_cfg.web_fetch
         )
+        eff_pdf_extract = (
+            pdf_extract
+            if (_from_cli("pdf_extract") or file_cfg.pdf_extract is None)
+            else file_cfg.pdf_extract
+        )
         eff_pyodide_cache = (
             pyodide_cache
             if (_from_cli("pyodide_cache") or file_cfg.pyodide_cache is None)
@@ -986,6 +998,7 @@ def serve(
             webui_dir=eff_webui_dir if eff_webui else None,
             webui_title=eff_webui_title,
             enable_web_fetch=eff_web_fetch,
+            enable_pdf_extract=eff_pdf_extract,
             enable_pyodide_cache=eff_pyodide_cache,
             pyodide_cache_dir=eff_pyodide_cache_dir,
             pyodide_max_cache_mb=eff_pyodide_max_cache_mb,
@@ -1068,6 +1081,7 @@ def serve(
             webui_dir=webui_dir if webui else None,
             webui_title=webui_title,
             enable_web_fetch=False if offline else web_fetch,
+            enable_pdf_extract=pdf_extract,
             enable_pyodide_cache=pyodide_cache,
             pyodide_cache_dir=pyodide_cache_dir,
             pyodide_max_cache_mb=pyodide_max_cache_mb,
@@ -1156,6 +1170,7 @@ def serve(
         webui_dir=webui_dir if webui else None,
         webui_title=webui_title,
         enable_web_fetch=False if offline else web_fetch,
+        enable_pdf_extract=pdf_extract,
         enable_pyodide_cache=pyodide_cache,
         pyodide_cache_dir=pyodide_cache_dir,
         pyodide_max_cache_mb=pyodide_max_cache_mb,

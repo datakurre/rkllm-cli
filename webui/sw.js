@@ -1,11 +1,17 @@
-const CACHE_NAME = "rkllm-pwa-v14";
+const CACHE_NAME = "rkllm-pwa-v15";
 const CORE_STATIC_ASSETS = [
   "/",
   "/index.html",
   "/sandbox.html",
   "/elm.js",
   "/manifest.webmanifest",
-  "/icon.svg"
+  "/icon.svg",
+  "/icon-maskable.svg",
+  "/favicon.ico",
+  "/apple-touch-icon.png",
+  "/icon-192.png",
+  "/icon-512.png",
+  "/icon-maskable-512.png"
 ];
 const OPTIONAL_VENDOR_ASSETS = [
   "/vendor/quickjs/quickjs.js",

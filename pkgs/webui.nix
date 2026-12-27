@@ -57,6 +57,12 @@ stdenv.mkDerivation {
       ../webui/manifest.webmanifest
       ../webui/sw.js
       ../webui/icon.svg
+      ../webui/icon-maskable.svg
+      ../webui/favicon.ico
+      ../webui/apple-touch-icon.png
+      ../webui/icon-192.png
+      ../webui/icon-512.png
+      ../webui/icon-maskable-512.png
     ];
   };
 
@@ -111,7 +117,7 @@ stdenv.mkDerivation {
   installPhase = ''
     runHook preInstall
     mkdir -p $out/vendor/quickjs $out/vendor/pyodide $out/vendor/docs
-    cp index.html sandbox.html elm.js manifest.webmanifest sw.js icon.svg $out/
+    cp index.html sandbox.html elm.js manifest.webmanifest sw.js icon.svg icon-maskable.svg favicon.ico apple-touch-icon.png icon-192.png icon-512.png icon-maskable-512.png $out/
     cp vendor/quickjs/quickjs.js vendor/quickjs/emscripten-module.wasm $out/vendor/quickjs/
     cp vendor/pyodide/pyodide-lock.json $out/vendor/pyodide/
     cp vendor/docs/docs-parser.js $out/vendor/docs/
