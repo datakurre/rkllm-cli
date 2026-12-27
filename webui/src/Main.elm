@@ -6,6 +6,8 @@ import Html.Attributes as Attr
 import Html.Events as Events
 import Html.Keyed
 import Http
+import I18n
+import I18n.Types exposing (SkippedFileReason(..))
 import Icons
 import Json.Decode as Decode exposing (Decoder)
 import Json.Encode as Encode
@@ -131,6 +133,7 @@ maxToolRounds =
 type alias Flags =
     { savedState : Maybe PersistedState
     , nowMs : Int
+    , browserLanguages : List String
     }
 
 
@@ -154,6 +157,8 @@ type alias Settings =
     , confirmWebFetch : Bool
     , autoTrimContext : Bool
     , theme : String
+    , language : String
+    , promptLanguage : String
     }
 
 
@@ -361,6 +366,8 @@ type alias BatchForm =
     , model : String
     , title : String
     , language : String
+    , customLanguage : Bool
+    , languageTouched : Bool
     , prompt : String
     , schemaFields : String
     , reducePrompt : String
@@ -374,12 +381,14 @@ type alias BatchForm =
     }
 
 
-defaultBatchForm : BatchForm
-defaultBatchForm =
+defaultBatchForm : String -> BatchForm
+defaultBatchForm defaultLang =
     { preset = "describe_images"
     , model = ""
     , title = ""
-    , language = "en"
+    , language = defaultLang
+    , customLanguage = False
+    , languageTouched = False
     , prompt = ""
     , schemaFields = "date, vendor, total, vat, currency, category, notes"
     , reducePrompt = ""
@@ -432,10 +441,15 @@ type alias HealthInfo =
     }
 
 
+type HealthErrorKind
+    = HealthDisconnected
+    | HealthOffline
+
+
 type HealthState
     = HealthLoading
     | HealthOk HealthInfo
-    | HealthError String
+    | HealthError HealthErrorKind
 
 
 type alias PendingApproval =
@@ -465,6 +479,7 @@ type alias Model =
     , nextConvSeq : Int
     , draft : String
     , settings : Settings
+    , browserLanguages : List String
     , health : HealthState
     , pyodidePackages : Maybe (List String)
     , switchingModel : Maybe String
@@ -510,13 +525,50 @@ defaultSettings =
     , confirmWebFetch = True
     , autoTrimContext = True
     , theme = "auto"
+    , language = "auto"
+    , promptLanguage = "auto"
     }
+
+
+activeLang : Model -> I18n.Lang
+activeLang model =
+    I18n.resolveLang model.browserLanguages model.settings.language
+
+
+activeTranslations : Model -> I18n.Translations
+activeTranslations model =
+    I18n.translations (activeLang model)
+
+
+defaultBatchLanguageFor : List String -> Settings -> String
+defaultBatchLanguageFor browserLangs settings =
+    if settings.promptLanguage == "fi" || settings.promptLanguage == "en" then
+        settings.promptLanguage
+
+    else
+        I18n.langCode (I18n.resolveLang browserLangs settings.language)
+
+
+conversationTitle : I18n.Translations -> Conversation -> String
+conversationTitle t conv =
+    let
+        trimmed =
+            String.trim conv.title
+    in
+    if List.isEmpty conv.messages && (String.isEmpty trimmed || trimmed == "New chat" || trimmed == "Uusi keskustelu") then
+        t.newChat
+
+    else if String.isEmpty trimmed then
+        t.newChat
+
+    else
+        conv.title
 
 
 newConversation : String -> Conversation
 newConversation convId =
     { id = convId
-    , title = "New chat"
+    , title = ""
     , messages = []
     , pendingJob = Nothing
     , queuedPrompts = []
@@ -528,7 +580,7 @@ init rawFlags =
     let
         flags =
             Decode.decodeValue flagsDecoder rawFlags
-                |> Result.withDefault { savedState = Nothing, nowMs = 1 }
+                |> Result.withDefault { savedState = Nothing, nowMs = 1, browserLanguages = [ "en" ] }
 
         initState =
             case flags.savedState of
@@ -601,6 +653,7 @@ init rawFlags =
             , nextConvSeq = flags.nowMs + 1
             , draft = ""
             , settings = initState.settings
+            , browserLanguages = flags.browserLanguages
             , health = HealthLoading
             , pyodidePackages = Nothing
             , switchingModel = Nothing
@@ -625,7 +678,7 @@ init rawFlags =
             , drawerTab = ChatsTab
             , copiedBlockId = Nothing
             , appView = ChatView
-            , batchForm = defaultBatchForm
+            , batchForm = defaultBatchForm (defaultBatchLanguageFor flags.browserLanguages initState.settings)
             , batchList = []
             , selectedBatch = Nothing
             , batchLoading = False
@@ -697,6 +750,8 @@ type Msg
     | UpdateMaxTokens String
     | UpdateApiKey String
     | UpdateTheme String
+    | UpdateLanguage String
+    | UpdatePromptLanguage String
     | ClearKvCache
     | GotClearKvCache (Result Http.Error ())
     | CopyCode String String
@@ -713,6 +768,7 @@ type Msg
     | UpdateBatchPreset String
     | UpdateBatchModel String
     | UpdateBatchTitle String
+    | SelectBatchLanguageMode String
     | UpdateBatchLanguage String
     | UpdateBatchPrompt String
     | UpdateBatchSchemaFields String
@@ -789,6 +845,10 @@ attachPendingJobsCmd model =
 
 update : Msg -> Model -> ( Model, Cmd Msg )
 update msg model =
+    let
+        t =
+            activeTranslations model
+    in
     case msg of
         GotHealth (Ok info) ->
             let
@@ -802,7 +862,7 @@ update msg model =
             ( { model | health = HealthOk info }, pyCmd )
 
         GotHealth (Err _) ->
-            ( { model | health = HealthError "Disconnected" }, Cmd.none )
+            ( { model | health = HealthError HealthDisconnected }, Cmd.none )
 
         GotPyodideAvailable rawVal ->
             case Decode.decodeValue pyodideAvailableDecoder rawVal of
@@ -826,7 +886,7 @@ update msg model =
                     ( { model | health = HealthOk info }, pyCmd )
 
                 Ok Nothing ->
-                    ( { model | health = HealthError "Offline" }, Cmd.none )
+                    ( { model | health = HealthError HealthOffline }, Cmd.none )
 
                 Err _ ->
                     ( model, Cmd.none )
@@ -860,7 +920,7 @@ update msg model =
                 ( { model
                     | switchingModel = Just targetModel
                     , errorBanner = Nothing
-                    , statusNotice = Just ("Loading " ++ targetModel ++ " on NPU…")
+                    , statusNotice = Just (t.loadingModelOnNpu targetModel)
                   }
                 , postSelectModel model.settings.apiKey targetModel
                 )
@@ -879,7 +939,7 @@ update msg model =
                 , switchingModel = Nothing
                 , pendingPhotos = nextPhotos
                 , errorBanner = Nothing
-                , statusNotice = Just ("Switched to " ++ info.model ++ ".")
+                , statusNotice = Just (t.switchedToModel info.model)
               }
             , Cmd.none
             )
@@ -887,7 +947,7 @@ update msg model =
         GotSwitchModel (Err _) ->
             ( { model
                 | switchingModel = Nothing
-                , errorBanner = Just "Failed to switch NPU model. Check API key or server logs."
+                , errorBanner = Just t.failedSwitchModel
                 , statusNotice = Nothing
               }
             , fetchHealth
@@ -917,7 +977,7 @@ update msg model =
                                             { m
                                                 | toolQueue = []
                                                 , pendingApproval = Nothing
-                                                , statusNotice = Just "Cancelled."
+                                                , statusNotice = Just t.cancelled
                                             }
                                        )
                         in
@@ -927,7 +987,7 @@ update msg model =
                         ( { baseModel
                             | toolQueue = []
                             , pendingApproval = Nothing
-                            , statusNotice = Just "Cancelling job…"
+                            , statusNotice = Just t.cancellingJob
                           }
                         , cancelJob
                             (Encode.object
@@ -953,7 +1013,7 @@ update msg model =
                             | runningTool = Nothing
                             , toolQueue = []
                             , pendingApproval = Nothing
-                            , statusNotice = Just "Tool execution stopped."
+                            , statusNotice = Just t.toolStopped
                           }
                         , abortTool ()
                         )
@@ -963,7 +1023,7 @@ update msg model =
                             | runningTool = Nothing
                             , toolQueue = []
                             , pendingApproval = Nothing
-                            , statusNotice = Just "Cancelled."
+                            , statusNotice = Just t.cancelled
                           }
                         , Cmd.none
                         )
@@ -1100,7 +1160,7 @@ update msg model =
                                 | toolQueue = []
                                 , pendingApproval = Nothing
                                 , forceNextPrompt = True
-                                , statusNotice = Just "Stopping current generation to send queued prompt…"
+                                , statusNotice = Just t.stoppingToSendQueued
                               }
                             , cancelJob
                                 (Encode.object
@@ -1118,7 +1178,7 @@ update msg model =
                                 | toolQueue = []
                                 , pendingApproval = Nothing
                                 , forceNextPrompt = True
-                                , statusNotice = Just "Stopping current generation to send queued prompt…"
+                                , statusNotice = Just t.stoppingToSendQueued
                               }
                             , abortStream ()
                             )
@@ -1186,7 +1246,7 @@ update msg model =
                         let
                             finalModel =
                                 if not (List.isEmpty pendingCalls) then
-                                    { updated | statusNotice = Just "Reached max tool rounds (5)." }
+                                    { updated | statusNotice = Just (t.maxToolRoundsReached maxToolRounds) }
 
                                 else
                                     updated
@@ -1226,7 +1286,7 @@ update msg model =
                                                     Nothing
 
                                                 else
-                                                    Just "Generation stopped."
+                                                    Just t.generationStopped
                                         }
                                    )
                     in
@@ -1242,15 +1302,18 @@ update msg model =
                         , Cmd.batch [ persist updated, fetchHealth ]
                         )
 
-                Ok (StreamError errMsg) ->
+                Ok (StreamError errCode errMsg) ->
                     let
+                        localizedErr =
+                            localizePortError t errCode errMsg
+
                         updated =
                             { model
                                 | streaming = False
                                 , toolQueue = []
                                 , pendingApproval = Nothing
                                 , forceNextPrompt = False
-                                , errorBanner = Just errMsg
+                                , errorBanner = Just localizedErr
                             }
                     in
                     ( updated, Cmd.batch [ persist updated, fetchHealth ] )
@@ -1266,7 +1329,7 @@ update msg model =
                             { model
                                 | pendingApproval = Nothing
                                 , runningTool = Just pending.call
-                                , statusNotice = Just ("Running " ++ pending.call.name ++ "…")
+                                , statusNotice = Just (t.runningToolName pending.call.name)
                             }
                     in
                     ( nextModel, dispatchToolCall nextModel pending.call )
@@ -1357,7 +1420,7 @@ update msg model =
                                 stoppedModel =
                                     { withResult
                                         | toolQueue = []
-                                        , statusNotice = Just "Stopped after 3 identical tool errors."
+                                        , statusNotice = Just (t.stoppedRepeatedToolErrors 3)
                                     }
                             in
                             maybeRunNextQueued stoppedModel
@@ -1390,7 +1453,7 @@ update msg model =
                     in
                     ( { model
                         | attachedFiles = merged
-                        , statusNotice = Just ("Attached " ++ String.fromInt (List.length newFiles) ++ " local file(s) for browser WASM analysis.")
+                        , statusNotice = Just (t.attachedLocalFiles (List.length newFiles))
                       }
                     , Cmd.none
                     )
@@ -1399,18 +1462,18 @@ update msg model =
                     ( model, Cmd.none )
 
         FilesSkipped rawVal ->
-            case Decode.decodeValue (Decode.list Decode.string) rawVal of
-                Ok skippedNames ->
-                    if List.isEmpty skippedNames then
+            case Decode.decodeValue (Decode.list skippedFileDecoder) rawVal of
+                Ok skippedItems ->
+                    if List.isEmpty skippedItems then
                         ( model, Cmd.none )
 
                     else
+                        let
+                            formatted =
+                                List.map (\( fname, reason ) -> t.formatSkippedFile fname reason) skippedItems
+                        in
                         ( { model
-                            | errorBanner =
-                                Just
-                                    ("Skipped attachment(s): "
-                                        ++ String.join ", " skippedNames
-                                    )
+                            | errorBanner = Just (t.skippedAttachments formatted)
                           }
                         , Cmd.none
                         )
@@ -1446,7 +1509,7 @@ update msg model =
                     in
                     if not visionReady then
                         ( { model
-                            | errorBanner = Just "Server is running without --vision-model; photo input is unavailable."
+                            | errorBanner = Just t.visionUnavailableError
                           }
                         , Cmd.none
                         )
@@ -1457,7 +1520,7 @@ update msg model =
                     else
                         ( { model
                             | pendingPhotos = merged
-                            , statusNotice = Just ("Attached " ++ String.fromInt (List.length merged) ++ " photo(s) for multimodal vision.")
+                            , statusNotice = Just (t.attachedPhotosNotice (List.length merged))
                           }
                         , Cmd.none
                         )
@@ -1849,7 +1912,7 @@ update msg model =
                         trimConversationInPlace targetBudget conv.messages
                 in
                 if droppedCount <= 0 then
-                    ( { model | statusNotice = Just "Nothing older to trim — only the latest turn remains." }, Cmd.none )
+                    ( { model | statusNotice = Just t.nothingOlderToTrim }, Cmd.none )
 
                 else
                     let
@@ -1866,12 +1929,7 @@ update msg model =
                                         )
                                         model.conversations
                                 , errorBanner = Nothing
-                                , statusNotice =
-                                    Just
-                                        ("Trimmed "
-                                            ++ String.fromInt droppedCount
-                                            ++ " older message(s) to free context."
-                                        )
+                                , statusNotice = Just (t.trimmedOlderMessages droppedCount)
                             }
                     in
                     ( updated, persist updated )
@@ -1910,7 +1968,7 @@ update msg model =
                                 { updated
                                     | pendingApproval = Nothing
                                     , runningTool = Just pending.call
-                                    , statusNotice = Just ("Running " ++ pending.call.name ++ "…")
+                                    , statusNotice = Just (t.runningToolName pending.call.name)
                                 }
                         in
                         ( running, Cmd.batch [ saveCmd, dispatchToolCall running pending.call ] )
@@ -1936,16 +1994,57 @@ update msg model =
         UpdateTheme val ->
             updateSettings (\s -> { s | theme = val }) model
 
+        UpdateLanguage val ->
+            let
+                ( updated, saveCmd ) =
+                    updateSettings (\s -> { s | language = val }) model
+
+                bf =
+                    updated.batchForm
+
+                nextBf =
+                    if bf.languageTouched then
+                        bf
+
+                    else
+                        { bf | language = defaultBatchLanguageFor updated.browserLanguages updated.settings, customLanguage = False }
+            in
+            ( { updated | batchForm = nextBf }, saveCmd )
+
+        UpdatePromptLanguage val ->
+            let
+                normalized =
+                    if val == "fi" || val == "en" then
+                        val
+
+                    else
+                        "auto"
+
+                ( updated, saveCmd ) =
+                    updateSettings (\s -> { s | promptLanguage = normalized }) model
+
+                bf =
+                    updated.batchForm
+
+                nextBf =
+                    if bf.languageTouched then
+                        bf
+
+                    else
+                        { bf | language = defaultBatchLanguageFor updated.browserLanguages updated.settings, customLanguage = False }
+            in
+            ( { updated | batchForm = nextBf }, saveCmd )
+
         ClearKvCache ->
-            ( { model | statusNotice = Just "Clearing NPU KV cache..." }
+            ( { model | statusNotice = Just t.clearingKvCache }
             , postClearKvCache model.settings.apiKey
             )
 
         GotClearKvCache (Ok ()) ->
-            ( { model | statusNotice = Just "NPU KV cache cleared." }, fetchHealth )
+            ( { model | statusNotice = Just t.kvCacheCleared }, fetchHealth )
 
         GotClearKvCache (Err _) ->
-            ( { model | errorBanner = Just "Failed to clear NPU KV cache." }, Cmd.none )
+            ( { model | errorBanner = Just t.failedClearKvCache }, Cmd.none )
 
         CopyCode blockId content ->
             ( { model | copiedBlockId = Just blockId }, copyText content )
@@ -1955,7 +2054,7 @@ update msg model =
                 payload =
                     encodeTranscriptExport fmt model
             in
-            ( { model | statusNotice = Just ("Downloaded transcript (." ++ fmt ++ ").") }
+            ( { model | statusNotice = Just (t.downloadedTranscript fmt) }
             , downloadTranscript payload
             )
 
@@ -2085,12 +2184,46 @@ update msg model =
             in
             ( { model | batchForm = { bf | title = val } }, Cmd.none )
 
+        SelectBatchLanguageMode mode ->
+            let
+                bf =
+                    model.batchForm
+            in
+            if mode == "custom" then
+                ( { model
+                    | batchForm =
+                        { bf
+                            | customLanguage = True
+                            , languageTouched = True
+                            , language =
+                                if bf.language == "en" || bf.language == "fi" then
+                                    ""
+
+                                else
+                                    bf.language
+                        }
+                  }
+                , Cmd.none
+                )
+
+            else
+                ( { model
+                    | batchForm =
+                        { bf
+                            | customLanguage = False
+                            , languageTouched = True
+                            , language = mode
+                        }
+                  }
+                , Cmd.none
+                )
+
         UpdateBatchLanguage val ->
             let
                 bf =
                     model.batchForm
             in
-            ( { model | batchForm = { bf | language = val } }, Cmd.none )
+            ( { model | batchForm = { bf | language = val, languageTouched = True } }, Cmd.none )
 
         UpdateBatchPrompt val ->
             let
@@ -2173,10 +2306,10 @@ update msg model =
                     String.toFloat (String.trim bf.ttlHours) |> Maybe.withDefault 72
             in
             if bf.preset == "url_digest" && List.isEmpty urls then
-                ( { model | errorBanner = Just "Paste at least one URL (one per line) to start a URL Digest batch." }, Cmd.none )
+                ( { model | errorBanner = Just t.batchNeedUrlError }, Cmd.none )
 
             else if bf.preset /= "url_digest" && List.isEmpty bf.selectedFiles then
-                ( { model | errorBanner = Just "Select at least one file before starting the batch." }, Cmd.none )
+                ( { model | errorBanner = Just t.batchNeedFileError }, Cmd.none )
 
             else
                 let
@@ -2186,6 +2319,17 @@ update msg model =
 
                         else
                             List.length bf.selectedFiles
+
+                    effectiveBatchLang =
+                        let
+                            trimmedLang =
+                                String.trim bf.language
+                        in
+                        if String.isEmpty trimmedLang then
+                            defaultBatchLanguageFor model.browserLanguages model.settings
+
+                        else
+                            trimmedLang
                 in
                 ( { model
                     | batchForm = { bf | uploading = True, uploadDone = 0, uploadTotal = totalItems }
@@ -2198,7 +2342,7 @@ update msg model =
                         , ( "preset", Encode.string bf.preset )
                         , ( "model", Encode.string chosenModel )
                         , ( "title", Encode.string (String.trim bf.title) )
-                        , ( "language", Encode.string (String.trim bf.language) )
+                        , ( "language", Encode.string effectiveBatchLang )
                         , ( "prompt", Encode.string (String.trim bf.prompt) )
                         , ( "schemaFields", Encode.list Encode.string schemaList )
                         , ( "reducePrompt", Encode.string (String.trim bf.reducePrompt) )
@@ -2221,7 +2365,7 @@ update msg model =
             )
 
         ExportBatch batchId fmt ->
-            ( { model | statusNotice = Just ("Downloading batch export (" ++ fmt ++ ")…") }
+            ( { model | statusNotice = Just (t.batchDownloadingExport fmt) }
             , batchAction
                 (Encode.object
                     [ ( "action", Encode.string "export" )
@@ -2248,7 +2392,7 @@ update msg model =
                     )
 
                 AudioRecording ->
-                    ( { model | audioState = AudioTranscribing, statusNotice = Just "Transcribing voice input…" }
+                    ( { model | audioState = AudioTranscribing, statusNotice = Just t.voiceTranscribingStart }
                     , audioAction
                         (Encode.object
                             [ ( "action", Encode.string "stop" )
@@ -2265,7 +2409,7 @@ update msg model =
                 Ok "recording" ->
                     ( { model
                         | audioState = AudioRecording
-                        , statusNotice = Just "Recording voice… click the stop icon when finished."
+                        , statusNotice = Just t.voiceRecordingNotice
                         , errorBanner = Nothing
                       }
                     , Cmd.none
@@ -2274,7 +2418,7 @@ update msg model =
                 Ok "transcribing" ->
                     ( { model
                         | audioState = AudioTranscribing
-                        , statusNotice = Just "Transcribing audio…"
+                        , statusNotice = Just t.voiceTranscribingAudio
                         , errorBanner = Nothing
                       }
                     , Cmd.none
@@ -2302,10 +2446,10 @@ update msg model =
                         , draft = nextDraft
                         , statusNotice =
                             if String.isEmpty txt then
-                                Just "No speech detected in audio."
+                                Just t.voiceNoSpeech
 
                             else
-                                Just "Transcribed audio into message draft."
+                                Just t.voiceTranscribedNotice
                       }
                     , Cmd.none
                     )
@@ -2315,9 +2459,23 @@ update msg model =
 
                 Ok "error" ->
                     let
-                        errMsg =
+                        errCode =
+                            Decode.decodeValue (Decode.field "code" Decode.string) rawVal
+                                |> Result.withDefault ""
+
+                        rawErrMsg =
                             Decode.decodeValue (Decode.field "message" Decode.string) rawVal
-                                |> Result.withDefault "Audio transcription failed."
+                                |> Result.withDefault ""
+
+                        errMsg =
+                            if not (String.isEmpty errCode) then
+                                localizePortError t errCode rawErrMsg
+
+                            else if String.isEmpty rawErrMsg then
+                                t.voiceFailedDefault
+
+                            else
+                                rawErrMsg
                     in
                     ( { model
                         | audioState = AudioIdle
@@ -2334,6 +2492,34 @@ update msg model =
             ( model, Cmd.none )
 
 
+localizePortError : I18n.Translations -> String -> String -> String
+localizePortError t code fallback =
+    case code of
+        "network_error" ->
+            t.errNetwork
+
+        "stream_unavailable" ->
+            t.errStreamUnavailable
+
+        "job_failed" ->
+            t.errJobFailed
+
+        "missing_job_id" ->
+            t.errMissingJobId
+
+        "job_submit_network" ->
+            t.errJobSubmitNetwork
+
+        "mic_requires_https" ->
+            t.errMicRequiresHttps
+
+        "mic_permission_denied" ->
+            t.errMicPermissionDenied
+
+        _ ->
+            fallback
+
+
 updateSettings : (Settings -> Settings) -> Model -> ( Model, Cmd Msg )
 updateSettings fn model =
     let
@@ -2343,9 +2529,25 @@ updateSettings fn model =
     ( updated, persist updated )
 
 
+defaultPhotoPromptFor : Model -> String
+defaultPhotoPromptFor model =
+    case model.settings.promptLanguage of
+        "fi" ->
+            (I18n.translations I18n.Fi).defaultPhotoPrompt
+
+        "en" ->
+            (I18n.translations I18n.En).defaultPhotoPrompt
+
+        _ ->
+            (activeTranslations model).defaultPhotoPrompt
+
+
 sendUserMessage : String -> Model -> ( Model, Cmd Msg )
 sendUserMessage rawText model =
     let
+        t =
+            activeTranslations model
+
         trimmed =
             String.trim rawText
 
@@ -2354,7 +2556,7 @@ sendUserMessage rawText model =
 
         effectiveContent =
             if String.isEmpty trimmed && not (List.isEmpty photos) then
-                "Describe this image."
+                defaultPhotoPromptFor model
 
             else
                 trimmed
@@ -2376,7 +2578,7 @@ sendUserMessage rawText model =
                         | nextMsgId = model.nextMsgId + 1
                         , draft = ""
                         , pendingPhotos = []
-                        , statusNotice = Just "Queued next prompt."
+                        , statusNotice = Just t.queuedNextPromptNotice
                     }
         in
         ( updated, persist updated )
@@ -2595,33 +2797,22 @@ launchAssistantStream placeholderId model =
         activeMessages =
             packedResult.messages
 
+        t =
+            activeTranslations model
+
         trimNotice =
             case ( packedResult.compactedCount, packedResult.droppedCount ) of
                 ( 0, 0 ) ->
                     model.statusNotice
 
                 ( compacted, 0 ) ->
-                    Just
-                        ("Context packed: compacted "
-                            ++ String.fromInt compacted
-                            ++ " message(s) to fit context window."
-                        )
+                    Just (t.contextPackedCompacted compacted)
 
                 ( 0, dropped ) ->
-                    Just
-                        ("Context packed: trimmed "
-                            ++ String.fromInt dropped
-                            ++ " older message(s) to fit context window."
-                        )
+                    Just (t.contextPackedTrimmed dropped)
 
                 ( compacted, dropped ) ->
-                    Just
-                        ("Context packed: compacted "
-                            ++ String.fromInt compacted
-                            ++ " and trimmed "
-                            ++ String.fromInt dropped
-                            ++ " older message(s) to fit context window."
-                        )
+                    Just (t.contextPackedBoth compacted dropped)
 
         streamReq =
             encodeStreamRequest
@@ -3000,15 +3191,6 @@ trimConversationInPlace budget messages =
             ( kept, List.length oldest + moreDropped )
 
 
-formatTokensCompact : Int -> String
-formatTokensCompact n =
-    if n >= 1000 then
-        formatOneDecimal (toFloat n / 1000.0) ++ "k"
-
-    else
-        String.fromInt (max 0 n)
-
-
 setConvPendingJob : String -> Maybe PendingJob -> Model -> Model
 setConvPendingJob convId maybeJob model =
     { model
@@ -3085,6 +3267,8 @@ finishAsyncConversationTurn convId msgId stats model =
 
         isActive =
             convId == updated.activeId
+        t =
+            activeTranslations updated
     in
     if isActive then
         let
@@ -3098,7 +3282,7 @@ finishAsyncConversationTurn convId msgId stats model =
             let
                 finalModel =
                     if not (List.isEmpty pendingCalls) then
-                        { updated | statusNotice = Just "Reached max tool rounds (5)." }
+                        { updated | statusNotice = Just (t.maxToolRoundsReached maxToolRounds) }
 
                     else
                         { updated | statusNotice = Nothing }
@@ -3113,8 +3297,8 @@ finishAsyncConversationTurn convId msgId stats model =
 
             title =
                 targetConv
-                    |> Maybe.map .title
-                    |> Maybe.withDefault "background chat"
+                    |> Maybe.map (conversationTitle t)
+                    |> Maybe.withDefault t.backgroundChatFallback
 
             hasTools =
                 targetConv
@@ -3123,10 +3307,10 @@ finishAsyncConversationTurn convId msgId stats model =
 
             noticeText =
                 if hasTools then
-                    "Tool call ready in \"" ++ title ++ "\"."
+                    t.toolCallReadyIn title
 
                 else
-                    "Reply ready in \"" ++ title ++ "\"."
+                    t.replyReadyIn title
 
             finalModel =
                 { updated | statusNotice = Just noticeText }
@@ -3138,6 +3322,10 @@ finishAsyncConversationTurn convId msgId stats model =
 
 handleJobEvent : Decode.Value -> Model -> ( Model, Cmd Msg )
 handleJobEvent rawVal model =
+    let
+        t =
+            activeTranslations model
+    in
     case Decode.decodeValue jobEventDecoder rawVal of
         Ok (JobCreated ev) ->
             let
@@ -3180,7 +3368,7 @@ handleJobEvent rawVal model =
                         setConvPendingJob ev.convId Nothing withMsg
                             |> (\m ->
                                     { m
-                                        | errorBanner = Just (Maybe.withDefault "Background job failed." ev.errorMessage)
+                                        | errorBanner = Just (Maybe.withDefault t.backgroundJobFailed ev.errorMessage)
                                         , statusNotice = Nothing
                                     }
                                )
@@ -3197,7 +3385,7 @@ handleJobEvent rawVal model =
                                     { m
                                         | toolQueue = []
                                         , pendingApproval = Nothing
-                                        , statusNotice = Just "Generation stopped."
+                                        , statusNotice = Just t.generationStopped
                                     }
                                )
                 in
@@ -3319,7 +3507,7 @@ handleJobEvent rawVal model =
                                             Nothing
 
                                         else
-                                            Just "Generation stopped."
+                                            Just t.generationStopped
                                 }
                            )
             in
@@ -3335,6 +3523,9 @@ handleJobEvent rawVal model =
 
         Ok (JobError ev) ->
             let
+                localizedMsg =
+                    localizePortError t ev.code ev.message
+
                 updated =
                     setConvPendingJob ev.convId Nothing model
                         |> (\m ->
@@ -3342,7 +3533,7 @@ handleJobEvent rawVal model =
                                     | toolQueue = []
                                     , pendingApproval = Nothing
                                     , forceNextPrompt = False
-                                    , errorBanner = Just ev.message
+                                    , errorBanner = Just localizedMsg
                                     , statusNotice = Nothing
                                 }
                            )
@@ -3364,7 +3555,7 @@ handleJobEvent rawVal model =
                     setConvPendingJob ev.convId Nothing model
                         |> (\m ->
                                 { m
-                                    | errorBanner = Just "Background job expired or server restarted before completion."
+                                    | errorBanner = Just t.backgroundJobExpired
                                     , statusNotice = Nothing
                                 }
                            )
@@ -3434,6 +3625,9 @@ processNextToolCall model =
 
         nextCall :: rest ->
             let
+                t =
+                    activeTranslations model
+
                 mRest =
                     { model | toolQueue = rest }
             in
@@ -3451,7 +3645,7 @@ processNextToolCall model =
                         waiting =
                             { mRest
                                 | pendingApproval = Just { call = nextCall, url = targetUrl }
-                                , statusNotice = Just "Waiting for web_fetch approval…"
+                                , statusNotice = Just t.waitingWebFetchApproval
                             }
                     in
                     ( waiting, Cmd.batch [ persist waiting, scrollBottom () ] )
@@ -3461,7 +3655,7 @@ processNextToolCall model =
                         running =
                             { mRest
                                 | runningTool = Just nextCall
-                                , statusNotice = Just ("Fetching " ++ targetUrl ++ "…")
+                                , statusNotice = Just (t.fetchingUrl targetUrl)
                             }
                     in
                     ( running, Cmd.batch [ persist running, dispatchToolCall running nextCall, scrollBottom () ] )
@@ -3470,19 +3664,19 @@ processNextToolCall model =
                 let
                     label =
                         if nextCall.name == "run_python" then
-                            "Running Python WASM sandbox…"
+                            t.runningPythonSandbox
 
                         else if nextCall.name == "read_document" then
-                            "Reading attached document…"
+                            t.readingAttachedDoc
 
                         else if nextCall.name == "search_document" then
-                            "Searching attached document…"
+                            t.searchingAttachedDoc
 
                         else if nextCall.name == "run_js" then
-                            "Running JS WASM sandbox…"
+                            t.runningJsSandbox
 
                         else
-                            "Running tool " ++ nextCall.name ++ "…"
+                            t.runningGenericTool nextCall.name
 
                     running =
                         { mRest
@@ -3628,18 +3822,6 @@ isSafeDataImageUrl url =
 isSafeDataFileUrl : String -> Bool
 isSafeDataFileUrl url =
     String.startsWith "data:" url && String.contains ";base64," url
-
-
-formatGeneratedFileSize : Int -> String
-formatGeneratedFileSize bytes =
-    if bytes < 1024 then
-        String.fromInt bytes ++ " B"
-
-    else if bytes < 1024 * 1024 then
-        String.fromInt (bytes // 1024) ++ " KB"
-
-    else
-        String.fromFloat (toFloat ((bytes * 10) // (1024 * 1024)) / 10) ++ " MB"
 
 
 promptContainsExactUrl : String -> String -> Bool
@@ -4071,11 +4253,14 @@ activeConversation model =
 view : Model -> Html Msg
 view model =
     let
+        t =
+            activeTranslations model
+
         conv =
             activeConversation model
     in
     div [ Attr.class "app" ]
-        [ a [ Attr.href "#main-content", Attr.class "skip-link" ] [ text "Skip to main content" ]
+        [ a [ Attr.href "#main-content", Attr.class "skip-link" ] [ text t.skipToMain ]
         , div
             [ Attr.classList [ ( "backdrop", True ), ( "open", model.sidebarOpen ) ]
             , Attr.attribute "aria-hidden" "true"
@@ -4187,6 +4372,9 @@ sidebarBrandTitle model =
 viewSidebar : Model -> Html Msg
 viewSidebar model =
     let
+        t =
+            activeTranslations model
+
         caps =
             serverCaps model
 
@@ -4196,7 +4384,7 @@ viewSidebar model =
     aside
         ([ Attr.id "sidebar-drawer"
          , Attr.classList [ ( "sidebar", True ), ( "open", model.sidebarOpen ) ]
-         , Attr.attribute "aria-label" "Menu and settings"
+         , Attr.attribute "aria-label" t.menuAndSettings
          , Attr.attribute "aria-hidden"
             (if model.sidebarOpen then
                 "false"
@@ -4221,8 +4409,8 @@ viewSidebar model =
                 [ button
                     [ Attr.type_ "button"
                     , Attr.class "btn-icon"
-                    , Attr.title "New chat"
-                    , Attr.attribute "aria-label" "New chat"
+                    , Attr.title t.newChat
+                    , Attr.attribute "aria-label" t.newChat
                     , Attr.disabled (isBusy model)
                     , Events.onClick NewChat
                     ]
@@ -4230,8 +4418,9 @@ viewSidebar model =
                 , button
                     [ Attr.type_ "button"
                     , Attr.class "btn-icon"
-                    , Attr.title "Close menu"
-                    , Attr.attribute "aria-label" "Close menu"
+                    , Attr.attribute "data-drawer-close" "true"
+                    , Attr.title t.closeMenu
+                    , Attr.attribute "aria-label" t.closeMenu
                     , Events.onClick CloseSidebar
                     ]
                     [ Icons.close 18 ]
@@ -4239,16 +4428,16 @@ viewSidebar model =
             ]
         , div [ Attr.class "drawer-toggles" ]
             [ viewToggleChip
-                { label = "Thinking"
-                , title = "Send enable_thinking in requests (disable to skip reasoning tokens and save context)"
+                { label = t.thinking
+                , title = t.thinkingTooltip
                 , active = model.settings.enableThinking
                 , icon = Icons.sparkles 14
                 , msg = ToggleThinking
                 }
             , if caps.webFetch then
                 viewToggleChip
-                    { label = "Web"
-                    , title = "Enable SSRF-safe web_fetch tool"
+                    { label = t.web
+                    , title = t.webTooltip
                     , active = model.settings.enableWebFetch
                     , icon = Icons.globe 14
                     , msg = ToggleWebFetch
@@ -4258,8 +4447,8 @@ viewSidebar model =
                 text ""
             , if caps.quickjs then
                 viewToggleChip
-                    { label = "JS"
-                    , title = "Enable isolated QuickJS WASM sandbox"
+                    { label = t.jsLabel
+                    , title = t.jsTooltip
                     , active = model.settings.enableJsSandbox
                     , icon = Icons.code 14
                     , msg = ToggleJsSandbox
@@ -4269,8 +4458,8 @@ viewSidebar model =
                 text ""
             , if caps.pyodide then
                 viewToggleChip
-                    { label = "Python"
-                    , title = "Enable isolated Pyodide WASM sandbox"
+                    { label = t.pythonLabel
+                    , title = t.pythonTooltip
                     , active = model.settings.enablePySandbox
                     , icon = Icons.terminal 14
                     , msg = TogglePySandbox
@@ -4279,7 +4468,7 @@ viewSidebar model =
               else
                 text ""
             ]
-        , div [ Attr.class "drawer-tabs", Attr.attribute "role" "tablist", Attr.attribute "aria-label" "Menu sections" ]
+        , div [ Attr.class "drawer-tabs", Attr.attribute "role" "tablist", Attr.attribute "aria-label" t.menuSections ]
             [ button
                 [ Attr.type_ "button"
                 , Attr.id "drawer-tab-chats"
@@ -4303,7 +4492,7 @@ viewSidebar model =
                 , Events.onClick (SelectDrawerTab ChatsTab)
                 ]
                 [ Icons.messageSquare 14
-                , span [] [ text "Chats" ]
+                , span [] [ text t.chats ]
                 ]
             , button
                 [ Attr.type_ "button"
@@ -4328,7 +4517,7 @@ viewSidebar model =
                 , Events.onClick (SelectDrawerTab SettingsTab)
                 ]
                 [ Icons.sliders 14
-                , span [] [ text "Settings" ]
+                , span [] [ text t.settings ]
                 ]
             ]
         , case model.drawerTab of
@@ -4351,7 +4540,7 @@ viewSidebar model =
                     , Attr.attribute "aria-live" "polite"
                     ]
                     [ span [ Attr.class "chat-undo-text" ]
-                        [ text ("Deleted \"" ++ undo.conversation.title ++ "\"") ]
+                        [ text (t.deletedChatNotice (conversationTitle t undo.conversation)) ]
                     , button
                         [ Attr.type_ "button"
                         , Attr.class "btn btn-sm chat-undo-btn"
@@ -4359,13 +4548,13 @@ viewSidebar model =
                         , Events.onClick UndoDeleteChat
                         ]
                         [ Icons.rotateCcw 13
-                        , span [] [ text "Undo" ]
+                        , span [] [ text t.undo ]
                         ]
                     , button
                         [ Attr.type_ "button"
                         , Attr.class "btn-icon btn-icon-xs"
-                        , Attr.title "Dismiss"
-                        , Attr.attribute "aria-label" "Dismiss undo"
+                        , Attr.title t.dismiss
+                        , Attr.attribute "aria-label" t.dismissUndo
                         , Events.onClick DismissUndoDelete
                         ]
                         [ Icons.close 12 ]
@@ -4378,8 +4567,8 @@ viewSidebar model =
                 [ button
                     [ Attr.type_ "button"
                     , Attr.class "btn btn-sm drawer-action-btn"
-                    , Attr.title "Export transcript as Markdown"
-                    , Attr.attribute "aria-label" "Export Markdown"
+                    , Attr.title t.exportMarkdownTitle
+                    , Attr.attribute "aria-label" t.exportMarkdownAria
                     , Attr.disabled (not hasMessages)
                     , Events.onClick (DownloadTranscript "md")
                     ]
@@ -4389,8 +4578,8 @@ viewSidebar model =
                 , button
                     [ Attr.type_ "button"
                     , Attr.class "btn btn-sm drawer-action-btn"
-                    , Attr.title "Export transcript + logs as JSON (API key redacted)"
-                    , Attr.attribute "aria-label" "Export JSON"
+                    , Attr.title t.exportJsonTitle
+                    , Attr.attribute "aria-label" t.exportJsonAria
                     , Attr.disabled (not hasMessages)
                     , Events.onClick (DownloadTranscript "json")
                     ]
@@ -4400,8 +4589,8 @@ viewSidebar model =
                 , button
                     [ Attr.type_ "button"
                     , Attr.class "btn btn-sm drawer-action-btn"
-                    , Attr.title "Clear NPU KV cache"
-                    , Attr.attribute "aria-label" "Clear NPU KV cache"
+                    , Attr.title t.clearKvTitle
+                    , Attr.attribute "aria-label" t.clearKvAria
                     , Attr.disabled (isBusy model)
                     , Events.onClick ClearKvCache
                     ]
@@ -4411,8 +4600,8 @@ viewSidebar model =
                 , button
                     [ Attr.type_ "button"
                     , Attr.class "btn-icon btn-icon-sm"
-                    , Attr.title "Refresh server status"
-                    , Attr.attribute "aria-label" "Refresh server status"
+                    , Attr.title t.refreshServerStatus
+                    , Attr.attribute "aria-label" t.refreshServerStatus
                     , Events.onClick RefreshHealth
                     ]
                     [ Icons.refresh 14 ]
@@ -4421,25 +4610,22 @@ viewSidebar model =
                 [ case model.health of
                     HealthOk h ->
                         span []
-                            [ text
-                                ("Ctx "
-                                    ++ String.fromInt h.maxContextLen
-                                    ++ " · "
-                                    ++ h.chatTemplate
-                                    ++ (if h.checkpoint then
-                                            " · ckpt"
-
-                                        else
-                                            ""
-                                       )
-                                )
-                            ]
+                            [ text (t.ctxSummary h.maxContextLen h.chatTemplate h.checkpoint) ]
 
                     HealthLoading ->
-                        span [] [ text "Connecting to RKLLM…" ]
+                        span [] [ text t.connectingToRkllm ]
 
-                    HealthError err ->
-                        span [] [ text err ]
+                    HealthError errKind ->
+                        span []
+                            [ text
+                                (case errKind of
+                                    HealthDisconnected ->
+                                        t.healthDisconnected
+
+                                    HealthOffline ->
+                                        t.healthOffline
+                                )
+                            ]
                 ]
             ]
         ]
@@ -4468,6 +4654,9 @@ viewToggleChip cfg =
 viewDrawerSettings : Model -> ServerCaps -> Html Msg
 viewDrawerSettings model caps =
     let
+        t =
+            activeTranslations model
+
         hasAnyTool =
             caps.webFetch || caps.quickjs || caps.pyodide
     in
@@ -4482,7 +4671,7 @@ viewDrawerSettings model caps =
             div [ Attr.class "field" ]
                 [ label
                     [ Attr.class "toggle-pill"
-                    , Attr.title "Enable all available tools and run all tool calls without confirmation"
+                    , Attr.title t.allowAllToolsTooltip
                     ]
                     [ input
                         [ Attr.type_ "checkbox"
@@ -4490,7 +4679,7 @@ viewDrawerSettings model caps =
                         , Events.onClick ToggleAllowAllTools
                         ]
                         []
-                    , span [] [ text "Allow all tool calls" ]
+                    , span [] [ text t.allowAllTools ]
                     ]
                 ]
 
@@ -4505,7 +4694,7 @@ viewDrawerSettings model caps =
                         , Events.onClick ToggleConfirmWebFetch
                         ]
                         []
-                    , span [] [ text "Confirm web_fetch URLs" ]
+                    , span [] [ text t.confirmWebFetch ]
                     ]
                 ]
 
@@ -4514,7 +4703,7 @@ viewDrawerSettings model caps =
         , div [ Attr.class "field" ]
             [ label
                 [ Attr.class "toggle-pill"
-                , Attr.title "Automatically drop oldest turns from outgoing requests when approaching the model context limit"
+                , Attr.title t.autoTrimContextTooltip
                 ]
                 [ input
                     [ Attr.type_ "checkbox"
@@ -4522,11 +4711,11 @@ viewDrawerSettings model caps =
                     , Events.onClick ToggleAutoTrimContext
                     ]
                     []
-                , span [] [ text "Auto-trim near context limit" ]
+                , span [] [ text t.autoTrimContext ]
                 ]
             ]
         , div [ Attr.class "field" ]
-            [ label [ Attr.for "setting-system-prompt" ] [ text "System Prompt" ]
+            [ label [ Attr.for "setting-system-prompt" ] [ text t.systemPrompt ]
             , textarea
                 [ Attr.id "setting-system-prompt"
                 , Attr.rows 3
@@ -4537,26 +4726,26 @@ viewDrawerSettings model caps =
             ]
         , div [ Attr.class "field-row" ]
             [ div [ Attr.class "field" ]
-                [ label [ Attr.for "setting-temperature" ] [ text "Temperature" ]
+                [ label [ Attr.for "setting-temperature" ] [ text t.temperature ]
                 , input
                     [ Attr.id "setting-temperature"
                     , Attr.type_ "number"
                     , Attr.step "0.1"
                     , Attr.min "0"
                     , Attr.max "2"
-                    , Attr.placeholder "Auto"
+                    , Attr.placeholder t.autoPlaceholder
                     , Attr.value model.settings.temperature
                     , Events.onInput UpdateTemperature
                     ]
                     []
                 ]
             , div [ Attr.class "field" ]
-                [ label [ Attr.for "setting-max-tokens" ] [ text "Max Tokens" ]
+                [ label [ Attr.for "setting-max-tokens" ] [ text t.maxTokens ]
                 , input
                     [ Attr.id "setting-max-tokens"
                     , Attr.type_ "number"
                     , Attr.min "1"
-                    , Attr.placeholder "Auto"
+                    , Attr.placeholder t.autoPlaceholder
                     , Attr.value model.settings.maxTokens
                     , Events.onInput UpdateMaxTokens
                     ]
@@ -4564,7 +4753,44 @@ viewDrawerSettings model caps =
                 ]
             ]
         , div [ Attr.class "field" ]
-            [ span [ Attr.class "field-label", Attr.id "setting-theme-label" ] [ text "Theme" ]
+            [ span [ Attr.class "field-label", Attr.id "setting-language-label" ] [ text t.languageLabel ]
+            , div
+                [ Attr.class "theme-seg"
+                , Attr.attribute "role" "radiogroup"
+                , Attr.attribute "aria-labelledby" "setting-language-label"
+                ]
+                (List.map
+                    (\( val, lbl ) ->
+                        button
+                            [ Attr.type_ "button"
+                            , Attr.classList
+                                [ ( "theme-seg-btn", True )
+                                , ( "active", model.settings.language == val )
+                                ]
+                            , Attr.attribute "role" "radio"
+                            , Attr.tabindex
+                                (if model.settings.language == val then
+                                    0
+
+                                 else
+                                    -1
+                                )
+                            , Attr.attribute "aria-checked"
+                                (if model.settings.language == val then
+                                    "true"
+
+                                 else
+                                    "false"
+                                )
+                            , Events.onClick (UpdateLanguage val)
+                            ]
+                            [ text lbl ]
+                    )
+                    [ ( "auto", t.languageAuto ), ( "en", t.languageEn ), ( "fi", t.languageFi ) ]
+                )
+            ]
+        , div [ Attr.class "field" ]
+            [ span [ Attr.class "field-label", Attr.id "setting-theme-label" ] [ text t.themeLabel ]
             , div
                 [ Attr.class "theme-seg"
                 , Attr.attribute "role" "radiogroup"
@@ -4597,15 +4823,15 @@ viewDrawerSettings model caps =
                             ]
                             [ text lbl ]
                     )
-                    [ ( "auto", "Auto" ), ( "light", "Light" ), ( "dark", "Dark" ) ]
+                    [ ( "auto", t.themeAuto ), ( "light", t.themeLight ), ( "dark", t.themeDark ) ]
                 )
             ]
         , div [ Attr.class "field" ]
-            [ label [ Attr.for "setting-api-key" ] [ text "API Key" ]
+            [ label [ Attr.for "setting-api-key" ] [ text t.apiKey ]
             , input
                 [ Attr.id "setting-api-key"
                 , Attr.type_ "password"
-                , Attr.placeholder "Optional bearer token"
+                , Attr.placeholder t.apiKeyPlaceholder
                 , Attr.value model.settings.apiKey
                 , Events.onInput UpdateApiKey
                 ]
@@ -4616,6 +4842,10 @@ viewDrawerSettings model caps =
 
 viewModelSettingField : Model -> Html Msg
 viewModelSettingField model =
+    let
+        t =
+            activeTranslations model
+    in
     case model.health of
         HealthOk h ->
             let
@@ -4654,16 +4884,16 @@ viewModelSettingField model =
             in
             div [ Attr.class "field" ]
                 [ if List.length availableModels > 1 then
-                    label [ Attr.for "setting-active-model" ] [ text "Active Chat Model" ]
+                    label [ Attr.for "setting-active-model" ] [ text t.activeChatModel ]
 
                   else
-                    span [ Attr.class "field-label" ] [ text "Active Chat Model" ]
+                    span [ Attr.class "field-label" ] [ text t.activeChatModel ]
                 , if List.length availableModels > 1 then
                     select
                         [ Attr.id "setting-active-model"
                         , Attr.class "settings-model-select"
-                        , Attr.attribute "aria-label" "Select active interactive chat model"
-                        , Attr.title "Switch active RKLLM model for interactive chat"
+                        , Attr.attribute "aria-label" t.selectChatModelAria
+                        , Attr.title t.switchChatModelTitle
                         , Attr.disabled (isBusy model)
                         , Events.onInput SelectModel
                         ]
@@ -4672,10 +4902,10 @@ viewModelSettingField model =
                                 let
                                     suffix =
                                         if model.switchingModel == Just mid || h.switchingTo == Just mid then
-                                            " (loading…)"
+                                            t.optionLoadingSuffix
 
                                         else if mid == h.model && isActiveNonInteractive then
-                                            " (batch-only)"
+                                            t.optionBatchOnlySuffix
 
                                         else
                                             ""
@@ -4700,7 +4930,7 @@ viewModelSettingField model =
                             [ text
                                 (h.model
                                     ++ (if isActiveNonInteractive then
-                                            " (batch-only)"
+                                            t.optionBatchOnlySuffix
 
                                         else
                                             ""
@@ -4713,11 +4943,7 @@ viewModelSettingField model =
                         [ Attr.style "font-size" "11.5px"
                         , Attr.style "color" "var(--text-muted)"
                         ]
-                        [ text
-                            (String.fromInt hiddenNonInteractiveCount
-                                ++ " batch-only model(s) hidden in Chat — selectable in Batches."
-                            )
-                        ]
+                        [ text (t.hiddenBatchOnlyHint hiddenNonInteractiveCount) ]
 
                   else
                     text ""
@@ -4725,20 +4951,26 @@ viewModelSettingField model =
 
         HealthLoading ->
             div [ Attr.class "field" ]
-                [ span [ Attr.class "field-label" ] [ text "Active Model" ]
-                , span [ Attr.style "font-size" "12.5px", Attr.style "color" "var(--text-muted)" ] [ text "Connecting…" ]
+                [ span [ Attr.class "field-label" ] [ text t.activeModel ]
+                , span [ Attr.style "font-size" "12.5px", Attr.style "color" "var(--text-muted)" ] [ text t.connecting ]
                 ]
 
         HealthError _ ->
             div [ Attr.class "field" ]
-                [ span [ Attr.class "field-label" ] [ text "Active Model" ]
-                , span [ Attr.style "font-size" "12.5px", Attr.style "color" "var(--danger)" ] [ text "Offline" ]
+                [ span [ Attr.class "field-label" ] [ text t.activeModel ]
+                , span [ Attr.style "font-size" "12.5px", Attr.style "color" "var(--danger)" ] [ text t.healthOffline ]
                 ]
 
 
 viewChatItem : Model -> Conversation -> Html Msg
 viewChatItem model conv =
     let
+        t =
+            activeTranslations model
+
+        title =
+            conversationTitle t conv
+
         deleteDisabled =
             not (canSwitchChat model) || conv.pendingJob /= Nothing
 
@@ -4760,14 +4992,14 @@ viewChatItem model conv =
             [ button
                 [ Attr.type_ "button"
                 , Attr.class "chat-item-swipe-action"
-                , Attr.title "Delete chat"
-                , Attr.attribute "aria-label" ("Delete " ++ conv.title)
+                , Attr.title t.deleteChat
+                , Attr.attribute "aria-label" (t.deleteNamed title)
                 , Attr.tabindex -1
                 , Attr.disabled deleteDisabled
                 , Events.onClick (DeleteChat conv.id)
                 ]
                 [ Icons.trash 15
-                , span [ Attr.class "chat-item-swipe-label" ] [ text "Delete" ]
+                , span [ Attr.class "chat-item-swipe-label" ] [ text t.delete ]
                 ]
             ]
         , div
@@ -4783,12 +5015,12 @@ viewChatItem model conv =
                 , Events.onClick (SelectChat conv.id)
                 ]
                 [ Icons.messageSquare 14
-                , span [ Attr.class "chat-item-text" ] [ text conv.title ]
+                , span [ Attr.class "chat-item-text" ] [ text title ]
                 , case conv.pendingJob of
                     Just _ ->
                         span
                             [ Attr.class "chat-pending-dot"
-                            , Attr.title "Background generation in progress"
+                            , Attr.title t.backgroundGenInProgress
                             ]
                             []
 
@@ -4798,8 +5030,8 @@ viewChatItem model conv =
             , button
                 [ Attr.type_ "button"
                 , Attr.class "chat-item-del"
-                , Attr.title "Delete chat"
-                , Attr.attribute "aria-label" ("Delete " ++ conv.title)
+                , Attr.title t.deleteChat
+                , Attr.attribute "aria-label" (t.deleteNamed title)
                 , Attr.disabled deleteDisabled
                 , Events.onClick (DeleteChat conv.id)
                 ]
@@ -4811,41 +5043,40 @@ viewChatItem model conv =
 viewTopbar : Model -> Html Msg
 viewTopbar model =
     let
+        lang =
+            activeLang model
+
+        t =
+            I18n.translations lang
+
         ( dotClass, dotTitle ) =
             case model.health of
                 HealthLoading ->
-                    ( "status-dot", "Connecting…" )
+                    ( "status-dot", t.connecting )
 
                 HealthError _ ->
-                    ( "status-dot err", "Server unreachable (Offline mode) — click to retry" )
+                    ( "status-dot err", t.serverUnreachableOffline )
 
                 HealthOk h ->
                     let
                         isSwitching =
                             model.switchingModel /= Nothing || h.switchingTo /= Nothing
-
-                        offlineSuffix =
-                            if h.offline then
-                                " · Internet offline"
-
-                            else
-                                ""
                     in
                     if isSwitching then
-                        ( "status-dot busy", h.model ++ " · Switching model (+10s reload)" ++ offlineSuffix )
+                        ( "status-dot busy", t.switchingModelDot h.model h.offline )
 
                     else if h.busy || isBusy model then
-                        ( "status-dot busy", h.model ++ " · Busy" ++ offlineSuffix ++ " (click to refresh)" )
+                        ( "status-dot busy", t.busyDot h.model h.offline )
 
                     else
-                        ( "status-dot ok", h.model ++ " · Ready" ++ offlineSuffix ++ " (click to refresh)" )
+                        ( "status-dot ok", t.readyDot h.model h.offline )
 
         openTabs =
             model.openTabIds
                 |> List.filterMap (\tid -> conversationById tid model)
 
         tabBar =
-            div [ Attr.class "chat-tabs", Attr.attribute "role" "tablist", Attr.attribute "aria-label" "Open chats" ]
+            div [ Attr.class "chat-tabs", Attr.attribute "role" "tablist", Attr.attribute "aria-label" t.openChatsAria ]
                 (List.map (viewTopbarTab model) openTabs)
 
         queueBadge =
@@ -4862,36 +5093,36 @@ viewTopbar model =
                             case h.queue.active of
                                 Just act ->
                                     if act.phase == "generate" && act.completionTokens > 0 then
-                                        String.fromInt act.completionTokens ++ " tok"
+                                        t.queuePillTokens act.completionTokens
 
                                     else if act.phase == "prefill" then
-                                        "Prefill " ++ formatDurationShort act.elapsedMs
+                                        t.queuePillPrefill (I18n.formatDurationShort lang act.elapsedMs)
 
                                     else if act.phase == "vision" then
-                                        "Vision"
+                                        t.queuePillVision
 
                                     else if act.phase == "switching_model" then
-                                        "Loading…"
+                                        t.queuePillLoading
 
                                     else
-                                        "Busy " ++ formatDurationShort act.elapsedMs
+                                        t.queuePillBusy (I18n.formatDurationShort lang act.elapsedMs)
 
                                 Nothing ->
                                     if h.switchingTo /= Nothing then
-                                        "Loading…"
+                                        t.queuePillLoading
 
                                     else
-                                        "Busy"
+                                        t.queuePillBusyShort
 
                         pillLabel =
                             if qDepth > 0 then
-                                "Q:" ++ String.fromInt qDepth ++ " · " ++ activeShort
+                                t.queuePillDepth qDepth activeShort
 
                             else if h.busy || h.queue.busy then
                                 activeShort
 
                             else
-                                "Queue: 0"
+                                t.queuePillEmpty
                     in
                     if showPill then
                         button
@@ -4901,7 +5132,7 @@ viewTopbar model =
                                 , ( "has-queue", qDepth > 0 )
                                 , ( "open", model.queuePanelOpen )
                                 ]
-                            , Attr.title "Show live NPU queue details"
+                            , Attr.title t.showQueueTooltip
                             , Attr.attribute "aria-controls" "queue-panel"
                             , Attr.attribute "aria-expanded"
                                 (if model.queuePanelOpen then
@@ -4925,8 +5156,8 @@ viewTopbar model =
             [ button
                 [ Attr.type_ "button"
                 , Attr.class "btn-icon menu-btn"
-                , Attr.title "Chats, tools & settings"
-                , Attr.attribute "aria-label" "Open menu and settings"
+                , Attr.title t.chatsToolsSettings
+                , Attr.attribute "aria-label" t.openMenuAndSettings
                 , Attr.attribute "aria-controls" "sidebar-drawer"
                 , Attr.attribute "aria-expanded"
                     (if model.sidebarOpen then
@@ -4979,7 +5210,7 @@ viewTopbar model =
                     [ ( "batches-nav-btn", True )
                     , ( "active", model.appView == BatchesView )
                     ]
-                , Attr.title "Offline server-side batch jobs"
+                , Attr.title t.batchesNavTooltip
                 , Attr.attribute "aria-pressed"
                     (if model.appView == BatchesView then
                         "true"
@@ -4990,21 +5221,13 @@ viewTopbar model =
                 , Events.onClick (SwitchAppView nextView)
                 ]
                 [ Icons.fileText 14
-                , span []
-                    [ text
-                        (if activeBatchCount > 0 then
-                            "Batches · " ++ String.fromInt activeBatchCount
-
-                         else
-                            "Batches"
-                        )
-                    ]
+                , span [] [ text (t.batchesNavLabel activeBatchCount) ]
                 ]
             , button
                 [ Attr.type_ "button"
                 , Attr.class "btn-icon"
-                , Attr.title "New chat"
-                , Attr.attribute "aria-label" "New chat"
+                , Attr.title t.newChat
+                , Attr.attribute "aria-label" t.newChat
                 , Attr.disabled (not (canSwitchChat model))
                 , Events.onClick NewChat
                 ]
@@ -5016,6 +5239,12 @@ viewTopbar model =
 viewTopbarTab : Model -> Conversation -> Html Msg
 viewTopbarTab model conv =
     let
+        t =
+            activeTranslations model
+
+        title =
+            conversationTitle t conv
+
         isActive =
             conv.id == model.activeId
 
@@ -5050,18 +5279,18 @@ viewTopbarTab model conv =
                  else
                     "false"
                 )
-            , Attr.title conv.title
+            , Attr.title title
             , Attr.disabled selectDisabled
             , Events.onClick (SelectChat conv.id)
             ]
             [ if conv.pendingJob /= Nothing || hasPendingToolCalls conv then
-                span [ Attr.class "chat-tab-dot", Attr.attribute "aria-hidden" "true", Attr.title "Generation or tool call in progress" ] []
+                span [ Attr.class "chat-tab-dot", Attr.attribute "aria-hidden" "true", Attr.title t.generationInProgressTitle ] []
 
               else
                 text ""
-            , span [ Attr.class "chat-tab-title" ] [ text conv.title ]
+            , span [ Attr.class "chat-tab-title" ] [ text title ]
             , if conv.pendingJob /= Nothing || hasPendingToolCalls conv then
-                span [ Attr.class "sr-only" ] [ text " (in progress)" ]
+                span [ Attr.class "sr-only" ] [ text t.inProgressSr ]
 
               else
                 text ""
@@ -5069,8 +5298,8 @@ viewTopbarTab model conv =
         , button
             [ Attr.type_ "button"
             , Attr.class "chat-tab-close"
-            , Attr.title "Close tab (keeps chat in sidebar)"
-            , Attr.attribute "aria-label" ("Close tab " ++ conv.title)
+            , Attr.title t.closeTabTitle
+            , Attr.attribute "aria-label" (t.closeTabAria title)
             , Attr.disabled closeDisabled
             , Events.onClick (CloseChatTab conv.id)
             ]
@@ -5081,6 +5310,12 @@ viewTopbarTab model conv =
 viewContextBadge : Model -> Html Msg
 viewContextBadge model =
     let
+        lang =
+            activeLang model
+
+        t =
+            I18n.translations lang
+
         conv =
             activeConversation model
     in
@@ -5105,22 +5340,14 @@ viewContextBadge model =
                             ""
 
                     labelText =
-                        formatTokensCompact used ++ "/" ++ formatTokensCompact h.maxContextLen
+                        I18n.formatTokensCompact lang used ++ "/" ++ I18n.formatTokensCompact lang h.maxContextLen
                 in
                 span
                     [ Attr.classList
                         [ ( "ctx-pill", True )
                         , ( levelClass, not (String.isEmpty levelClass) )
                         ]
-                    , Attr.title
-                        ("Estimated context usage: "
-                            ++ String.fromInt used
-                            ++ " / "
-                            ++ String.fromInt h.maxContextLen
-                            ++ " tokens ("
-                            ++ String.fromInt pct
-                            ++ "%)"
-                        )
+                    , Attr.title (t.estimatedContextTooltip used h.maxContextLen pct)
                     ]
                     [ text labelText ]
 
@@ -5131,60 +5358,19 @@ viewContextBadge model =
             text ""
 
 
-formatDurationShort : Float -> String
-formatDurationShort ms =
-    let
-        totalSecs =
-            round (ms / 1000.0)
-    in
-    if totalSecs < 60 then
-        String.fromInt (max 0 totalSecs) ++ "s"
-
-    else
-        let
-            mins =
-                totalSecs // 60
-
-            remSecs =
-                modBy 60 totalSecs
-        in
-        String.fromInt mins ++ "m" ++ String.fromInt remSecs ++ "s"
-
-
-formatPhaseLabel : String -> String
-formatPhaseLabel phase =
-    case phase of
-        "prefill" ->
-            "Prefill"
-
-        "generate" ->
-            "Generating"
-
-        "vision" ->
-            "Vision"
-
-        "switching_model" ->
-            "Loading model"
-
-        "model_switch" ->
-            "Model switch"
-
-        "prompt_cache_save" ->
-            "Cache save"
-
-        "kv_cache_clear" ->
-            "KV clear"
-
-        _ ->
-            phase
-
-
 viewQueuePanel : Model -> Html Msg
 viewQueuePanel model =
     if not model.queuePanelOpen then
         text ""
 
     else
+        let
+            lang =
+                activeLang model
+
+            t =
+                I18n.translations lang
+        in
         case model.health of
             HealthOk h ->
                 let
@@ -5199,7 +5385,7 @@ viewQueuePanel model =
                                         case act.generateTokensPerSec of
                                             Just tps ->
                                                 if tps > 0 then
-                                                    " · " ++ formatOneDecimal tps ++ " tok/s"
+                                                    t.statsTps (I18n.formatOneDecimal lang tps)
 
                                                 else
                                                     ""
@@ -5209,29 +5395,29 @@ viewQueuePanel model =
 
                                     tokPart =
                                         if act.completionTokens > 0 then
-                                            " · " ++ String.fromInt act.completionTokens ++ " tok"
+                                            " · " ++ t.queuePillTokens act.completionTokens
 
                                         else
                                             ""
 
                                     srcTag =
                                         if act.isAsync then
-                                            "async"
+                                            t.queueSrcAsync
 
                                         else
-                                            "client"
+                                            t.queueSrcClient
                                 in
                                 div [ Attr.class "queue-panel-row active" ]
                                     [ span [ Attr.class "queue-tag active" ] [ text "NPU" ]
                                     , span [ Attr.class "queue-row-main" ]
                                         [ text
-                                            (formatPhaseLabel act.phase
+                                            (t.formatPhase act.phase
                                                 ++ " · "
                                                 ++ act.model
                                                 ++ tokPart
                                                 ++ tpsPart
                                                 ++ " · "
-                                                ++ formatDurationShort act.elapsedMs
+                                                ++ I18n.formatDurationShort lang act.elapsedMs
                                             )
                                         ]
                                     , span [ Attr.class "queue-src-tag" ] [ text srcTag ]
@@ -5239,12 +5425,12 @@ viewQueuePanel model =
 
                             Nothing ->
                                 div [ Attr.class "queue-panel-empty" ]
-                                    [ text "NPU is currently idle." ]
+                                    [ text t.queueIdle ]
 
                     waitingRows =
                         if List.isEmpty q.items then
                             [ div [ Attr.class "queue-panel-empty" ]
-                                [ text "No requests waiting in queue." ]
+                                [ text t.queueEmpty ]
                             ]
 
                         else
@@ -5254,20 +5440,19 @@ viewQueuePanel model =
                                         [ span [ Attr.class "queue-tag" ] [ text ("#" ++ String.fromInt item.position) ]
                                         , span [ Attr.class "queue-row-main" ]
                                             [ text
-                                                (item.kind
-                                                    ++ " · "
-                                                    ++ item.model
-                                                    ++ " · waiting "
-                                                    ++ formatDurationShort item.waitMs
+                                                (t.queueWaitingItem
+                                                    (t.formatQueueKind item.kind)
+                                                    item.model
+                                                    (I18n.formatDurationShort lang item.waitMs)
                                                 )
                                             ]
                                         , span [ Attr.class "queue-src-tag" ]
                                             [ text
                                                 (if item.isAsync then
-                                                    "async"
+                                                    t.queueSrcAsync
 
                                                  else
-                                                    "client"
+                                                    t.queueSrcClient
                                                 )
                                             ]
                                         ]
@@ -5278,31 +5463,27 @@ viewQueuePanel model =
                     [ Attr.id "queue-panel"
                     , Attr.class "queue-panel"
                     , Attr.attribute "role" "region"
-                    , Attr.attribute "aria-label" "NPU queue details"
+                    , Attr.attribute "aria-label" t.queuePanelAria
                     ]
                     [ div [ Attr.class "queue-panel-inner" ]
                         [ div [ Attr.class "queue-panel-header" ]
                             [ span [ Attr.class "queue-panel-title" ]
-                                [ text
-                                    ("NPU Queue ("
-                                        ++ String.fromInt (max h.queued q.depth)
-                                        ++ " waiting)"
-                                    )
-                                ]
+                                [ text (t.queuePanelTitle (max h.queued q.depth)) ]
                             , div [ Attr.class "queue-panel-actions" ]
                                 [ button
                                     [ Attr.type_ "button"
                                     , Attr.class "btn-icon btn-icon-xs"
-                                    , Attr.title "Refresh queue"
-                                    , Attr.attribute "aria-label" "Refresh queue"
+                                    , Attr.title t.refreshQueue
+                                    , Attr.attribute "aria-label" t.refreshQueue
                                     , Events.onClick RefreshHealth
                                     ]
                                     [ Icons.refresh 13 ]
                                 , button
                                     [ Attr.type_ "button"
                                     , Attr.class "btn-icon btn-icon-xs"
-                                    , Attr.title "Close queue panel"
-                                    , Attr.attribute "aria-label" "Close queue panel"
+                                    , Attr.attribute "data-queue-close" "true"
+                                    , Attr.title t.closeQueuePanel
+                                    , Attr.attribute "aria-label" t.closeQueuePanel
                                     , Events.onClick CloseQueuePanel
                                     ]
                                     [ Icons.close 13 ]
@@ -5319,6 +5500,13 @@ viewQueuePanel model =
 
 viewContextWarningBanner : Model -> Conversation -> Html Msg
 viewContextWarningBanner model conv =
+    let
+        lang =
+            activeLang model
+
+        t =
+            I18n.translations lang
+    in
     case model.health of
         HealthOk h ->
             if h.maxContextLen > 0 && not (List.isEmpty conv.messages) then
@@ -5349,19 +5537,11 @@ viewContextWarningBanner model conv =
                         [ Icons.alertCircle 15
                         , span [ Attr.class "banner-text" ]
                             [ text
-                                ("Context "
-                                    ++ String.fromInt pct
-                                    ++ "% full ("
-                                    ++ formatTokensCompact used
-                                    ++ " / "
-                                    ++ formatTokensCompact h.maxContextLen
-                                    ++ " tok)"
-                                    ++ (if model.settings.autoTrimContext then
-                                            " · auto-trim active"
-
-                                        else
-                                            ""
-                                       )
+                                (t.contextBannerText
+                                    pct
+                                    (I18n.formatTokensCompact lang used)
+                                    (I18n.formatTokensCompact lang h.maxContextLen)
+                                    model.settings.autoTrimContext
                                 )
                             ]
                         , if canTrim then
@@ -5371,7 +5551,7 @@ viewContextWarningBanner model conv =
                                 , Attr.disabled (isBusy model)
                                 , Events.onClick TrimConversationContext
                                 ]
-                                [ text "Trim oldest" ]
+                                [ text t.trimOldest ]
 
                           else
                             text ""
@@ -5389,11 +5569,18 @@ viewContextWarningBanner model conv =
 
 viewMessages : Model -> Conversation -> Html Msg
 viewMessages model conv =
+    let
+        lang =
+            activeLang model
+
+        t =
+            I18n.translations lang
+    in
     div
         [ Attr.class "messages"
         , Attr.id "messages-scroll"
         , Attr.attribute "role" "region"
-        , Attr.attribute "aria-label" "Chat messages"
+        , Attr.attribute "aria-label" t.chatMessagesAria
         , Attr.attribute "aria-busy"
             (if model.streaming then
                 "true"
@@ -5410,8 +5597,8 @@ viewMessages model conv =
                     , button
                         [ Attr.type_ "button"
                         , Attr.class "btn-icon btn-icon-xs"
-                        , Attr.title "Dismiss"
-                        , Attr.attribute "aria-label" "Dismiss error"
+                        , Attr.title t.dismiss
+                        , Attr.attribute "aria-label" t.dismissError
                         , Events.onClick DismissError
                         ]
                         [ Icons.close 14 ]
@@ -5429,44 +5616,45 @@ viewMessages model conv =
                     List.length conv.messages
             in
             div [ Attr.class "messages-inner" ]
-                (h1 [ Attr.class "sr-only" ] [ text conv.title ]
+                (h1 [ Attr.class "sr-only" ] [ text (conversationTitle t conv) ]
                     :: List.indexedMap
-                    (\idx m ->
-                        let
-                            msgPendingJob =
-                                case conv.pendingJob of
-                                    Just pj ->
-                                        if pj.messageId == m.id then
-                                            Just pj
+                        (\idx m ->
+                            let
+                                msgPendingJob =
+                                    case conv.pendingJob of
+                                        Just pj ->
+                                            if pj.messageId == m.id then
+                                                Just pj
 
-                                        else
+                                            else
+                                                Nothing
+
+                                        Nothing ->
                                             Nothing
 
-                                    Nothing ->
-                                        Nothing
-
-                            isActiveStream =
-                                (model.streaming && idx == total - 1) || (msgPendingJob /= Nothing)
-                        in
-                        viewMessage
-                            model.copiedBlockId
-                            isActiveStream
-                            msgPendingJob
-                            m
-                    )
-                    conv.messages
+                                isActiveStream =
+                                    (model.streaming && idx == total - 1) || (msgPendingJob /= Nothing)
+                            in
+                            viewMessage
+                                lang
+                                model.copiedBlockId
+                                isActiveStream
+                                msgPendingJob
+                                m
+                        )
+                        conv.messages
                 )
         , case model.pendingApproval of
             Just pending ->
-                viewApprovalCard pending
+                viewApprovalCard t pending
 
             Nothing ->
                 text ""
         ]
 
 
-viewApprovalCard : PendingApproval -> Html Msg
-viewApprovalCard pending =
+viewApprovalCard : I18n.Translations -> PendingApproval -> Html Msg
+viewApprovalCard t pending =
     let
         ( baseUrl, queryPart ) =
             case String.split "?" pending.url of
@@ -5479,11 +5667,11 @@ viewApprovalCard pending =
     div
         [ Attr.class "approval-card"
         , Attr.attribute "role" "region"
-        , Attr.attribute "aria-label" "Web fetch approval"
+        , Attr.attribute "aria-label" t.webFetchApprovalAria
         ]
         [ div [ Attr.class "approval-title" ]
             [ Icons.shieldAlert 15
-            , span [] [ text "Approve web_fetch?" ]
+            , span [] [ text t.approveWebFetch ]
             ]
         , div [ Attr.class "approval-url" ]
             [ span [] [ text baseUrl ]
@@ -5500,7 +5688,7 @@ viewApprovalCard pending =
                 , Events.onClick DenyPendingTool
                 ]
                 [ Icons.close 13
-                , span [] [ text "Deny" ]
+                , span [] [ text t.deny ]
                 ]
             , button
                 [ Attr.type_ "button"
@@ -5508,7 +5696,7 @@ viewApprovalCard pending =
                 , Events.onClick ApprovePendingTool
                 ]
                 [ Icons.check 13
-                , span [] [ text "Allow" ]
+                , span [] [ text t.allow ]
                 ]
             ]
         ]
@@ -5517,6 +5705,9 @@ viewApprovalCard pending =
 viewEmptyState : Model -> Html Msg
 viewEmptyState model =
     let
+        t =
+            activeTranslations model
+
         modelTitle =
             case model.health of
                 HealthOk h ->
@@ -5528,29 +5719,29 @@ viewEmptyState model =
         chips =
             case model.health of
                 HealthOk h ->
-                    [ span [ Attr.class "chip" ] [ text (String.fromInt h.maxContextLen ++ " ctx") ]
+                    [ span [ Attr.class "chip" ] [ text (t.ctxChip h.maxContextLen) ]
                     , if h.webFetch then
-                        span [ Attr.class "chip" ] [ Icons.globe 12, text "Web" ]
+                        span [ Attr.class "chip" ] [ Icons.globe 12, text t.web ]
 
                       else
                         text ""
                     , if h.quickjs then
-                        span [ Attr.class "chip" ] [ Icons.code 12, text "JS" ]
+                        span [ Attr.class "chip" ] [ Icons.code 12, text t.jsLabel ]
 
                       else
                         text ""
                     , if h.pyodide then
-                        span [ Attr.class "chip" ] [ Icons.terminal 12, text "Python" ]
+                        span [ Attr.class "chip" ] [ Icons.terminal 12, text t.pythonLabel ]
 
                       else
                         text ""
                     , if h.docs then
-                        span [ Attr.class "chip" ] [ Icons.fileText 12, text "Docs" ]
+                        span [ Attr.class "chip" ] [ Icons.fileText 12, text t.docsChip ]
 
                       else
                         text ""
                     , if h.vision then
-                        span [ Attr.class "chip" ] [ Icons.camera 12, text "Vision" ]
+                        span [ Attr.class "chip" ] [ Icons.camera 12, text t.visionChip ]
 
                       else
                         text ""
@@ -5562,13 +5753,9 @@ viewEmptyState model =
     div [ Attr.class "empty-state" ]
         [ img [ Attr.src "/icon.svg", Attr.alt "RKLLM", Attr.class "empty-logo" ] []
         , h1 [] [ text modelTitle ]
-        , p [] [ text "On-device chat · open menu for tools & settings" ]
+        , p [] [ text t.emptySubtitle ]
         , div [ Attr.class "meta-chips" ] chips
-        , div [ Attr.class "starters" ]
-            [ starterButton "Explain how RK3588 unified RAM works with the NPU."
-            , starterButton "Write a concise bash script to check free RAM and NPU load."
-            , starterButton "Calculate compound interest for 10,000 at 5.2% over 15 years using run_js."
-            ]
+        , div [ Attr.class "starters" ] (List.map starterButton t.starterPrompts)
         ]
 
 
@@ -5582,8 +5769,12 @@ starterButton promptText =
         [ text promptText ]
 
 
-viewMessage : Maybe String -> Bool -> Maybe PendingJob -> ChatMessage -> Html Msg
-viewMessage copiedBlockId isActiveStream maybePendingJob message =
+viewMessage : I18n.Lang -> Maybe String -> Bool -> Maybe PendingJob -> ChatMessage -> Html Msg
+viewMessage lang copiedBlockId isActiveStream maybePendingJob message =
+    let
+        t =
+            I18n.translations lang
+    in
     case message.role of
         UserRole ->
             let
@@ -5598,7 +5789,7 @@ viewMessage copiedBlockId isActiveStream maybePendingJob message =
                       else
                         div [ Attr.class "user-images" ]
                             (List.map
-                                (\srcUrl -> img [ Attr.src srcUrl, Attr.alt "Attached photo" ] [])
+                                (\srcUrl -> img [ Attr.src srcUrl, Attr.alt t.attachedPhotoAlt ] [])
                                 safePhotos
                             )
                     , text message.content
@@ -5608,7 +5799,7 @@ viewMessage copiedBlockId isActiveStream maybePendingJob message =
         ToolRole ->
             let
                 tName =
-                    Maybe.withDefault "tool" message.toolName
+                    Maybe.withDefault t.toolFallbackName message.toolName
 
                 badgeClass =
                     if message.toolOk then
@@ -5619,10 +5810,10 @@ viewMessage copiedBlockId isActiveStream maybePendingJob message =
 
                 badgeText =
                     if message.toolOk then
-                        "ok"
+                        t.toolOkBadge
 
                     else
-                        "error"
+                        t.toolErrorBadge
             in
             div [ Attr.class "msg assistant" ]
                 [ div [ Attr.class "bubble bubble-tool" ]
@@ -5646,7 +5837,7 @@ viewMessage copiedBlockId isActiveStream maybePendingJob message =
                       else
                         div [ Attr.class "tool-images" ]
                             (List.map
-                                (\srcUrl -> img [ Attr.src srcUrl, Attr.alt "Chart output" ] [])
+                                (\srcUrl -> img [ Attr.src srcUrl, Attr.alt t.chartOutputAlt ] [])
                                 safeImgs
                             )
                     , let
@@ -5666,7 +5857,7 @@ viewMessage copiedBlockId isActiveStream maybePendingJob message =
                                         , Attr.download f.name
                                         ]
                                         [ Icons.download 14
-                                        , text (f.name ++ " (" ++ formatGeneratedFileSize f.size ++ ")")
+                                        , text (f.name ++ " (" ++ I18n.formatBytes lang f.size ++ ")")
                                         ]
                                 )
                                 safeOutFiles
@@ -5682,45 +5873,22 @@ viewMessage copiedBlockId isActiveStream maybePendingJob message =
                             let
                                 bannerText =
                                     if pj.offline then
-                                        "Offline — continuing on server (auto-reconnecting…)"
+                                        t.jobOfflineBanner
 
                                     else if pj.status == "submitting" then
-                                        "Submitting to server…"
+                                        t.jobSubmittingBanner
 
                                     else if pj.status == "queued" then
-                                        let
-                                            posText =
-                                                case pj.queuePosition of
-                                                    Just pos ->
-                                                        if pos > 0 then
-                                                            "#" ++ String.fromInt pos
-                                                                ++ (if pj.queueDepth > 0 then
-                                                                        " of " ++ String.fromInt (max pos pj.queueDepth)
-
-                                                                    else
-                                                                        ""
-                                                                   )
-
-                                                        else
-                                                            "next"
-
-                                                    Nothing ->
-                                                        if pj.queueDepth > 0 then
-                                                            String.fromInt pj.queueDepth ++ " in queue"
-
-                                                        else
-                                                            "waiting"
-                                        in
-                                        "Queued (" ++ posText ++ ") · Safe to go offline or close tab"
+                                        t.jobQueuedBanner pj.queuePosition pj.queueDepth
 
                                     else if pj.status == "switching_model" then
-                                        "Loading model on NPU · Safe to go offline"
+                                        t.jobSwitchingModelBanner
 
                                     else if pj.status == "vision" then
-                                        "Encoding image(s) on NPU · Safe to go offline"
+                                        t.jobVisionBanner
 
                                     else if pj.status == "prefill" then
-                                        "Prefilling prompt on NPU · Safe to go offline"
+                                        t.jobPrefillBanner
 
                                     else
                                         ""
@@ -5765,10 +5933,10 @@ viewMessage copiedBlockId isActiveStream maybePendingJob message =
                                     [ Icons.sparkles 13
                                     , text
                                         (if thinkingOpen then
-                                            "Thinking…"
+                                            t.thinkingNow
 
                                          else
-                                            "Reasoning"
+                                            t.reasoningLabel
                                         )
                                     ]
                                 ]
@@ -5779,6 +5947,7 @@ viewMessage copiedBlockId isActiveStream maybePendingJob message =
                         text ""
                     , div []
                         (renderMarkdown
+                            t
                             ("m" ++ String.fromInt message.id)
                             copiedBlockId
                             message.content
@@ -5794,85 +5963,81 @@ viewMessage copiedBlockId isActiveStream maybePendingJob message =
 
                       else
                         div [ Attr.style "margin-top" "8px" ]
-                            (List.map viewToolCallCard message.toolCalls)
+                            (List.map (viewToolCallCard t) message.toolCalls)
                     ]
                 , case message.stats of
                     Just st ->
-                        viewStats st
+                        viewStats lang st
 
                     Nothing ->
                         text ""
                 ]
 
 
-viewToolCallCard : ToolCall -> Html Msg
-viewToolCallCard tc =
+viewToolCallCard : I18n.Translations -> ToolCall -> Html Msg
+viewToolCallCard t tc =
     details [ Attr.class "tool-card" ]
         [ summary []
             [ span [ Attr.class "summary-label" ]
                 [ Icons.wrench 13
                 , text tc.name
                 ]
-            , span [ Attr.class "tool-badge" ] [ text "call" ]
+            , span [ Attr.class "tool-badge" ] [ text t.toolCallBadge ]
             ]
         , div [ Attr.class "tool-body" ] [ text tc.arguments ]
         ]
 
 
-viewStats : MessageStats -> Html Msg
-viewStats st =
+viewStats : I18n.Lang -> MessageStats -> Html Msg
+viewStats lang st =
     let
+        t =
+            I18n.translations lang
+
         secs =
             toFloat st.elapsedMs / 1000.0
 
         tpsText =
             if st.completionTokens > 0 && secs > 0 then
-                " · " ++ formatOneDecimal (toFloat st.completionTokens / secs) ++ " tok/s"
+                t.statsTps (I18n.formatOneDecimal lang (toFloat st.completionTokens / secs))
 
             else
                 ""
 
         cachedPart =
             if st.cachedTokens > 0 then
-                " (" ++ String.fromInt st.cachedTokens ++ " cached)"
+                t.statsCached st.cachedTokens
 
             else
                 ""
 
         toksText =
             if st.promptTokens > 0 || st.completionTokens > 0 then
-                String.fromInt st.promptTokens
-                    ++ cachedPart
-                    ++ "→"
-                    ++ String.fromInt st.completionTokens
-                    ++ " tok"
-                    ++ tpsText
+                t.statsTokens st.promptTokens cachedPart st.completionTokens tpsText
 
             else
-                formatOneDecimal secs ++ "s"
+                I18n.formatOneDecimal lang secs
+                    ++ (case lang of
+                            I18n.En ->
+                                "s"
+
+                            I18n.Fi ->
+                                " s"
+                       )
     in
     div [ Attr.class "msg-stats" ]
         [ span [] [ text toksText ] ]
 
 
-formatOneDecimal : Float -> String
-formatOneDecimal value =
-    let
-        tenths =
-            round (value * 10)
-
-        whole =
-            tenths // 10
-
-        frac =
-            modBy 10 (abs tenths)
-    in
-    String.fromInt whole ++ "." ++ String.fromInt frac
-
-
 viewComposer : Model -> Html Msg
 viewComposer model =
     let
+        lang =
+            activeLang model
+
+        t =
+            I18n.translations lang
+
         caps =
             serverCaps model
 
@@ -5893,8 +6058,8 @@ viewComposer model =
                         button
                             [ Attr.type_ "button"
                             , Attr.class "btn-icon btn-icon-xs"
-                            , Attr.title "Dismiss"
-                            , Attr.attribute "aria-label" "Dismiss notice"
+                            , Attr.title t.dismiss
+                            , Attr.attribute "aria-label" t.dismissNotice
                             , Events.onClick DismissNotice
                             ]
                             [ Icons.close 12 ]
@@ -5919,15 +6084,15 @@ viewComposer model =
                                     " · " ++ f.summary
 
                                 else
-                                    " (" ++ String.fromInt (max 1 (f.size // 1024)) ++ " KB)"
+                                    " (" ++ I18n.formatBytes lang f.size ++ ")"
                         in
                         span [ Attr.class "file-chip", Attr.title (f.name ++ meta) ]
                             [ Icons.fileText 13
                             , span [ Attr.class "file-chip-name" ] [ text f.name ]
                             , button
                                 [ Attr.type_ "button"
-                                , Attr.title "Remove file"
-                                , Attr.attribute "aria-label" ("Remove " ++ f.name)
+                                , Attr.title t.removeFile
+                                , Attr.attribute "aria-label" (t.removeNamed f.name)
                                 , Events.onClick (RemoveAttachedFile f.name)
                                 ]
                                 [ Icons.close 12 ]
@@ -5940,8 +6105,8 @@ viewComposer model =
                                 [ img [ Attr.src photo.dataUrl, Attr.alt photo.name ] []
                                 , button
                                     [ Attr.type_ "button"
-                                    , Attr.title "Remove photo"
-                                    , Attr.attribute "aria-label" ("Remove " ++ photo.name)
+                                    , Attr.title t.removePhoto
+                                    , Attr.attribute "aria-label" (t.removeNamed photo.name)
                                     , Events.onClick (RemovePendingPhoto idx)
                                     ]
                                     [ Icons.close 12 ]
@@ -5953,8 +6118,8 @@ viewComposer model =
             [ button
                 [ Attr.type_ "button"
                 , Attr.class "btn-icon composer-icon-btn"
-                , Attr.title "Attach PDF, Office (DOCX/PPTX/XLSX/ODT/ODS/ODP), CSV/JSON/text file"
-                , Attr.attribute "aria-label" "Attach file"
+                , Attr.title t.attachFileTitle
+                , Attr.attribute "aria-label" t.attachFileAria
                 , Attr.disabled (isBusy model)
                 , Events.onClick PickFiles
                 ]
@@ -5963,8 +6128,8 @@ viewComposer model =
                 button
                     [ Attr.type_ "button"
                     , Attr.class "btn-icon composer-icon-btn"
-                    , Attr.title "Take a photo or choose an image"
-                    , Attr.attribute "aria-label" "Attach photo"
+                    , Attr.title t.attachPhotoTitle
+                    , Attr.attribute "aria-label" t.attachPhotoAria
                     , Attr.disabled (model.switchingModel /= Nothing)
                     , Events.onClick PickPhotos
                     ]
@@ -5985,24 +6150,24 @@ viewComposer model =
                     , Attr.title
                         (case model.audioState of
                             AudioIdle ->
-                                "Record voice (or pick an audio file) to transcribe into chat"
+                                t.voiceIdleTitle
 
                             AudioRecording ->
-                                "Stop recording and transcribe"
+                                t.voiceRecordingTitle
 
                             AudioTranscribing ->
-                                "Transcribing audio…"
+                                t.voiceTranscribingTitle
                         )
                     , Attr.attribute "aria-label"
                         (case model.audioState of
                             AudioIdle ->
-                                "Voice input"
+                                t.voiceIdleAria
 
                             AudioRecording ->
-                                "Stop voice recording"
+                                t.voiceRecordingAria
 
                             AudioTranscribing ->
-                                "Transcribing audio"
+                                t.voiceTranscribingAria
                         )
                     , Attr.disabled (model.switchingModel /= Nothing || model.audioState == AudioTranscribing)
                     , Events.onClick ToggleVoiceInput
@@ -6018,14 +6183,14 @@ viewComposer model =
                 text ""
             , textarea
                 [ Attr.id "composer-input"
-                , Attr.attribute "aria-label" "Message input"
+                , Attr.attribute "aria-label" t.messageInputAria
                 , Attr.attribute "enterkeyhint" "enter"
                 , Attr.placeholder
                     (if isBusy model then
-                        "Queue next prompt…"
+                        t.queueNextPlaceholder
 
                      else
-                        "Message…"
+                        t.messagePlaceholder
                     )
                 , Attr.rows 1
                 , Attr.value model.draft
@@ -6034,6 +6199,22 @@ viewComposer model =
                 , onEnterSend SendPrompt
                 ]
                 []
+            , select
+                [ Attr.id "composer-prompt-lang"
+                , Attr.classList
+                    [ ( "composer-lang-select", True )
+                    , ( "is-fixed", model.settings.promptLanguage /= "auto" )
+                    ]
+                , Attr.title t.promptLangTooltip
+                , Attr.attribute "aria-label" t.promptLangLabel
+                , Attr.value model.settings.promptLanguage
+                , Attr.disabled (model.switchingModel /= Nothing)
+                , Events.onInput UpdatePromptLanguage
+                ]
+                [ option [ Attr.value "auto", Attr.selected (model.settings.promptLanguage == "auto") ] [ text t.promptLangAutoShort ]
+                , option [ Attr.value "fi", Attr.selected (model.settings.promptLanguage == "fi") ] [ text "FI" ]
+                , option [ Attr.value "en", Attr.selected (model.settings.promptLanguage == "en") ] [ text "EN" ]
+                ]
             , viewComposerSendButton model
             ]
         ]
@@ -6042,6 +6223,12 @@ viewComposer model =
 viewComposerSendButton : Model -> Html Msg
 viewComposerSendButton model =
     let
+        lang =
+            activeLang model
+
+        t =
+            I18n.translations lang
+
         conv =
             activeConversation model
 
@@ -6070,13 +6257,10 @@ viewComposerSendButton model =
                                     ""
 
                             hint =
-                                " · Context: "
-                                    ++ formatTokensCompact used
-                                    ++ " / "
-                                    ++ formatTokensCompact h.maxContextLen
-                                    ++ " tok ("
-                                    ++ String.fromInt pct
-                                    ++ "%)"
+                                t.contextHintSuffix
+                                    (I18n.formatTokensCompact lang used)
+                                    (I18n.formatTokensCompact lang h.maxContextLen)
+                                    pct
                         in
                         ( Icons.contextRing ratio levelClass, hint )
 
@@ -6094,8 +6278,8 @@ viewComposerSendButton model =
                 button
                     [ Attr.type_ "button"
                     , Attr.class "btn-icon btn-danger composer-send-btn"
-                    , Attr.title ("Stop" ++ ctxHint)
-                    , Attr.attribute "aria-label" "Stop generation"
+                    , Attr.title (t.stopTitle ++ ctxHint)
+                    , Attr.attribute "aria-label" t.stopAria
                     , Events.onClick AbortGeneration
                     ]
                     [ Icons.stopSquare 14 ]
@@ -6104,8 +6288,8 @@ viewComposerSendButton model =
                 button
                     [ Attr.type_ "button"
                     , Attr.class "btn-icon btn-primary composer-send-btn"
-                    , Attr.title ("Send" ++ ctxHint)
-                    , Attr.attribute "aria-label" "Send message"
+                    , Attr.title (t.sendTitle ++ ctxHint)
+                    , Attr.attribute "aria-label" t.sendAria
                     , Attr.disabled (not hasDraftToQueue)
                     , Events.onClick SendPrompt
                     ]
@@ -6116,8 +6300,8 @@ viewComposerSendButton model =
             button
                 [ Attr.type_ "button"
                 , Attr.class "btn-icon btn-primary composer-queue-btn"
-                , Attr.title "Queue next prompt (Enter)"
-                , Attr.attribute "aria-label" "Queue next prompt"
+                , Attr.title t.queueNextTitle
+                , Attr.attribute "aria-label" t.queueNextAria
                 , Events.onClick SendPrompt
                 ]
                 [ Icons.arrowUp 15 ]
@@ -6134,6 +6318,9 @@ viewComposerSendButton model =
 viewQueuedPromptsBar : Model -> Html Msg
 viewQueuedPromptsBar model =
     let
+        t =
+            activeTranslations model
+
         conv =
             activeConversation model
     in
@@ -6141,16 +6328,19 @@ viewQueuedPromptsBar model =
         text ""
 
     else
-        div [ Attr.class "queued-bar", Attr.attribute "role" "list", Attr.attribute "aria-label" "Queued prompts" ]
+        div [ Attr.class "queued-bar", Attr.attribute "role" "list", Attr.attribute "aria-label" t.queuedPromptsAria ]
             (List.indexedMap (viewQueuedItem model) conv.queuedPrompts)
 
 
 viewQueuedItem : Model -> Int -> QueuedPrompt -> Html Msg
 viewQueuedItem model idx qp =
     let
+        t =
+            activeTranslations model
+
         badgeLabel =
             if idx == 0 then
-                "Next"
+                t.queuedNextBadge
 
             else
                 "#" ++ String.fromInt (idx + 1)
@@ -6161,14 +6351,14 @@ viewQueuedItem model idx qp =
 
             else
                 span [ Attr.class "queued-photos" ]
-                    [ text ("[" ++ String.fromInt (List.length qp.photos) ++ " img]") ]
+                    [ text (t.queuedPhotoCount (List.length qp.photos)) ]
     in
     if model.editingQueuedId == Just qp.id then
         div [ Attr.class "queued-item", Attr.attribute "role" "listitem" ]
             [ span [ Attr.class "queued-badge" ] [ text badgeLabel ]
             , input
                 [ Attr.class "queued-edit-input"
-                , Attr.attribute "aria-label" "Edit queued prompt"
+                , Attr.attribute "aria-label" t.editQueuedInputAria
                 , Attr.value model.editingQueuedText
                 , Events.onInput UpdateEditQueuedText
                 , onQueuedEditKeyDown
@@ -6179,16 +6369,16 @@ viewQueuedItem model idx qp =
                 [ button
                     [ Attr.type_ "button"
                     , Attr.class "btn-icon btn-icon-xs"
-                    , Attr.title "Save edit"
-                    , Attr.attribute "aria-label" "Save queued prompt"
+                    , Attr.title t.saveEditTitle
+                    , Attr.attribute "aria-label" t.saveQueuedAria
                     , Events.onClick SaveEditQueuedPrompt
                     ]
                     [ Icons.check 12 ]
                 , button
                     [ Attr.type_ "button"
                     , Attr.class "btn-icon btn-icon-xs"
-                    , Attr.title "Cancel edit"
-                    , Attr.attribute "aria-label" "Cancel edit"
+                    , Attr.title t.cancelEdit
+                    , Attr.attribute "aria-label" t.cancelEdit
                     , Events.onClick CancelEditQueuedPrompt
                     ]
                     [ Icons.close 12 ]
@@ -6204,8 +6394,8 @@ viewQueuedItem model idx qp =
                 [ button
                     [ Attr.type_ "button"
                     , Attr.class "btn-icon btn-icon-xs"
-                    , Attr.title "Move up in queue"
-                    , Attr.attribute "aria-label" "Move queued prompt up"
+                    , Attr.title t.moveUpTitle
+                    , Attr.attribute "aria-label" t.moveUpAria
                     , Attr.disabled (idx == 0)
                     , Events.onClick (MoveQueuedPrompt qp.id -1)
                     ]
@@ -6213,8 +6403,8 @@ viewQueuedItem model idx qp =
                 , button
                     [ Attr.type_ "button"
                     , Attr.class "btn-icon btn-icon-xs"
-                    , Attr.title "Move down in queue"
-                    , Attr.attribute "aria-label" "Move queued prompt down"
+                    , Attr.title t.moveDownTitle
+                    , Attr.attribute "aria-label" t.moveDownAria
                     , Attr.disabled (idx >= List.length (activeConversation model).queuedPrompts - 1)
                     , Events.onClick (MoveQueuedPrompt qp.id 1)
                     ]
@@ -6222,24 +6412,24 @@ viewQueuedItem model idx qp =
                 , button
                     [ Attr.type_ "button"
                     , Attr.class "btn-icon btn-icon-xs"
-                    , Attr.title "Force send now (stop current & send)"
-                    , Attr.attribute "aria-label" "Force send queued prompt"
+                    , Attr.title t.forceSendTitle
+                    , Attr.attribute "aria-label" t.forceSendAria
                     , Events.onClick (ForceQueuedPrompt qp.id)
                     ]
                     [ Icons.arrowUp 12 ]
                 , button
                     [ Attr.type_ "button"
                     , Attr.class "btn-icon btn-icon-xs"
-                    , Attr.title "Edit queued prompt"
-                    , Attr.attribute "aria-label" "Edit queued prompt"
+                    , Attr.title t.editQueuedLabel
+                    , Attr.attribute "aria-label" t.editQueuedLabel
                     , Events.onClick (StartEditQueuedPrompt qp.id)
                     ]
                     [ Icons.pencil 12 ]
                 , button
                     [ Attr.type_ "button"
                     , Attr.class "btn-icon btn-icon-xs"
-                    , Attr.title "Remove queued prompt"
-                    , Attr.attribute "aria-label" "Remove queued prompt"
+                    , Attr.title t.removeQueuedLabel
+                    , Attr.attribute "aria-label" t.removeQueuedLabel
                     , Events.onClick (RemoveQueuedPrompt qp.id)
                     ]
                     [ Icons.close 12 ]
@@ -6294,15 +6484,15 @@ type Block
     | Paragraph String
 
 
-renderMarkdown : String -> Maybe String -> String -> List (Html Msg)
-renderMarkdown prefix copiedBlockId raw =
+renderMarkdown : I18n.Translations -> String -> Maybe String -> String -> List (Html Msg)
+renderMarkdown t prefix copiedBlockId raw =
     if String.isEmpty raw then
         []
 
     else
         raw
             |> parseBlocks
-            |> List.indexedMap (viewBlock prefix copiedBlockId)
+            |> List.indexedMap (viewBlock t prefix copiedBlockId)
 
 
 parseBlocks : String -> List Block
@@ -6388,8 +6578,8 @@ flushText revLines accBlocks =
                 Paragraph (String.join "\n" lines) :: accBlocks
 
 
-viewBlock : String -> Maybe String -> Int -> Block -> Html Msg
-viewBlock prefix copiedBlockId idx block =
+viewBlock : I18n.Translations -> String -> Maybe String -> Int -> Block -> Html Msg
+viewBlock t prefix copiedBlockId idx block =
     case block of
         CodeBlock lang content ->
             let
@@ -6398,7 +6588,7 @@ viewBlock prefix copiedBlockId idx block =
 
                 labelText =
                     if String.isEmpty lang then
-                        "code"
+                        t.codeBlockFallback
 
                     else
                         lang
@@ -6414,17 +6604,17 @@ viewBlock prefix copiedBlockId idx block =
                         , Attr.classList [ ( "code-copy", True ), ( "copied", isCopied ) ]
                         , Attr.title
                             (if isCopied then
-                                "Copied"
+                                t.copied
 
                              else
-                                "Copy code"
+                                t.copyCode
                             )
                         , Attr.attribute "aria-label"
                             (if isCopied then
-                                "Copied"
+                                t.copied
 
                              else
-                                "Copy code"
+                                t.copyCode
                             )
                         , Events.onClick (CopyCode blockId content)
                         ]
@@ -6481,9 +6671,10 @@ renderBold str =
 
 flagsDecoder : Decoder Flags
 flagsDecoder =
-    Decode.map2 Flags
+    Decode.map3 Flags
         (Decode.field "savedState" (Decode.nullable persistedStateDecoder))
         (Decode.field "nowMs" Decode.int)
+        (optionalField "browserLanguages" (Decode.list Decode.string) [ "en" ])
 
 
 persistedStateDecoder : Decoder PersistedState
@@ -6514,6 +6705,46 @@ settingsDecoder =
         |> andMap (optionalField "confirmWebFetch" Decode.bool defaultSettings.confirmWebFetch)
         |> andMap (optionalField "autoTrimContext" Decode.bool defaultSettings.autoTrimContext)
         |> andMap (optionalField "theme" Decode.string defaultSettings.theme)
+        |> andMap (optionalField "language" Decode.string defaultSettings.language)
+        |> andMap (optionalField "promptLanguage" Decode.string defaultSettings.promptLanguage)
+
+
+skippedFileDecoder : Decoder ( String, SkippedFileReason )
+skippedFileDecoder =
+    Decode.oneOf
+        [ Decode.map3
+            (\name code detail ->
+                let
+                    reason =
+                        case code of
+                            "legacy_ext" ->
+                                SkippedLegacyExt detail
+
+                            "too_large_mb" ->
+                                SkippedTooLargeMb (String.toInt detail |> Maybe.withDefault 15)
+
+                            "parse_error" ->
+                                SkippedParseError detail
+
+                            "read_error" ->
+                                SkippedReadError
+
+                            _ ->
+                                SkippedRaw
+                                    (if String.isEmpty detail then
+                                        name
+
+                                     else
+                                        name ++ " (" ++ detail ++ ")"
+                                    )
+                in
+                ( name, reason )
+            )
+            (Decode.field "name" Decode.string)
+            (optionalField "code" Decode.string "")
+            (optionalField "detail" Decode.string "")
+        , Decode.map (\raw -> ( raw, SkippedRaw raw )) Decode.string
+        ]
 
 
 andMap : Decoder a -> Decoder (a -> b) -> Decoder b
@@ -6757,6 +6988,7 @@ type JobEvent
     | JobError
         { convId : String
         , messageId : Int
+        , code : String
         , message : String
         }
     | JobDisconnected { convId : String }
@@ -6889,15 +7121,17 @@ jobEventDecoder =
 
                     "error" ->
                         Decode.succeed
-                            (\convId messageId message ->
+                            (\convId messageId code message ->
                                 JobError
                                     { convId = convId
                                     , messageId = messageId
+                                    , code = code
                                     , message = message
                                     }
                             )
                             |> andMap (Decode.field "convId" Decode.string)
                             |> andMap (optionalField "messageId" Decode.int 0)
+                            |> andMap (optionalField "code" Decode.string "")
                             |> andMap (Decode.field "message" Decode.string)
 
                     "disconnected" ->
@@ -6919,7 +7153,7 @@ type StreamEvent
     | ToolCallChunk ToolCall
     | StreamDone MessageStats String
     | StreamAborted Int
-    | StreamError String
+    | StreamError String String
 
 
 streamEventDecoder : Decoder StreamEvent
@@ -6946,7 +7180,9 @@ streamEventDecoder =
                         Decode.map StreamAborted (Decode.field "elapsedMs" Decode.int)
 
                     "error" ->
-                        Decode.map StreamError (Decode.field "message" Decode.string)
+                        Decode.map2 StreamError
+                            (optionalField "code" Decode.string "")
+                            (Decode.field "message" Decode.string)
 
                     _ ->
                         Decode.fail ("Unknown stream event: " ++ kind)
@@ -7016,12 +7252,17 @@ encodeSettings s =
         , ( "confirmWebFetch", Encode.bool s.confirmWebFetch )
         , ( "autoTrimContext", Encode.bool s.autoTrimContext )
         , ( "theme", Encode.string s.theme )
+        , ( "language", Encode.string s.language )
+        , ( "promptLanguage", Encode.string s.promptLanguage )
         ]
 
 
 encodeTranscriptExport : String -> Model -> Encode.Value
 encodeTranscriptExport fmt model =
     let
+        t =
+            activeTranslations model
+
         conv =
             activeConversation model
 
@@ -7086,8 +7327,19 @@ encodeTranscriptExport fmt model =
                         , ( "vision", Encode.bool h.vision )
                         ]
 
-                HealthError err ->
-                    Encode.object [ ( "error", Encode.string err ) ]
+                HealthError errKind ->
+                    Encode.object
+                        [ ( "error"
+                          , Encode.string
+                                (case errKind of
+                                    HealthDisconnected ->
+                                        t.healthDisconnected
+
+                                    HealthOffline ->
+                                        t.healthOffline
+                                )
+                          )
+                        ]
 
                 HealthLoading ->
                     Encode.null
@@ -7109,8 +7361,42 @@ encodeTranscriptExport fmt model =
         , ( "conversation"
           , Encode.object
                 [ ( "id", Encode.string conv.id )
-                , ( "title", Encode.string conv.title )
+                , ( "title", Encode.string (conversationTitle t conv) )
                 , ( "messages", Encode.list encodeExportMsg conv.messages )
+                ]
+          )
+        , ( "labels"
+          , Encode.object
+                [ ( "titlePrefix", Encode.string t.exportMdTitlePrefix )
+                , ( "untitled", Encode.string t.exportMdUntitled )
+                , ( "exported", Encode.string t.exportMdExported )
+                , ( "conversationId", Encode.string t.exportMdConversationId )
+                , ( "server", Encode.string t.exportMdServer )
+                , ( "template", Encode.string t.exportMdTemplate )
+                , ( "capabilities", Encode.string t.exportMdCapabilities )
+                , ( "none", Encode.string t.exportMdNone )
+                , ( "settings", Encode.string t.exportMdSettings )
+                , ( "defaultVal", Encode.string t.exportMdDefault )
+                , ( "auto", Encode.string t.exportMdAuto )
+                , ( "confirm", Encode.string t.exportMdConfirm )
+                , ( "errorBanner", Encode.string t.exportMdErrorBanner )
+                , ( "systemPrompt", Encode.string t.exportMdSystemPrompt )
+                , ( "attachedFiles", Encode.string t.exportMdAttachedFiles )
+                , ( "bytes", Encode.string t.exportMdBytes )
+                , ( "messages", Encode.string t.exportMdMessages )
+                , ( "user", Encode.string t.exportMdUser )
+                , ( "assistant", Encode.string t.exportMdAssistant )
+                , ( "tool", Encode.string t.exportMdTool )
+                , ( "toolOk", Encode.string t.toolOkBadge )
+                , ( "toolError", Encode.string t.toolErrorBadge )
+                , ( "photosAttached", Encode.string t.exportMdPhotosAttached )
+                , ( "chartsRendered", Encode.string t.exportMdChartsRendered )
+                , ( "reasoning", Encode.string t.exportMdReasoning )
+                , ( "toolCall", Encode.string t.exportMdToolCall )
+                , ( "stats", Encode.string t.exportMdStats )
+                , ( "prompt", Encode.string t.exportMdPrompt )
+                , ( "gen", Encode.string t.exportMdGen )
+                , ( "clientLog", Encode.string t.exportMdClientLog )
                 ]
           )
         , ( "settings"
@@ -7325,13 +7611,34 @@ encodeStreamRequest req =
         sysBase =
             String.trim req.settings.systemPrompt
 
+        langInstruction =
+            case req.settings.promptLanguage of
+                "fi" ->
+                    "Always respond in Finnish."
+
+                "en" ->
+                    "Always respond in English."
+
+                _ ->
+                    ""
+
+        sysWithLang =
+            if String.isEmpty langInstruction then
+                sysBase
+
+            else if String.isEmpty sysBase then
+                langInstruction
+
+            else
+                sysBase ++ "\n\n" ++ langInstruction
+
         filesNote =
             attachedFilesSummary
                 (req.settings.enableJsSandbox || req.settings.enablePySandbox)
                 req.attachedFiles
 
         fullSystem =
-            sysBase ++ filesNote
+            sysWithLang ++ filesNote
 
         systemMessages =
             if String.isEmpty (String.trim fullSystem) then
@@ -7577,6 +7884,10 @@ upsertBatchSummary summary list =
 
 handleBatchEvent : Encode.Value -> Model -> ( Model, Cmd Msg )
 handleBatchEvent rawVal model =
+    let
+        t =
+            activeTranslations model
+    in
     case Decode.decodeValue (Decode.field "type" Decode.string) rawVal of
         Ok "files_picked" ->
             case Decode.decodeValue (Decode.field "files" (Decode.list batchFilePickDecoder)) rawVal of
@@ -7632,7 +7943,7 @@ handleBatchEvent rawVal model =
                         , batchList = upsertBatchSummary detail.summary model.batchList
                         , selectedBatch = Just detail
                         , batchLoading = False
-                        , statusNotice = Just "Batch uploaded and started on server. You can close this page or go offline safely."
+                        , statusNotice = Just t.batchStartedNotice
                         , errorBanner = Nothing
                       }
                     , fetchHealth
@@ -7642,7 +7953,7 @@ handleBatchEvent rawVal model =
                     ( { model
                         | batchForm = resetForm
                         , batchLoading = False
-                        , statusNotice = Just "Batch started on server."
+                        , statusNotice = Just t.batchStartedShortNotice
                       }
                     , fetchHealth
                     )
@@ -7694,7 +8005,7 @@ handleBatchEvent rawVal model =
             ( { model
                 | batchList = List.filter (\b -> b.batchId /= deletedId) model.batchList
                 , selectedBatch = nextSelected
-                , statusNotice = Just "Batch deleted from server."
+                , statusNotice = Just t.batchDeletedNotice
               }
             , fetchHealth
             )
@@ -7704,12 +8015,42 @@ handleBatchEvent rawVal model =
                 fname =
                     Decode.decodeValue (Decode.field "filename" Decode.string) rawVal |> Result.withDefault "batch-export"
             in
-            ( { model | statusNotice = Just ("Exported " ++ fname) }, Cmd.none )
+            ( { model | statusNotice = Just (t.batchExportedNotice fname) }, Cmd.none )
 
         Ok "error" ->
             let
+                errCode =
+                    Decode.decodeValue (Decode.field "code" Decode.string) rawVal |> Result.withDefault ""
+
+                httpStatus =
+                    Decode.decodeValue (Decode.field "status" Decode.int) rawVal |> Result.withDefault 0
+
+                itemIndex =
+                    Decode.decodeValue (Decode.field "index" Decode.int) rawVal |> Result.withDefault 0
+
+                detail =
+                    Decode.decodeValue (Decode.field "detail" Decode.string) rawVal |> Result.withDefault ""
+
+                rawMsg =
+                    Decode.decodeValue (Decode.field "message" Decode.string) rawVal |> Result.withDefault ""
+
                 errMsg =
-                    Decode.decodeValue (Decode.field "message" Decode.string) rawVal |> Result.withDefault "Batch operation failed."
+                    case errCode of
+                        "list_failed" ->
+                            t.errBatchListFailed httpStatus
+
+                        "upload_failed" ->
+                            t.errBatchUploadFailed itemIndex detail
+
+                        "start_failed" ->
+                            t.errBatchStartFailed detail
+
+                        _ ->
+                            if String.isEmpty rawMsg then
+                                t.errBatchFailedDefault
+
+                            else
+                                rawMsg
 
                 bf =
                     model.batchForm
@@ -7724,43 +8065,6 @@ handleBatchEvent rawVal model =
 
         _ ->
             ( model, Cmd.none )
-
-
-formatBytes : Int -> String
-formatBytes n =
-    if n < 1024 then
-        String.fromInt n ++ " B"
-
-    else if n < 1024 * 1024 then
-        String.fromInt (n // 1024) ++ " KB"
-
-    else if n < 1024 * 1024 * 1024 then
-        String.fromFloat (toFloat (round (toFloat n / (1024 * 1024) * 10)) / 10) ++ " MB"
-
-    else
-        String.fromFloat (toFloat (round (toFloat n / (1024 * 1024 * 1024) * 100)) / 100) ++ " GB"
-
-
-presetLabel : String -> String
-presetLabel preset =
-    case preset of
-        "describe_images" ->
-            "Describe Images (Vision)"
-
-        "summarize_docs" ->
-            "Summarize Documents"
-
-        "extract_table" ->
-            "Extract Structured Table"
-
-        "url_digest" ->
-            "URL Digest (Web Fetch)"
-
-        "transcribe_audio" ->
-            "Transcribe Audio (ASR)"
-
-        _ ->
-            "Custom Prompt Batch"
 
 
 batchStatusClass : String -> String
@@ -7790,12 +8094,23 @@ batchStatusClass status =
 
 viewBatchesWorkspace : Model -> Html Msg
 viewBatchesWorkspace model =
+    let
+        t =
+            activeTranslations model
+    in
     div [ Attr.class "batches-view" ]
         [ case model.errorBanner of
             Just err ->
                 div [ Attr.class "banner banner-err", Attr.attribute "role" "alert" ]
                     [ span [] [ text err ]
-                    , button [ Attr.type_ "button", Attr.class "btn-icon btn-icon-xs", Events.onClick DismissError ] [ Icons.close 14 ]
+                    , button
+                        [ Attr.type_ "button"
+                        , Attr.class "btn-icon btn-icon-xs"
+                        , Attr.title t.dismiss
+                        , Attr.attribute "aria-label" t.dismissError
+                        , Events.onClick DismissError
+                        ]
+                        [ Icons.close 14 ]
                     ]
 
             Nothing ->
@@ -7804,7 +8119,14 @@ viewBatchesWorkspace model =
             Just note ->
                 div [ Attr.class "banner banner-ok", Attr.attribute "role" "status" ]
                     [ span [] [ text note ]
-                    , button [ Attr.type_ "button", Attr.class "btn-icon btn-icon-xs", Events.onClick DismissNotice ] [ Icons.close 14 ]
+                    , button
+                        [ Attr.type_ "button"
+                        , Attr.class "btn-icon btn-icon-xs"
+                        , Attr.title t.dismiss
+                        , Attr.attribute "aria-label" t.dismissNotice
+                        , Events.onClick DismissNotice
+                        ]
+                        [ Icons.close 14 ]
                     ]
 
             Nothing ->
@@ -7815,7 +8137,7 @@ viewBatchesWorkspace model =
                 [ viewBatchListCard model
                 , case model.selectedBatch of
                     Just detail ->
-                        viewBatchDetailCard detail
+                        viewBatchDetailCard t detail
 
                     Nothing ->
                         text ""
@@ -7827,6 +8149,12 @@ viewBatchesWorkspace model =
 viewBatchNewCard : Model -> Html Msg
 viewBatchNewCard model =
     let
+        lang =
+            activeLang model
+
+        t =
+            I18n.translations lang
+
         bf =
             model.batchForm
 
@@ -7865,19 +8193,19 @@ viewBatchNewCard model =
             let
                 tags =
                     (if not m.interactive then
-                        [ "batch-only" ]
+                        [ t.batchTagBatchOnly ]
 
                      else
                         []
                     )
                         ++ (if m.vision then
-                                [ "vision" ]
+                                [ t.batchTagVision ]
 
                             else
                                 []
                            )
                         ++ (if m.audio then
-                                [ "audio" ]
+                                [ t.batchTagAudio ]
 
                             else
                                 []
@@ -7910,15 +8238,28 @@ viewBatchNewCard model =
                     else
                         not (List.isEmpty bf.selectedFiles)
                    )
+
+        selectedLangMode =
+            if bf.customLanguage then
+                "custom"
+
+            else if bf.language == "fi" then
+                "fi"
+
+            else if bf.language == "en" then
+                "en"
+
+            else
+                "custom"
     in
     div [ Attr.class "batch-card" ]
         [ div [ Attr.class "batch-card-header" ]
-            [ strong [] [ text "New Offline Batch Job" ]
-            , span [ Attr.class "batch-subtitle" ] [ text "Uploads to NVMe queue; runs even while you are offline" ]
+            [ strong [] [ text t.batchNewTitle ]
+            , span [ Attr.class "batch-subtitle" ] [ text t.batchNewSubtitle ]
             ]
         , div [ Attr.class "batch-form-grid" ]
             [ div [ Attr.class "field" ]
-                [ label [ Attr.for "batch-preset" ] [ text "Preset" ]
+                [ label [ Attr.for "batch-preset" ] [ text t.batchPresetField ]
                 , select
                     [ Attr.id "batch-preset"
                     , Attr.class "model-select"
@@ -7926,16 +8267,16 @@ viewBatchNewCard model =
                     , Attr.disabled bf.uploading
                     , Events.onInput UpdateBatchPreset
                     ]
-                    [ option [ Attr.value "describe_images" ] [ text "Describe Images (Vision → EXIF / XMP / CSV)" ]
-                    , option [ Attr.value "summarize_docs" ] [ text "Summarize Documents (PDF / Office / Text)" ]
-                    , option [ Attr.value "extract_table" ] [ text "Extract Structured Table (Receipts / Forms → CSV)" ]
-                    , option [ Attr.value "url_digest" ] [ text "URL Digest (Fetch & Summarize Links)" ]
-                    , option [ Attr.value "transcribe_audio" ] [ text "Transcribe Audio (ASR)" ]
-                    , option [ Attr.value "custom" ] [ text "Custom Prompt per File" ]
+                    [ option [ Attr.value "describe_images" ] [ text (t.batchPresetOption "describe_images") ]
+                    , option [ Attr.value "summarize_docs" ] [ text (t.batchPresetOption "summarize_docs") ]
+                    , option [ Attr.value "extract_table" ] [ text (t.batchPresetOption "extract_table") ]
+                    , option [ Attr.value "url_digest" ] [ text (t.batchPresetOption "url_digest") ]
+                    , option [ Attr.value "transcribe_audio" ] [ text (t.batchPresetOption "transcribe_audio") ]
+                    , option [ Attr.value "custom" ] [ text (t.batchPresetOption "custom") ]
                     ]
                 ]
             , div [ Attr.class "field" ]
-                [ label [ Attr.for "batch-model" ] [ text "Model (includes batch-only models)" ]
+                [ label [ Attr.for "batch-model" ] [ text t.batchModelField ]
                 , select
                     [ Attr.id "batch-model"
                     , Attr.class "model-select"
@@ -7944,7 +8285,7 @@ viewBatchNewCard model =
                     , Events.onInput UpdateBatchModel
                     ]
                     (if List.isEmpty allModels then
-                        [ option [ Attr.value selectedModel ] [ text (if String.isEmpty selectedModel then "Default server model" else selectedModel) ] ]
+                        [ option [ Attr.value selectedModel ] [ text (if String.isEmpty selectedModel then t.batchDefaultServerModel else selectedModel) ] ]
 
                      else
                         List.map
@@ -7959,24 +8300,24 @@ viewBatchNewCard model =
                 div [ Attr.class "batch-info-box" ]
                     [ if hasAsr then
                         if asrBackendName == "parakeet" then
-                            text "ASR backend ready: Parakeet TDT 0.6B v3 (sherpa-onnx CPU + Silero VAD, auto language detection for Finnish, English & 23 European languages). Upload WAV/MP3/M4A/OGG/Opus/FLAC/WebM files."
+                            text t.batchAsrParakeetReady
 
                         else
-                            text ("ASR backend ready: " ++ asrBackendName ++ ". Upload WAV/MP3/M4A/OGG/Opus/FLAC/WebM files.")
+                            text (t.batchAsrGenericReady asrBackendName)
 
                       else
-                        text "No ASR backend is active. Configure asr_model_dir (Parakeet TDT 0.6B v3), audio_model (.rknn), or asr_command in rkllm.toml."
+                        text t.batchAsrNotConfigured
                     ]
 
               else
                 text ""
             , div [ Attr.class "field-row" ]
                 [ div [ Attr.class "field" ]
-                    [ label [ Attr.for "batch-title" ] [ text "Title (optional)" ]
+                    [ label [ Attr.for "batch-title" ] [ text t.batchTitleField ]
                     , input
                         [ Attr.id "batch-title"
                         , Attr.type_ "text"
-                        , Attr.placeholder "e.g. Holiday photos / Q3 invoices"
+                        , Attr.placeholder t.batchTitlePlaceholder
                         , Attr.value bf.title
                         , Attr.disabled bf.uploading
                         , Events.onInput UpdateBatchTitle
@@ -7984,19 +8325,7 @@ viewBatchNewCard model =
                         []
                     ]
                 , div [ Attr.class "field" ]
-                    [ label [ Attr.for "batch-lang" ] [ text "Language" ]
-                    , input
-                        [ Attr.id "batch-lang"
-                        , Attr.type_ "text"
-                        , Attr.placeholder "en"
-                        , Attr.value bf.language
-                        , Attr.disabled bf.uploading
-                        , Events.onInput UpdateBatchLanguage
-                        ]
-                        []
-                    ]
-                , div [ Attr.class "field" ]
-                    [ label [ Attr.for "batch-ttl" ] [ text "Auto-delete TTL" ]
+                    [ label [ Attr.for "batch-ttl" ] [ text t.batchTtlField ]
                     , select
                         [ Attr.id "batch-ttl"
                         , Attr.class "model-select"
@@ -8004,16 +8333,16 @@ viewBatchNewCard model =
                         , Attr.disabled bf.uploading
                         , Events.onInput UpdateBatchTtlHours
                         ]
-                        [ option [ Attr.value "24" ] [ text "24 hours" ]
-                        , option [ Attr.value "72" ] [ text "3 days (72h)" ]
-                        , option [ Attr.value "168" ] [ text "7 days (168h)" ]
-                        , option [ Attr.value "336" ] [ text "14 days (336h)" ]
+                        [ option [ Attr.value "24" ] [ text t.batchTtl24h ]
+                        , option [ Attr.value "72" ] [ text t.batchTtl3d ]
+                        , option [ Attr.value "168" ] [ text t.batchTtl7d ]
+                        , option [ Attr.value "336" ] [ text t.batchTtl14d ]
                         ]
                     ]
                 ]
             , if showSchemaField then
                 div [ Attr.class "field" ]
-                    [ label [ Attr.for "batch-schema" ] [ text "JSON / CSV columns (comma-separated)" ]
+                    [ label [ Attr.for "batch-schema" ] [ text t.batchSchemaField ]
                     , input
                         [ Attr.id "batch-schema"
                         , Attr.type_ "text"
@@ -8027,11 +8356,11 @@ viewBatchNewCard model =
               else
                 text ""
             , div [ Attr.class "field" ]
-                [ label [ Attr.for "batch-prompt" ] [ text "Custom per-item instructions (optional)" ]
+                [ label [ Attr.for "batch-prompt" ] [ text t.batchPromptField ]
                 , textarea
                     [ Attr.id "batch-prompt"
                     , Attr.rows 2
-                    , Attr.placeholder "Leave blank to use preset defaults"
+                    , Attr.placeholder t.batchPromptPlaceholder
                     , Attr.value bf.prompt
                     , Attr.disabled bf.uploading
                     , Events.onInput UpdateBatchPrompt
@@ -8039,11 +8368,11 @@ viewBatchNewCard model =
                     []
                 ]
             , div [ Attr.class "field" ]
-                [ label [ Attr.for "batch-reduce" ] [ text "Final Reduce synthesis prompt (optional)" ]
+                [ label [ Attr.for "batch-reduce" ] [ text t.batchReduceField ]
                 , textarea
                     [ Attr.id "batch-reduce"
                     , Attr.rows 2
-                    , Attr.placeholder "e.g. Combine all summaries into one executive brief with top 5 takeaways"
+                    , Attr.placeholder t.batchReducePlaceholder
                     , Attr.value bf.reducePrompt
                     , Attr.disabled bf.uploading
                     , Events.onInput UpdateBatchReducePrompt
@@ -8052,7 +8381,7 @@ viewBatchNewCard model =
                 ]
             , if isUrlMode then
                 div [ Attr.class "field" ]
-                    [ label [ Attr.for "batch-urls" ] [ text "URLs (one per line)" ]
+                    [ label [ Attr.for "batch-urls" ] [ text t.batchUrlsField ]
                     , textarea
                         [ Attr.id "batch-urls"
                         , Attr.rows 4
@@ -8066,7 +8395,7 @@ viewBatchNewCard model =
 
               else
                 div [ Attr.class "field" ]
-                    [ label [] [ text "Files" ]
+                    [ label [] [ text t.batchFilesField ]
                     , div [ Attr.class "batch-file-controls" ]
                         [ button
                             [ Attr.type_ "button"
@@ -8075,7 +8404,7 @@ viewBatchNewCard model =
                             , Events.onClick BatchPickFiles
                             ]
                             [ Icons.paperclip 14
-                            , span [] [ text "Choose Files…" ]
+                            , span [] [ text t.batchChooseFiles ]
                             ]
                         , if not (List.isEmpty bf.selectedFiles) then
                             button
@@ -8084,13 +8413,13 @@ viewBatchNewCard model =
                                 , Attr.disabled bf.uploading
                                 , Events.onClick BatchClearFiles
                                 ]
-                                [ text ("Clear (" ++ String.fromInt (List.length bf.selectedFiles) ++ ")") ]
+                                [ text (t.batchClearFiles (List.length bf.selectedFiles)) ]
 
                           else
                             text ""
                         ]
                     , if List.isEmpty bf.selectedFiles then
-                        span [ Attr.class "field-hint" ] [ text "No files selected yet." ]
+                        span [ Attr.class "field-hint" ] [ text t.batchNoFilesSelected ]
 
                       else
                         ul [ Attr.class "batch-file-list" ]
@@ -8098,13 +8427,13 @@ viewBatchNewCard model =
                                 (\( fname, fsize ) ->
                                     li []
                                         [ span [ Attr.class "batch-file-name" ] [ text fname ]
-                                        , span [ Attr.class "batch-file-size" ] [ text (formatBytes fsize) ]
+                                        , span [ Attr.class "batch-file-size" ] [ text (I18n.formatBytes lang fsize) ]
                                         ]
                                 )
                                 (List.take 12 bf.selectedFiles)
                                 ++ (if List.length bf.selectedFiles > 12 then
                                         [ li [ Attr.class "batch-file-more" ]
-                                            [ text ("…and " ++ String.fromInt (List.length bf.selectedFiles - 12) ++ " more file(s)") ]
+                                            [ text (t.batchMoreFiles (List.length bf.selectedFiles - 12)) ]
                                         ]
 
                                     else
@@ -8121,11 +8450,41 @@ viewBatchNewCard model =
                         , Events.onClick ToggleBatchDeleteInputs
                         ]
                         []
-                    , span [] [ text "Delete uploaded input files from server as soon as each item finishes" ]
+                    , span [] [ text t.batchDeleteInputsLabel ]
                     ]
                 ]
             , div [ Attr.class "batch-submit-row" ]
-                [ button
+                [ div [ Attr.class "batch-lang-controls" ]
+                    [ label [ Attr.for "batch-lang-mode", Attr.class "batch-lang-label" ] [ text t.batchLanguageField ]
+                    , select
+                        [ Attr.id "batch-lang-mode"
+                        , Attr.class "batch-lang-select"
+                        , Attr.attribute "aria-label" t.batchLanguageField
+                        , Attr.value selectedLangMode
+                        , Attr.disabled bf.uploading
+                        , Events.onInput SelectBatchLanguageMode
+                        ]
+                        [ option [ Attr.value "fi", Attr.selected (selectedLangMode == "fi") ] [ text "FI" ]
+                        , option [ Attr.value "en", Attr.selected (selectedLangMode == "en") ] [ text "EN" ]
+                        , option [ Attr.value "custom", Attr.selected (selectedLangMode == "custom") ] [ text t.batchLanguageCustomOption ]
+                        ]
+                    , if selectedLangMode == "custom" then
+                        input
+                            [ Attr.id "batch-lang"
+                            , Attr.type_ "text"
+                            , Attr.class "batch-lang-custom"
+                            , Attr.attribute "aria-label" t.batchLanguageField
+                            , Attr.placeholder t.batchLanguageCustomPlaceholder
+                            , Attr.value bf.language
+                            , Attr.disabled bf.uploading
+                            , Events.onInput UpdateBatchLanguage
+                            ]
+                            []
+
+                      else
+                        text ""
+                    ]
+                , button
                     [ Attr.type_ "button"
                     , Attr.class "btn btn-primary"
                     , Attr.disabled (not canSubmit)
@@ -8133,10 +8492,10 @@ viewBatchNewCard model =
                     ]
                     [ text
                         (if bf.uploading then
-                            "Uploading " ++ String.fromInt bf.uploadDone ++ " / " ++ String.fromInt bf.uploadTotal ++ "…"
+                            t.batchUploadingBtn bf.uploadDone bf.uploadTotal
 
                          else
-                            "Upload & Start Batch"
+                            t.batchUploadStartBtn
                         )
                     ]
                 ]
@@ -8147,12 +8506,18 @@ viewBatchNewCard model =
 viewBatchListCard : Model -> Html Msg
 viewBatchListCard model =
     let
+        lang =
+            activeLang model
+
+        t =
+            I18n.translations lang
+
         storageNote =
             case model.health of
                 HealthOk h ->
                     case h.batches of
                         Just b ->
-                            formatBytes b.sizeBytes ++ " / " ++ formatBytes b.maxBytes
+                            t.batchNvmeCache (I18n.formatBytes lang b.sizeBytes) (I18n.formatBytes lang b.maxBytes)
 
                         Nothing ->
                             ""
@@ -8166,9 +8531,9 @@ viewBatchListCard model =
     div [ Attr.class "batch-card" ]
         [ div [ Attr.class "batch-card-header" ]
             [ div []
-                [ strong [] [ text "Server Batch Queue" ]
+                [ strong [] [ text t.batchQueueTitle ]
                 , if not (String.isEmpty storageNote) then
-                    span [ Attr.class "batch-subtitle" ] [ text (" · NVMe cache: " ++ storageNote) ]
+                    span [ Attr.class "batch-subtitle" ] [ text storageNote ]
 
                   else
                     text ""
@@ -8180,17 +8545,17 @@ viewBatchListCard model =
                 , Events.onClick RefreshBatches
                 ]
                 [ Icons.refresh 14
-                , span [] [ text "Refresh" ]
+                , span [] [ text t.refresh ]
                 ]
             ]
         , if List.isEmpty model.batchList then
             div [ Attr.class "batch-empty" ]
                 [ text
                     (if model.batchLoading then
-                        "Loading batches…"
+                        t.batchLoadingList
 
                      else
-                        "No batch jobs on server yet. Create one on the left."
+                        t.batchEmptyList
                     )
                 ]
 
@@ -8201,6 +8566,13 @@ viewBatchListCard model =
                         let
                             doneCount =
                                 b.counts.completed + b.counts.failed + b.counts.cancelled
+
+                            displayTitle =
+                                if String.isEmpty (String.trim b.title) || b.title == "Batch" then
+                                    t.batchFallbackTitle
+
+                                else
+                                    b.title
                         in
                         button
                             [ Attr.type_ "button"
@@ -8211,11 +8583,11 @@ viewBatchListCard model =
                             , Events.onClick (SelectBatch b.batchId)
                             ]
                             [ div [ Attr.class "batch-row-top" ]
-                                [ strong [ Attr.class "batch-row-title" ] [ text b.title ]
-                                , span [ Attr.class (batchStatusClass b.status) ] [ text b.status ]
+                                [ strong [ Attr.class "batch-row-title" ] [ text displayTitle ]
+                                , span [ Attr.class (batchStatusClass b.status) ] [ text (t.batchStatusLabel b.status) ]
                                 ]
                             , div [ Attr.class "batch-row-meta" ]
-                                [ span [] [ text (presetLabel b.preset) ]
+                                [ span [] [ text (t.batchPresetLabel b.preset) ]
                                 , span [] [ text (" · " ++ b.model) ]
                                 , span []
                                     [ text
@@ -8224,14 +8596,14 @@ viewBatchListCard model =
                                             ++ "/"
                                             ++ String.fromInt b.counts.total
                                             ++ (if b.counts.failed > 0 then
-                                                    " (" ++ String.fromInt b.counts.failed ++ " failed)"
+                                                    t.batchFailedCountSuffix b.counts.failed
 
                                                 else
                                                     ""
                                                )
                                         )
                                     ]
-                                , span [] [ text (" · " ++ formatBytes b.sizeBytes) ]
+                                , span [] [ text (" · " ++ I18n.formatBytes lang b.sizeBytes) ]
                                 ]
                             ]
                     )
@@ -8240,8 +8612,8 @@ viewBatchListCard model =
         ]
 
 
-viewBatchDetailCard : BatchDetail -> Html Msg
-viewBatchDetailCard detail =
+viewBatchDetailCard : I18n.Translations -> BatchDetail -> Html Msg
+viewBatchDetailCard t detail =
     let
         s =
             detail.summary
@@ -8263,19 +8635,27 @@ viewBatchDetailCard detail =
 
         hasFailedOrCancelled =
             s.counts.failed > 0 || s.counts.cancelled > 0 || s.reduceStatus == "failed"
+
+        displayTitle =
+            if String.isEmpty (String.trim s.title) || s.title == "Batch" then
+                t.batchFallbackTitle
+
+            else
+                s.title
     in
     div [ Attr.class "batch-card batch-detail" ]
         [ div [ Attr.class "batch-card-header" ]
             [ div []
-                [ strong [] [ text s.title ]
+                [ strong [] [ text displayTitle ]
                 , span [ Attr.class "batch-subtitle" ] [ text (" · " ++ s.batchId ++ " · " ++ s.model) ]
                 ]
             , div [ Attr.class "batch-detail-head-right" ]
-                [ span [ Attr.class (batchStatusClass s.status) ] [ text s.status ]
+                [ span [ Attr.class (batchStatusClass s.status) ] [ text (t.batchStatusLabel s.status) ]
                 , button
                     [ Attr.type_ "button"
                     , Attr.class "btn-icon btn-icon-xs"
-                    , Attr.title "Close details"
+                    , Attr.title t.batchCloseDetails
+                    , Attr.attribute "aria-label" t.batchCloseDetails
                     , Events.onClick CloseBatchDetail
                     ]
                     [ Icons.close 14 ]
@@ -8286,47 +8666,45 @@ viewBatchDetailCard detail =
                 [ div [ Attr.class "batch-progress-fill", Attr.style "width" (String.fromInt pct ++ "%") ] [] ]
             , span [ Attr.class "batch-progress-label" ]
                 [ text
-                    (String.fromInt s.counts.completed
-                        ++ " completed, "
-                        ++ String.fromInt s.counts.running
-                        ++ " running, "
-                        ++ String.fromInt s.counts.queued
-                        ++ " queued, "
-                        ++ String.fromInt s.counts.failed
-                        ++ " failed"
+                    (t.batchProgressSummary
+                        { completed = s.counts.completed
+                        , running = s.counts.running
+                        , queued = s.counts.queued
+                        , failed = s.counts.failed
+                        }
                     )
                 ]
             ]
         , div [ Attr.class "batch-actions-bar" ]
             [ if isActive then
                 button [ Attr.type_ "button", Attr.class "btn btn-sm", Events.onClick (TriggerBatchAction "pause" s.batchId) ]
-                    [ text "Pause" ]
+                    [ text t.batchPause ]
 
               else
                 text ""
             , if isPaused then
                 button [ Attr.type_ "button", Attr.class "btn btn-sm btn-primary", Events.onClick (TriggerBatchAction "resume" s.batchId) ]
-                    [ text "Resume" ]
+                    [ text t.batchResume ]
 
               else
                 text ""
             , if isActive || isPaused then
                 button [ Attr.type_ "button", Attr.class "btn btn-sm", Events.onClick (TriggerBatchAction "cancel" s.batchId) ]
-                    [ text "Cancel" ]
+                    [ text t.batchCancel ]
 
               else
                 text ""
             , if hasFailedOrCancelled && not isActive then
                 button [ Attr.type_ "button", Attr.class "btn btn-sm", Events.onClick (TriggerBatchAction "retry-failed" s.batchId) ]
-                    [ Icons.rotateCcw 13, span [] [ text "Retry Failed" ] ]
+                    [ Icons.rotateCcw 13, span [] [ text t.batchRetryFailed ] ]
 
               else
                 text ""
             , button [ Attr.type_ "button", Attr.class "btn btn-sm btn-danger", Events.onClick (TriggerBatchAction "delete" s.batchId) ]
-                [ Icons.trash 13, span [] [ text "Delete" ] ]
+                [ Icons.trash 13, span [] [ text t.delete ] ]
             ]
         , div [ Attr.class "batch-exports" ]
-            ([ span [ Attr.class "batch-export-label" ] [ text "Export:" ]
+            ([ span [ Attr.class "batch-export-label" ] [ text t.batchExportPrefix ]
              , button [ Attr.type_ "button", Attr.class "btn btn-sm", Events.onClick (ExportBatch s.batchId "markdown") ] [ Icons.download 13, span [] [ text "Markdown" ] ]
              , button [ Attr.type_ "button", Attr.class "btn btn-sm", Events.onClick (ExportBatch s.batchId "csv") ] [ Icons.download 13, span [] [ text "CSV" ] ]
              , button [ Attr.type_ "button", Attr.class "btn btn-sm", Events.onClick (ExportBatch s.batchId "json") ] [ Icons.download 13, span [] [ text "JSON" ] ]
@@ -8344,7 +8722,7 @@ viewBatchDetailCard detail =
         , case detail.reduceText of
             Just rtxt ->
                 div [ Attr.class "batch-reduce-box" ]
-                    [ strong [] [ text "Reduce Synthesis" ]
+                    [ strong [] [ text t.batchReduceHeading ]
                     , pre [ Attr.class "batch-item-output" ] [ text rtxt ]
                     ]
 
@@ -8352,14 +8730,14 @@ viewBatchDetailCard detail =
                 case detail.reduceError of
                     Just rerr ->
                         div [ Attr.class "batch-reduce-box is-err" ]
-                            [ strong [] [ text "Reduce Synthesis Failed" ]
+                            [ strong [] [ text t.batchReduceFailedHeading ]
                             , p [] [ text rerr ]
                             ]
 
                     Nothing ->
                         if s.reduceStatus == "running" || s.reduceStatus == "pending" then
                             div [ Attr.class "batch-info-box" ]
-                                [ text ("Reduce synthesis status: " ++ s.reduceStatus) ]
+                                [ text (t.batchReduceStatusLine (t.batchReduceStatusLabel s.reduceStatus)) ]
 
                         else
                             text ""
@@ -8378,7 +8756,7 @@ viewBatchDetailCard detail =
                                             it.filename
                                     )
                                 ]
-                            , span [ Attr.class (batchStatusClass it.status) ] [ text it.status ]
+                            , span [ Attr.class (batchStatusClass it.status) ] [ text (t.batchStatusLabel it.status) ]
                             ]
                         , case it.error of
                             Just e ->

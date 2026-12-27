@@ -1,4 +1,4 @@
-const CACHE_NAME = "rkllm-pwa-v16";
+const CACHE_NAME = "rkllm-pwa-v17";
 const CORE_STATIC_ASSETS = [
   "/",
   "/index.html",

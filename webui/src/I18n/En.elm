@@ -1,0 +1,591 @@
+module I18n.En exposing (translations)
+
+import I18n.Types exposing (SkippedFileReason(..), Translations)
+
+
+plural : Int -> String -> String -> String
+plural n one many =
+    if n == 1 then
+        String.fromInt n ++ " " ++ one
+
+    else
+        String.fromInt n ++ " " ++ many
+
+
+translations : Translations
+translations =
+    { skipToMain = "Skip to main content"
+    , dismiss = "Dismiss"
+    , dismissError = "Dismiss error"
+    , dismissNotice = "Dismiss notice"
+    , dismissUndo = "Dismiss undo"
+    , closeMenu = "Close menu"
+    , menuAndSettings = "Menu and settings"
+    , menuSections = "Menu sections"
+    , openMenuAndSettings = "Open menu and settings"
+    , chatsToolsSettings = "Chats, tools & settings"
+    , newChat = "New chat"
+    , chats = "Chats"
+    , settings = "Settings"
+    , delete = "Delete"
+    , deleteChat = "Delete chat"
+    , deleteNamed = \name -> "Delete " ++ name
+    , undo = "Undo"
+    , deletedChatNotice = \title -> "Deleted \"" ++ title ++ "\""
+    , refresh = "Refresh"
+    , refreshServerStatus = "Refresh server status"
+    , thinking = "Thinking"
+    , thinkingTooltip = "Send enable_thinking in requests (disable to skip reasoning tokens and save context)"
+    , web = "Web"
+    , webTooltip = "Enable SSRF-safe web_fetch tool"
+    , jsLabel = "JS"
+    , jsTooltip = "Enable isolated QuickJS WASM sandbox"
+    , pythonLabel = "Python"
+    , pythonTooltip = "Enable isolated Pyodide WASM sandbox"
+    , docsChip = "Docs"
+    , visionChip = "Vision"
+    , exportMarkdownTitle = "Export transcript as Markdown"
+    , exportMarkdownAria = "Export Markdown"
+    , exportJsonTitle = "Export transcript + logs as JSON (API key redacted)"
+    , exportJsonAria = "Export JSON"
+    , clearKvTitle = "Clear NPU KV cache"
+    , clearKvAria = "Clear NPU KV cache"
+    , connectingToRkllm = "Connecting to RKLLM…"
+    , ctxSummary =
+        \maxCtx tmpl ckpt ->
+            "Ctx "
+                ++ String.fromInt maxCtx
+                ++ " · "
+                ++ tmpl
+                ++ (if ckpt then
+                        " · ckpt"
+
+                    else
+                        ""
+                   )
+    , healthDisconnected = "Disconnected"
+    , healthOffline = "Offline"
+    , connecting = "Connecting…"
+    , serverUnreachableOffline = "Server unreachable (Offline mode) — click to retry"
+    , switchingModelDot =
+        \modelName offline ->
+            modelName
+                ++ " · Switching model (+10s reload)"
+                ++ (if offline then
+                        " · Internet offline"
+
+                    else
+                        ""
+                   )
+    , busyDot =
+        \modelName offline ->
+            modelName
+                ++ " · Busy"
+                ++ (if offline then
+                        " · Internet offline"
+
+                    else
+                        ""
+                   )
+                ++ " (click to refresh)"
+    , readyDot =
+        \modelName offline ->
+            modelName
+                ++ " · Ready"
+                ++ (if offline then
+                        " · Internet offline"
+
+                    else
+                        ""
+                   )
+                ++ " (click to refresh)"
+    , backgroundGenInProgress = "Background generation in progress"
+    , openChatsAria = "Open chats"
+    , generationInProgressTitle = "Generation or tool call in progress"
+    , inProgressSr = " (in progress)"
+    , closeTabTitle = "Close tab (keeps chat in sidebar)"
+    , closeTabAria = \title -> "Close tab " ++ title
+    , batchesNavLabel =
+        \count ->
+            if count > 0 then
+                "Batches · " ++ String.fromInt count
+
+            else
+                "Batches"
+    , batchesNavTooltip = "Offline server-side batch jobs"
+    , estimatedContextTooltip =
+        \used maxCtx pct ->
+            "Estimated context usage: "
+                ++ String.fromInt used
+                ++ " / "
+                ++ String.fromInt maxCtx
+                ++ " tokens ("
+                ++ String.fromInt pct
+                ++ "%)"
+    , queuePillTokens = \n -> String.fromInt n ++ " tok"
+    , queuePillPrefill = \dur -> "Prefill " ++ dur
+    , queuePillVision = "Vision"
+    , queuePillLoading = "Loading…"
+    , queuePillBusy = \dur -> "Busy " ++ dur
+    , queuePillBusyShort = "Busy"
+    , queuePillDepth = \depth activeShort -> "Q:" ++ String.fromInt depth ++ " · " ++ activeShort
+    , queuePillEmpty = "Queue: 0"
+    , showQueueTooltip = "Show live NPU queue details"
+    , queuePanelAria = "NPU queue details"
+    , queuePanelTitle = \waiting -> "NPU Queue (" ++ String.fromInt waiting ++ " waiting)"
+    , refreshQueue = "Refresh queue"
+    , closeQueuePanel = "Close queue panel"
+    , queueIdle = "NPU is currently idle."
+    , queueEmpty = "No requests waiting in queue."
+    , queueWaitingItem = \kind modelName dur -> kind ++ " · " ++ modelName ++ " · waiting " ++ dur
+    , queueSrcAsync = "async"
+    , queueSrcClient = "client"
+    , formatPhase =
+        \phase ->
+            case phase of
+                "prefill" ->
+                    "Prefill"
+
+                "generate" ->
+                    "Generating"
+
+                "vision" ->
+                    "Vision"
+
+                "switching_model" ->
+                    "Loading model"
+
+                "model_switch" ->
+                    "Model switch"
+
+                "prompt_cache_save" ->
+                    "Cache save"
+
+                "kv_cache_clear" ->
+                    "KV clear"
+
+                _ ->
+                    phase
+    , formatQueueKind =
+        \kind ->
+            case kind of
+                "chat" ->
+                    "chat"
+
+                "completions" ->
+                    "completions"
+
+                "batch" ->
+                    "batch"
+
+                _ ->
+                    kind
+    , activeChatModel = "Active Chat Model"
+    , activeModel = "Active Model"
+    , selectChatModelAria = "Select active interactive chat model"
+    , switchChatModelTitle = "Switch active RKLLM model for interactive chat"
+    , optionLoadingSuffix = " (loading…)"
+    , optionBatchOnlySuffix = " (batch-only)"
+    , hiddenBatchOnlyHint = \n -> plural n "batch-only model" "batch-only models" ++ " hidden in Chat — selectable in Batches."
+    , allowAllTools = "Allow all tool calls"
+    , allowAllToolsTooltip = "Enable all available tools and run all tool calls without confirmation"
+    , confirmWebFetch = "Confirm web_fetch URLs"
+    , autoTrimContext = "Auto-trim near context limit"
+    , autoTrimContextTooltip = "Automatically drop oldest turns from outgoing requests when approaching the model context limit"
+    , systemPrompt = "System Prompt"
+    , temperature = "Temperature"
+    , maxTokens = "Max Tokens"
+    , autoPlaceholder = "Auto"
+    , themeLabel = "Theme"
+    , themeAuto = "Auto"
+    , themeLight = "Light"
+    , themeDark = "Dark"
+    , languageLabel = "Language"
+    , languageAuto = "Auto"
+    , languageEn = "English"
+    , languageFi = "Suomi"
+    , apiKey = "API Key"
+    , apiKeyPlaceholder = "Optional bearer token"
+    , contextBannerText =
+        \pct usedStr maxStr autoTrim ->
+            "Context "
+                ++ String.fromInt pct
+                ++ "% full ("
+                ++ usedStr
+                ++ " / "
+                ++ maxStr
+                ++ " tok)"
+                ++ (if autoTrim then
+                        " · auto-trim active"
+
+                    else
+                        ""
+                   )
+    , trimOldest = "Trim oldest"
+    , chatMessagesAria = "Chat messages"
+    , webFetchApprovalAria = "Web fetch approval"
+    , approveWebFetch = "Approve web_fetch?"
+    , deny = "Deny"
+    , allow = "Allow"
+    , emptySubtitle = "On-device chat · open menu for tools & settings"
+    , ctxChip = \maxCtx -> String.fromInt maxCtx ++ " ctx"
+    , starterPrompts =
+        [ "Explain how RK3588 unified RAM works with the NPU."
+        , "Write a concise bash script to check free RAM and NPU load."
+        , "Calculate compound interest for 10,000 at 5.2% over 15 years using run_js."
+        ]
+    , attachedPhotoAlt = "Attached photo"
+    , chartOutputAlt = "Chart output"
+    , toolFallbackName = "tool"
+    , toolOkBadge = "ok"
+    , toolErrorBadge = "error"
+    , toolCallBadge = "call"
+    , jobOfflineBanner = "Offline — continuing on server (auto-reconnecting…)"
+    , jobSubmittingBanner = "Submitting to server…"
+    , jobQueuedBanner =
+        \maybePos depth ->
+            let
+                posText =
+                    case maybePos of
+                        Just pos ->
+                            if pos > 0 then
+                                "#"
+                                    ++ String.fromInt pos
+                                    ++ (if depth > 0 then
+                                            " of " ++ String.fromInt (max pos depth)
+
+                                        else
+                                            ""
+                                       )
+
+                            else
+                                "next"
+
+                        Nothing ->
+                            if depth > 0 then
+                                String.fromInt depth ++ " in queue"
+
+                            else
+                                "waiting"
+            in
+            "Queued (" ++ posText ++ ") · Safe to go offline or close tab"
+    , jobSwitchingModelBanner = "Loading model on NPU · Safe to go offline"
+    , jobVisionBanner = "Encoding image(s) on NPU · Safe to go offline"
+    , jobPrefillBanner = "Prefilling prompt on NPU · Safe to go offline"
+    , thinkingNow = "Thinking…"
+    , reasoningLabel = "Reasoning"
+    , statsCached = \n -> " (" ++ String.fromInt n ++ " cached)"
+    , statsTokens = \p cachedPart c tps -> String.fromInt p ++ cachedPart ++ "→" ++ String.fromInt c ++ " tok" ++ tps
+    , statsTps = \v -> " · " ++ v ++ " tok/s"
+    , codeBlockFallback = "code"
+    , copied = "Copied"
+    , copyCode = "Copy code"
+    , removeFile = "Remove file"
+    , removePhoto = "Remove photo"
+    , removeNamed = \name -> "Remove " ++ name
+    , attachFileTitle = "Attach PDF, Office (DOCX/PPTX/XLSX/ODT/ODS/ODP), CSV/JSON/text file"
+    , attachFileAria = "Attach file"
+    , attachPhotoTitle = "Take a photo or choose an image"
+    , attachPhotoAria = "Attach photo"
+    , voiceIdleTitle = "Record voice (or pick an audio file) to transcribe into chat"
+    , voiceIdleAria = "Voice input"
+    , voiceRecordingTitle = "Stop recording and transcribe"
+    , voiceRecordingAria = "Stop voice recording"
+    , voiceTranscribingTitle = "Transcribing audio…"
+    , voiceTranscribingAria = "Transcribing audio"
+    , messageInputAria = "Message input"
+    , queueNextPlaceholder = "Queue next prompt…"
+    , messagePlaceholder = "Message…"
+    , promptLangAutoShort = "Auto"
+    , promptLangLabel = "Prompt and reply language"
+    , promptLangTooltip = "Prompt / reply language (Auto matches your message)"
+    , contextHintSuffix = \usedStr maxStr pct -> " · Context: " ++ usedStr ++ " / " ++ maxStr ++ " tok (" ++ String.fromInt pct ++ "%)"
+    , stopTitle = "Stop"
+    , stopAria = "Stop generation"
+    , sendTitle = "Send"
+    , sendAria = "Send message"
+    , queueNextTitle = "Queue next prompt (Enter)"
+    , queueNextAria = "Queue next prompt"
+    , defaultPhotoPrompt = "Describe this image."
+    , queuedPromptsAria = "Queued prompts"
+    , queuedNextBadge = "Next"
+    , queuedPhotoCount = \n -> "[" ++ String.fromInt n ++ " img]"
+    , editQueuedInputAria = "Edit queued prompt"
+    , saveEditTitle = "Save edit"
+    , saveQueuedAria = "Save queued prompt"
+    , cancelEdit = "Cancel edit"
+    , moveUpTitle = "Move up in queue"
+    , moveUpAria = "Move queued prompt up"
+    , moveDownTitle = "Move down in queue"
+    , moveDownAria = "Move queued prompt down"
+    , forceSendTitle = "Force send now (stop current & send)"
+    , forceSendAria = "Force send queued prompt"
+    , editQueuedLabel = "Edit queued prompt"
+    , removeQueuedLabel = "Remove queued prompt"
+    , loadingModelOnNpu = \m -> "Loading " ++ m ++ " on NPU…"
+    , switchedToModel = \m -> "Switched to " ++ m ++ "."
+    , failedSwitchModel = "Failed to switch NPU model. Check API key or server logs."
+    , cancelled = "Cancelled."
+    , cancellingJob = "Cancelling job…"
+    , toolStopped = "Tool execution stopped."
+    , generationStopped = "Generation stopped."
+    , stoppingToSendQueued = "Stopping current generation to send queued prompt…"
+    , maxToolRoundsReached = \n -> "Reached max tool rounds (" ++ String.fromInt n ++ ")."
+    , stoppedRepeatedToolErrors = \n -> "Stopped after " ++ String.fromInt n ++ " identical tool errors."
+    , runningToolName = \name -> "Running " ++ name ++ "…"
+    , waitingWebFetchApproval = "Waiting for web_fetch approval…"
+    , fetchingUrl = \u -> "Fetching " ++ u ++ "…"
+    , runningPythonSandbox = "Running Python WASM sandbox…"
+    , readingAttachedDoc = "Reading attached document…"
+    , searchingAttachedDoc = "Searching attached document…"
+    , runningJsSandbox = "Running JS WASM sandbox…"
+    , runningGenericTool = \name -> "Running tool " ++ name ++ "…"
+    , attachedLocalFiles = \n -> "Attached " ++ plural n "local file" "local files" ++ " for browser WASM analysis."
+    , skippedAttachments =
+        \items ->
+            let
+                prefix =
+                    if List.length items == 1 then
+                        "Skipped attachment: "
+
+                    else
+                        "Skipped attachments: "
+            in
+            prefix ++ String.join ", " items
+    , formatSkippedFile =
+        \fname reason ->
+            case reason of
+                SkippedLegacyExt ext ->
+                    fname ++ " (legacy ." ++ ext ++ " — convert to ." ++ ext ++ "x or .pdf)"
+
+                SkippedTooLargeMb mb ->
+                    fname ++ " (> " ++ String.fromInt mb ++ " MB)"
+
+                SkippedParseError detail ->
+                    if String.isEmpty detail then
+                        fname ++ " (parse error)"
+
+                    else
+                        fname ++ " (" ++ detail ++ ")"
+
+                SkippedReadError ->
+                    fname
+
+                SkippedRaw raw ->
+                    raw
+    , visionUnavailableError = "Server is running without --vision-model; photo input is unavailable."
+    , attachedPhotosNotice = \n -> "Attached " ++ plural n "photo" "photos" ++ " for multimodal vision."
+    , nothingOlderToTrim = "Nothing older to trim — only the latest turn remains."
+    , trimmedOlderMessages = \n -> "Trimmed " ++ plural n "older message" "older messages" ++ " to free context."
+    , contextPackedCompacted = \n -> "Context packed: compacted " ++ plural n "message" "messages" ++ " to fit context window."
+    , contextPackedTrimmed = \n -> "Context packed: trimmed " ++ plural n "older message" "older messages" ++ " to fit context window."
+    , contextPackedBoth = \c d -> "Context packed: compacted " ++ String.fromInt c ++ " and trimmed " ++ plural d "older message" "older messages" ++ " to fit context window."
+    , clearingKvCache = "Clearing NPU KV cache…"
+    , kvCacheCleared = "NPU KV cache cleared."
+    , failedClearKvCache = "Failed to clear NPU KV cache."
+    , downloadedTranscript = \fmt -> "Downloaded transcript (." ++ fmt ++ ")."
+    , backgroundChatFallback = "background chat"
+    , toolCallReadyIn = \title -> "Tool call ready in \"" ++ title ++ "\"."
+    , replyReadyIn = \title -> "Reply ready in \"" ++ title ++ "\"."
+    , backgroundJobFailed = "Background job failed."
+    , backgroundJobExpired = "Background job expired or server restarted before completion."
+    , queuedNextPromptNotice = "Queued next prompt."
+    , voiceTranscribingStart = "Transcribing voice input…"
+    , voiceRecordingNotice = "Recording voice… click the stop icon when finished."
+    , voiceTranscribingAudio = "Transcribing audio…"
+    , voiceNoSpeech = "No speech detected in audio."
+    , voiceTranscribedNotice = "Transcribed audio into message draft."
+    , voiceFailedDefault = "Audio transcription failed."
+    , errNetwork = "Network error"
+    , errStreamUnavailable = "Streaming body unavailable"
+    , errJobFailed = "Job failed"
+    , errMissingJobId = "Server did not return a job ID."
+    , errJobSubmitNetwork = "Network error submitting job"
+    , errMicRequiresHttps = "Microphone recording requires HTTPS (Secure Context)."
+    , errMicPermissionDenied = "Microphone permission denied."
+    , errBatchListFailed = \status -> "Failed to load batches (HTTP " ++ String.fromInt status ++ ")"
+    , errBatchUploadFailed = \idx detail -> "Upload failed on item " ++ String.fromInt idx ++ ": " ++ detail
+    , errBatchStartFailed = \detail -> "Failed to start batch: " ++ detail
+    , errBatchFailedDefault = "Batch operation failed."
+    , batchFallbackTitle = "Batch"
+    , batchStartedNotice = "Batch uploaded and started on server. You can close this page or go offline safely."
+    , batchStartedShortNotice = "Batch started on server."
+    , batchDeletedNotice = "Batch deleted from server."
+    , batchExportedNotice = \fname -> "Exported " ++ fname
+    , batchDownloadingExport = \fmt -> "Downloading batch export (" ++ fmt ++ ")…"
+    , batchNeedUrlError = "Paste at least one URL (one per line) to start a URL Digest batch."
+    , batchNeedFileError = "Select at least one file before starting the batch."
+    , batchPresetLabel =
+        \preset ->
+            case preset of
+                "describe_images" ->
+                    "Describe Images (Vision)"
+
+                "summarize_docs" ->
+                    "Summarize Documents"
+
+                "extract_table" ->
+                    "Extract Structured Table"
+
+                "url_digest" ->
+                    "URL Digest (Web Fetch)"
+
+                "transcribe_audio" ->
+                    "Transcribe Audio (ASR)"
+
+                _ ->
+                    "Custom Prompt Batch"
+    , batchPresetOption =
+        \preset ->
+            case preset of
+                "describe_images" ->
+                    "Describe Images (Vision → EXIF / XMP / CSV)"
+
+                "summarize_docs" ->
+                    "Summarize Documents (PDF / Office / Text)"
+
+                "extract_table" ->
+                    "Extract Structured Table (Receipts / Forms → CSV)"
+
+                "url_digest" ->
+                    "URL Digest (Fetch & Summarize Links)"
+
+                "transcribe_audio" ->
+                    "Transcribe Audio (ASR)"
+
+                _ ->
+                    "Custom Prompt per File"
+    , batchStatusLabel =
+        \status ->
+            case status of
+                "queued" ->
+                    "queued"
+
+                "running" ->
+                    "running"
+
+                "paused" ->
+                    "paused"
+
+                "completed" ->
+                    "completed"
+
+                "failed" ->
+                    "failed"
+
+                "cancelled" ->
+                    "cancelled"
+
+                "uploading" ->
+                    "uploading"
+
+                _ ->
+                    status
+    , batchReduceStatusLabel =
+        \status ->
+            case status of
+                "pending" ->
+                    "pending"
+
+                "running" ->
+                    "running"
+
+                "completed" ->
+                    "completed"
+
+                "failed" ->
+                    "failed"
+
+                "none" ->
+                    "none"
+
+                _ ->
+                    status
+    , batchTagBatchOnly = "batch-only"
+    , batchTagVision = "vision"
+    , batchTagAudio = "audio"
+    , batchNewTitle = "New Offline Batch Job"
+    , batchNewSubtitle = "Uploads to NVMe queue; runs even while you are offline"
+    , batchPresetField = "Preset"
+    , batchModelField = "Model (includes batch-only models)"
+    , batchDefaultServerModel = "Default server model"
+    , batchAsrParakeetReady = "ASR backend ready: Parakeet TDT 0.6B v3 (sherpa-onnx CPU + Silero VAD, auto language detection for Finnish, English & 23 European languages). Upload WAV/MP3/M4A/OGG/Opus/FLAC/WebM files."
+    , batchAsrGenericReady = \backend -> "ASR backend ready: " ++ backend ++ ". Upload WAV/MP3/M4A/OGG/Opus/FLAC/WebM files."
+    , batchAsrNotConfigured = "No ASR backend is active. Configure asr_model_dir (Parakeet TDT 0.6B v3), audio_model (.rknn), or asr_command in rkllm.toml."
+    , batchTitleField = "Title (optional)"
+    , batchTitlePlaceholder = "e.g. Holiday photos / Q3 invoices"
+    , batchLanguageField = "Prompt language"
+    , batchLanguageCustomOption = "Custom…"
+    , batchLanguageCustomPlaceholder = "e.g. sv"
+    , batchTtlField = "Auto-delete TTL"
+    , batchTtl24h = "24 hours"
+    , batchTtl3d = "3 days (72h)"
+    , batchTtl7d = "7 days (168h)"
+    , batchTtl14d = "14 days (336h)"
+    , batchSchemaField = "JSON / CSV columns (comma-separated)"
+    , batchPromptField = "Custom per-item instructions (optional)"
+    , batchPromptPlaceholder = "Leave blank to use preset defaults"
+    , batchReduceField = "Final Reduce synthesis prompt (optional)"
+    , batchReducePlaceholder = "e.g. Combine all summaries into one executive brief with top 5 takeaways"
+    , batchUrlsField = "URLs (one per line)"
+    , batchFilesField = "Files"
+    , batchChooseFiles = "Choose Files…"
+    , batchClearFiles = \n -> "Clear (" ++ String.fromInt n ++ ")"
+    , batchNoFilesSelected = "No files selected yet."
+    , batchMoreFiles = \n -> "…and " ++ plural n "more file" "more files"
+    , batchDeleteInputsLabel = "Delete uploaded input files from server as soon as each item finishes"
+    , batchUploadingBtn = \done total -> "Uploading " ++ String.fromInt done ++ " / " ++ String.fromInt total ++ "…"
+    , batchUploadStartBtn = "Upload & Start Batch"
+    , batchQueueTitle = "Server Batch Queue"
+    , batchNvmeCache = \used maxStr -> " · NVMe cache: " ++ used ++ " / " ++ maxStr
+    , batchLoadingList = "Loading batches…"
+    , batchEmptyList = "No batch jobs on server yet. Create one on the left."
+    , batchFailedCountSuffix = \n -> " (" ++ String.fromInt n ++ " failed)"
+    , batchCloseDetails = "Close details"
+    , batchProgressSummary =
+        \c ->
+            String.fromInt c.completed
+                ++ " completed, "
+                ++ String.fromInt c.running
+                ++ " running, "
+                ++ String.fromInt c.queued
+                ++ " queued, "
+                ++ String.fromInt c.failed
+                ++ " failed"
+    , batchPause = "Pause"
+    , batchResume = "Resume"
+    , batchCancel = "Cancel"
+    , batchRetryFailed = "Retry Failed"
+    , batchExportPrefix = "Export:"
+    , batchReduceHeading = "Reduce Synthesis"
+    , batchReduceFailedHeading = "Reduce Synthesis Failed"
+    , batchReduceStatusLine = \st -> "Reduce synthesis status: " ++ st
+    , exportMdTitlePrefix = "RKLLM Chat Transcript"
+    , exportMdUntitled = "Untitled"
+    , exportMdExported = "Exported"
+    , exportMdConversationId = "Conversation ID"
+    , exportMdServer = "Server"
+    , exportMdTemplate = "template"
+    , exportMdCapabilities = "Server Capabilities"
+    , exportMdNone = "(none)"
+    , exportMdSettings = "Settings"
+    , exportMdDefault = "default"
+    , exportMdAuto = "auto"
+    , exportMdConfirm = "confirm"
+    , exportMdErrorBanner = "Active Error Banner"
+    , exportMdSystemPrompt = "System Prompt"
+    , exportMdAttachedFiles = "Attached Local Files"
+    , exportMdBytes = "bytes"
+    , exportMdMessages = "Messages"
+    , exportMdUser = "User"
+    , exportMdAssistant = "Assistant"
+    , exportMdTool = "Tool"
+    , exportMdPhotosAttached = "photo(s) attached"
+    , exportMdChartsRendered = "rendered chart image(s)"
+    , exportMdReasoning = "Reasoning"
+    , exportMdToolCall = "Tool Call"
+    , exportMdStats = "Stats"
+    , exportMdPrompt = "prompt"
+    , exportMdGen = "gen"
+    , exportMdClientLog = "Client Event Log"
+    }

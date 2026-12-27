@@ -1611,6 +1611,39 @@
       margin-right: 2px;
     }
 
+    .composer-lang-select {
+      height: 30px;
+      padding: 0 6px;
+      margin: 0 2px 2px 0;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-muted);
+      font: inherit;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      outline: none;
+      flex-shrink: 0;
+      transition: border-color 0.12s ease, color 0.12s ease;
+    }
+
+    .composer-lang-select:hover,
+    .composer-lang-select:focus {
+      border-color: var(--accent);
+      color: var(--text);
+    }
+
+    .composer-lang-select.is-fixed {
+      border-color: rgba(56, 189, 248, 0.5);
+      color: var(--toggle-active-text);
+    }
+
+    .composer-lang-select option {
+      background: var(--bg-elev);
+      color: var(--text);
+    }
+
     .queued-bar {
       max-width: 820px;
       margin: 0 auto 6px auto;
@@ -2011,8 +2044,53 @@
     }
     .batch-submit-row {
       display: flex;
-      justify-content: flex-end;
-      padding-top: 4px;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding-top: 6px;
+    }
+    .batch-lang-controls {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .batch-lang-label {
+      font-size: 12px;
+      color: var(--text-muted);
+      font-weight: 500;
+    }
+    .batch-lang-select {
+      height: 32px;
+      padding: 0 8px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font: inherit;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      outline: none;
+    }
+    .batch-lang-select:focus {
+      border-color: var(--accent);
+    }
+    .batch-lang-custom {
+      width: 82px;
+      height: 32px;
+      padding: 0 8px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font: inherit;
+      font-size: 12.5px;
+      outline: none;
+    }
+    .batch-lang-custom:focus {
+      border-color: var(--accent);
     }
     .batch-empty {
       font-size: 13px;
@@ -2296,6 +2374,27 @@
         }
       }
 
+      const browserLanguages = Array.from(
+        (navigator.languages && navigator.languages.length > 0)
+          ? navigator.languages
+          : [navigator.language || "en"]
+      );
+      function resolveLang(langPref) {
+        const pref = String(langPref || "auto").trim().toLowerCase();
+        if (pref === "fi") return "fi";
+        if (pref === "en") return "en";
+        for (const tag of browserLanguages) {
+          const lower = String(tag || "").trim().toLowerCase();
+          if (lower === "fi" || lower.startsWith("fi-") || lower.startsWith("fi_")) return "fi";
+          if (lower === "en" || lower.startsWith("en-") || lower.startsWith("en_")) return "en";
+        }
+        return "en";
+      }
+      function applyLanguage(langPref) {
+        document.documentElement.lang = resolveLang(langPref);
+      }
+      applyLanguage(saved && saved.settings && saved.settings.language);
+
       const colorSchemeMedia = window.matchMedia ? window.matchMedia("(prefers-color-scheme: light)") : null;
       function applyTheme(themeVal) {
         const mode = (themeVal === "light" || themeVal === "dark" || themeVal === "auto") ? themeVal : "auto";
@@ -2339,7 +2438,8 @@
         node: document.getElementById("elm-root"),
         flags: {
           savedState: saved,
-          nowMs: Date.now()
+          nowMs: Date.now(),
+          browserLanguages
         }
       });
 
@@ -3037,12 +3137,12 @@
         for (const f of list) {
           const ext = (f.name.split(".").pop() || "").toLowerCase();
           if (LEGACY_UNSUPPORTED_EXTS.has(ext)) {
-            skipped.push(f.name + " (legacy ." + ext + " — convert to ." + ext + "x or .pdf)");
+            skipped.push({ name: f.name, code: "legacy_ext", detail: ext });
             continue;
           }
           if (ext === "xls") {
             if (f.size > MAX_DOC_FILE_BYTES) {
-              skipped.push(f.name + " (> 15 MB)");
+              skipped.push({ name: f.name, code: "too_large_mb", detail: "15" });
               continue;
             }
             try {
@@ -3061,13 +3161,13 @@
                 scanned: false
               });
             } catch (_) {
-              skipped.push(f.name);
+              skipped.push({ name: f.name, code: "read_error", detail: "" });
             }
             continue;
           }
           if (PARSED_OFFICE_EXTS.has(ext)) {
             if (f.size > MAX_DOC_FILE_BYTES) {
-              skipped.push(f.name + " (> 15 MB)");
+              skipped.push({ name: f.name, code: "too_large_mb", detail: "15" });
               continue;
             }
             try {
@@ -3086,7 +3186,7 @@
               }
               const res = await runInSandbox(payload, transfer);
               if (!res.ok || !res.doc) {
-                throw new Error(res.error || "Document parsing failed");
+                throw new Error(res.error || "");
               }
               const doc = res.doc;
               parsedDocuments.set(f.name, doc);
@@ -3103,12 +3203,16 @@
               });
             } catch (err) {
               logErr("document parse failed", f.name, err);
-              skipped.push(f.name + " (" + ((err && err.message) ? err.message : "parse error") + ")");
+              skipped.push({
+                name: f.name,
+                code: "parse_error",
+                detail: (err && err.message) ? err.message : ""
+              });
             }
             continue;
           }
           if (f.size > MAX_TEXT_FILE_BYTES) {
-            skipped.push(f.name + " (> 2 MB)");
+            skipped.push({ name: f.name, code: "too_large_mb", detail: "2" });
             continue;
           }
           try {
@@ -3136,7 +3240,7 @@
               scanned: false
             });
           } catch (_) {
-            skipped.push(f.name);
+            skipped.push({ name: f.name, code: "read_error", detail: "" });
           }
         }
         if (attached.length > 0 && app.ports.onFilesAttached) {
@@ -3172,7 +3276,7 @@
         for (const f of Array.from(fileList || []).slice(0, 4)) {
           if (!f.type || !f.type.startsWith("image/")) continue;
           if (f.size > MAX_PHOTO_FILE_BYTES) {
-            skipped.push(f.name + " (> 15 MB)");
+            skipped.push({ name: f.name, code: "too_large_mb", detail: "15" });
             continue;
           }
           try {
@@ -3180,7 +3284,7 @@
             photos.push({ name: f.name || "photo.jpg", dataUrl });
           } catch (err) {
             logErr("photo decode failed", f.name, err);
-            skipped.push(f.name || "photo");
+            skipped.push({ name: f.name || "photo", code: "read_error", detail: "" });
           }
         }
         if (photos.length > 0 && app.ports.onPhotosAttached) {
@@ -3228,6 +3332,7 @@
               currentApiKey = state.settings.apiKey;
             }
             applyTheme(state.settings.theme);
+            applyLanguage(state.settings.language);
           }
           try {
             localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
@@ -3378,6 +3483,8 @@
 
       function slugifyTitle(title) {
         const s = String(title || "chat")
+          .normalize("NFKD")
+          .replace(/[\u0300-\u036f]/g, "")
           .toLowerCase()
           .replace(/[^a-z0-9]+/g, "-")
           .replace(/^-+|-+$/g, "")
@@ -3395,17 +3502,18 @@
         const conv = payload.conversation || {};
         const s = payload.settings || {};
         const h = payload.health || null;
+        const L = payload.labels || {};
         const files = Array.isArray(payload.attachedFiles) ? payload.attachedFiles : [];
         const msgs = Array.isArray(conv.messages) ? conv.messages : [];
         const lines = [];
 
-        lines.push("# RKLLM Chat Transcript: " + (conv.title || "Untitled"));
+        lines.push("# " + (L.titlePrefix || "RKLLM Chat Transcript") + ": " + (conv.title || L.untitled || "Untitled"));
         lines.push("");
-        lines.push("- **Exported:** " + exportedAt);
-        lines.push("- **Conversation ID:** `" + (conv.id || "") + "`");
+        lines.push("- **" + (L.exported || "Exported") + ":** " + exportedAt);
+        lines.push("- **" + (L.conversationId || "Conversation ID") + ":** `" + (conv.id || "") + "`");
         if (h && h.model) {
           lines.push(
-            "- **Server:** `" + h.model + "` · template `" + (h.chatTemplate || "") +
+            "- **" + (L.server || "Server") + ":** `" + h.model + "` · " + (L.template || "template") + " `" + (h.chatTemplate || "") +
             "` · max_context_len `" + (h.maxContextLen || "") + "`" +
             (h.checkpoint ? " · checkpoint" : "")
           );
@@ -3415,52 +3523,52 @@
           if (h.pyodide) caps.push("pyodide");
           if (h.docs) caps.push("docs");
           if (h.vision) caps.push("vision");
-          lines.push("- **Server Capabilities:** " + (caps.join(", ") || "(none)"));
+          lines.push("- **" + (L.capabilities || "Server Capabilities") + ":** " + (caps.join(", ") || (L.none || "(none)")));
         }
         const enabledTools = [];
-        if (s.enableWebFetch) enabledTools.push("web_fetch" + (s.confirmWebFetch ? " (confirm)" : " (auto)"));
+        if (s.enableWebFetch) enabledTools.push("web_fetch (" + (s.confirmWebFetch ? (L.confirm || "confirm") : (L.auto || "auto")) + ")");
         if (s.enableJsSandbox) enabledTools.push("run_js");
         if (s.enablePySandbox) enabledTools.push("run_python");
         lines.push(
-          "- **Settings:** thinking=" + Boolean(s.enableThinking) +
-          ", temp=" + (s.temperature || "default") +
-          ", max_tokens=" + (s.maxTokens || "auto") +
+          "- **" + (L.settings || "Settings") + ":** thinking=" + Boolean(s.enableThinking) +
+          ", temp=" + (s.temperature || L.defaultVal || "default") +
+          ", max_tokens=" + (s.maxTokens || L.auto || "auto") +
           ", tools=[" + enabledTools.join(", ") + "]"
         );
         if (payload.errorBanner) {
-          lines.push("- **Active Error Banner:** " + payload.errorBanner);
+          lines.push("- **" + (L.errorBanner || "Active Error Banner") + ":** " + payload.errorBanner);
         }
         lines.push("");
 
         if (s.systemPrompt && s.systemPrompt.trim()) {
-          lines.push("## System Prompt");
+          lines.push("## " + (L.systemPrompt || "System Prompt"));
           lines.push("");
           lines.push(formatFence(s.systemPrompt.trim(), "text"));
           lines.push("");
         }
 
         if (files.length > 0) {
-          lines.push("## Attached Local Files");
+          lines.push("## " + (L.attachedFiles || "Attached Local Files"));
           lines.push("");
           for (const f of files) {
             lines.push(
-              "- `" + f.name + "` (" + (f.kind || "text") + ", " + (f.size || 0) + " bytes" +
+              "- `" + f.name + "` (" + (f.kind || "text") + ", " + (f.size || 0) + " " + (L.bytes || "bytes") +
               (f.summary ? ", " + f.summary : "") + ")"
             );
           }
           lines.push("");
         }
 
-        lines.push("## Messages (" + msgs.length + ")");
+        lines.push("## " + (L.messages || "Messages") + " (" + msgs.length + ")");
         lines.push("");
 
         msgs.forEach((m, idx) => {
           const num = idx + 1;
           if (m.role === "user") {
-            lines.push("### " + num + ". User");
+            lines.push("### " + num + ". " + (L.user || "User"));
             lines.push("");
             if (m.imageCount > 0) {
-              lines.push("_[" + m.imageCount + " photo(s) attached]_");
+              lines.push("_[" + m.imageCount + " " + (L.photosAttached || "photo(s) attached") + "]_");
               lines.push("");
             }
             lines.push(m.content || "");
@@ -3468,14 +3576,14 @@
             return;
           }
           if (m.role === "tool") {
-            const status = m.toolOk ? "ok" : "error";
+            const status = m.toolOk ? (L.toolOk || "ok") : (L.toolError || "error");
             lines.push(
-              "### " + num + ". Tool · `" + (m.toolName || "tool") + "` (" + status +
+              "### " + num + ". " + (L.tool || "Tool") + " · `" + (m.toolName || "tool") + "` (" + status +
               (m.toolCallId ? ", id=`" + m.toolCallId + "`" : "") + ")"
             );
             lines.push("");
             if (m.imageCount > 0) {
-              lines.push("_[" + m.imageCount + " rendered chart image(s)]_");
+              lines.push("_[" + m.imageCount + " " + (L.chartsRendered || "rendered chart image(s)") + "]_");
               lines.push("");
             }
             lines.push(formatFence(m.content || "(empty)", "text"));
@@ -3483,11 +3591,11 @@
             return;
           }
 
-          lines.push("### " + num + ". Assistant");
+          lines.push("### " + num + ". " + (L.assistant || "Assistant"));
           lines.push("");
           if (m.reasoning && m.reasoning.trim()) {
             lines.push("<details>");
-            lines.push("<summary>Reasoning</summary>");
+            lines.push("<summary>" + (L.reasoning || "Reasoning") + "</summary>");
             lines.push("");
             lines.push(formatFence(m.reasoning.trim(), "text"));
             lines.push("");
@@ -3500,7 +3608,7 @@
           }
           if (Array.isArray(m.toolCalls) && m.toolCalls.length > 0) {
             for (const tc of m.toolCalls) {
-              lines.push("**Tool Call:** `" + tc.name + "` (`" + tc.id + "`)");
+              lines.push("**" + (L.toolCall || "Tool Call") + ":** `" + tc.name + "` (`" + tc.id + "`)");
               lines.push("");
               let prettyArgs = tc.arguments || "{}";
               try {
@@ -3516,8 +3624,8 @@
               ? " · " + (m.stats.completionTokens / secs).toFixed(1) + " tok/s"
               : "";
             lines.push(
-              "_Stats: " + (m.stats.promptTokens || 0) + " prompt · " +
-              (m.stats.completionTokens || 0) + " gen · " +
+              "_" + (L.stats || "Stats") + ": " + (m.stats.promptTokens || 0) + " " + (L.prompt || "prompt") + " · " +
+              (m.stats.completionTokens || 0) + " " + (L.gen || "gen") + " · " +
               secs.toFixed(2) + "s" + tps + "_"
             );
             lines.push("");
@@ -3525,7 +3633,7 @@
         });
 
         if (eventLog.length > 0) {
-          lines.push("## Client Event Log (" + eventLog.length + ")");
+          lines.push("## " + (L.clientLog || "Client Event Log") + " (" + eventLog.length + ")");
           lines.push("");
           const logLines = eventLog.map((ev) => {
             const parts = ev.data.map((d) => typeof d === "string" ? d : JSON.stringify(d));
@@ -3859,7 +3967,7 @@
             }
 
             if (!resp.body) {
-              app.ports.onStreamEvent.send({ type: "error", message: "Streaming body unavailable" });
+              app.ports.onStreamEvent.send({ type: "error", code: "stream_unavailable", message: "Streaming body unavailable" });
               return;
             }
 
@@ -3976,6 +4084,7 @@
               logErr("stream error", err);
               app.ports.onStreamEvent.send({
                 type: "error",
+                code: (err && err.message) ? "" : "network_error",
                 message: (err && err.message) ? err.message : "Network error"
               });
             }
@@ -4192,13 +4301,14 @@
                   reachedTerminal = true;
                   const errMsg = ev.error && typeof ev.error === "object"
                     ? (ev.error.message || JSON.stringify(ev.error))
-                    : (typeof ev.error === "string" ? ev.error : "Job failed");
+                    : (typeof ev.error === "string" ? ev.error : "");
                   logErr("job error", { convId, jobId, errMsg });
                   app.ports.onJobEvent.send({
                     type: "error",
                     convId,
                     messageId,
-                    message: errMsg
+                    code: errMsg ? "" : "job_failed",
+                    message: errMsg || "Job failed"
                   });
                 }
               } catch (_) {}
@@ -4290,7 +4400,7 @@
             }
             const jobId = data.job_id || data.id;
             if (!jobId) {
-              emitJobEvent({ type: "error", convId, messageId, message: "Server did not return a job ID." });
+              emitJobEvent({ type: "error", convId, messageId, code: "missing_job_id", message: "Server did not return a job ID." });
               return;
             }
             emitJobEvent({
@@ -4319,6 +4429,7 @@
               type: "error",
               convId,
               messageId,
+              code: (err && err.message) ? "" : "job_submit_network",
               message: (err && err.message) ? err.message : "Network error submitting job"
             });
           }
@@ -4492,7 +4603,7 @@
           const isOpen = sidebar.classList.contains("open");
           if (isOpen && !wasSidebarOpen) {
             wasSidebarOpen = true;
-            const closeBtn = sidebar.querySelector('button[aria-label="Close menu"]');
+            const closeBtn = sidebar.querySelector('button[data-drawer-close]');
             if (closeBtn) closeBtn.focus();
           } else if (!isOpen && wasSidebarOpen) {
             wasSidebarOpen = false;
@@ -4509,14 +4620,14 @@
         if (ev.key === "Escape") {
           const sidebar = document.getElementById("sidebar-drawer");
           if (sidebar && sidebar.classList.contains("open")) {
-            const closeBtn = sidebar.querySelector('button[aria-label="Close menu"]');
+            const closeBtn = sidebar.querySelector('button[data-drawer-close]');
             if (closeBtn) {
               ev.preventDefault();
               closeBtn.click();
               return;
             }
           }
-          const queueClose = document.querySelector('.queue-panel button[aria-label="Close queue panel"]');
+          const queueClose = document.querySelector('.queue-panel button[data-queue-close]');
           if (queueClose) {
             ev.preventDefault();
             queueClose.click();
@@ -4679,7 +4790,12 @@
             }
             if (req.action === "list") {
               const resp = await fetchWithHarnessAuth("/v1/batches", { cache: "no-store" }, apiKey);
-              if (!resp.ok) throw new Error("Failed to load batches (HTTP " + resp.status + ")");
+              if (!resp.ok) {
+                const e = new Error("Failed to load batches (HTTP " + resp.status + ")");
+                e.errorCode = "list_failed";
+                e.httpStatus = resp.status;
+                throw e;
+              }
               const data = await resp.json();
               emitBatchEvent({ type: "list_loaded", batches: Array.isArray(data.data) ? data.data : [] });
               return;
@@ -4743,7 +4859,12 @@
                 }
                 if (!upResp.ok) {
                   const errText = await upResp.text().catch(() => "");
-                  throw new Error("Upload failed on item " + (i + 1) + ": " + (errText || ("HTTP " + upResp.status)));
+                  const detail = errText || ("HTTP " + upResp.status);
+                  const e = new Error("Upload failed on item " + (i + 1) + ": " + detail);
+                  e.errorCode = "upload_failed";
+                  e.itemIndex = i + 1;
+                  e.detail = detail;
+                  throw e;
                 }
                 emitBatchEvent({ type: "upload_progress", done: i + 1, total });
               }
@@ -4754,7 +4875,11 @@
               );
               if (!startResp.ok) {
                 const errText = await startResp.text().catch(() => "");
-                throw new Error("Failed to start batch: " + (errText || ("HTTP " + startResp.status)));
+                const detail = errText || ("HTTP " + startResp.status);
+                const e = new Error("Failed to start batch: " + detail);
+                e.errorCode = "start_failed";
+                e.detail = detail;
+                throw e;
               }
               selectedBatchFiles = [];
               const detail = await fetchBatchDetailAndNotify(batchId, apiKey);
@@ -4816,7 +4941,14 @@
             }
           } catch (err) {
             logErr("batchAction error", req.action, err);
-            emitBatchEvent({ type: "error", message: (err && err.message) ? err.message : String(err) });
+            emitBatchEvent({
+              type: "error",
+              code: (err && err.errorCode) ? err.errorCode : "",
+              status: (err && typeof err.httpStatus === "number") ? err.httpStatus : 0,
+              index: (err && typeof err.itemIndex === "number") ? err.itemIndex : 0,
+              detail: (err && typeof err.detail === "string") ? err.detail : "",
+              message: (err && err.message) ? err.message : String(err)
+            });
           }
         });
       }
@@ -4959,7 +5091,7 @@
             );
             if (!canRecord) {
               if (chatAudioInput) chatAudioInput.click();
-              else emitAudioEvent({ type: "error", message: "Microphone recording requires HTTPS (Secure Context)." });
+              else emitAudioEvent({ type: "error", code: "mic_requires_https", message: "Microphone recording requires HTTPS (Secure Context)." });
               return;
             }
             try {
@@ -4994,6 +5126,7 @@
               } else {
                 emitAudioEvent({
                   type: "error",
+                  code: (err && err.message) ? "" : "mic_permission_denied",
                   message: (err && err.message) ? err.message : "Microphone permission denied."
                 });
               }

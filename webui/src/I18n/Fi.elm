@@ -1,0 +1,591 @@
+module I18n.Fi exposing (translations)
+
+import I18n.Types exposing (SkippedFileReason(..), Translations)
+
+
+plural : Int -> String -> String -> String
+plural n one many =
+    if n == 1 then
+        String.fromInt n ++ " " ++ one
+
+    else
+        String.fromInt n ++ " " ++ many
+
+
+translations : Translations
+translations =
+    { skipToMain = "Siirry pääsisältöön"
+    , dismiss = "Sulje"
+    , dismissError = "Sulje virheilmoitus"
+    , dismissNotice = "Sulje ilmoitus"
+    , dismissUndo = "Sulje kumoaminen"
+    , closeMenu = "Sulje valikko"
+    , menuAndSettings = "Valikko ja asetukset"
+    , menuSections = "Valikon osiot"
+    , openMenuAndSettings = "Avaa valikko ja asetukset"
+    , chatsToolsSettings = "Keskustelut, työkalut ja asetukset"
+    , newChat = "Uusi keskustelu"
+    , chats = "Keskustelut"
+    , settings = "Asetukset"
+    , delete = "Poista"
+    , deleteChat = "Poista keskustelu"
+    , deleteNamed = \name -> "Poista " ++ name
+    , undo = "Kumoa"
+    , deletedChatNotice = \title -> "Poistettiin \"" ++ title ++ "\""
+    , refresh = "Päivitä"
+    , refreshServerStatus = "Päivitä palvelimen tila"
+    , thinking = "Ajattelu"
+    , thinkingTooltip = "Lähetä enable_thinking pyynnöissä (poista käytöstä säästääksesi kontekstia)"
+    , web = "Verkko"
+    , webTooltip = "Ota käyttöön SSRF-suojattu web_fetch-työkalu"
+    , jsLabel = "JS"
+    , jsTooltip = "Ota käyttöön eristetty QuickJS WASM -hiekkalaatikko"
+    , pythonLabel = "Python"
+    , pythonTooltip = "Ota käyttöön eristetty Pyodide WASM -hiekkalaatikko"
+    , docsChip = "Asiakirjat"
+    , visionChip = "Näkö"
+    , exportMarkdownTitle = "Vie keskustelu Markdown-tiedostona"
+    , exportMarkdownAria = "Vie Markdown"
+    , exportJsonTitle = "Vie keskustelu ja loki JSON-tiedostona (API-avain piilotettu)"
+    , exportJsonAria = "Vie JSON"
+    , clearKvTitle = "Tyhjennä NPU KV-välimuisti"
+    , clearKvAria = "Tyhjennä NPU KV-välimuisti"
+    , connectingToRkllm = "Yhdistetään RKLLM:ään…"
+    , ctxSummary =
+        \maxCtx tmpl ckpt ->
+            "Konteksti "
+                ++ String.fromInt maxCtx
+                ++ " · "
+                ++ tmpl
+                ++ (if ckpt then
+                        " · tark."
+
+                    else
+                        ""
+                   )
+    , healthDisconnected = "Yhteys katkennut"
+    , healthOffline = "Ei yhteyttä"
+    , connecting = "Yhdistetään…"
+    , serverUnreachableOffline = "Palvelimeen ei saada yhteyttä (offline-tila) — yritä uudelleen napsauttamalla"
+    , switchingModelDot =
+        \modelName offline ->
+            modelName
+                ++ " · Vaihdetaan mallia (+10 s lataus)"
+                ++ (if offline then
+                        " · Ei verkkoyhteyttä"
+
+                    else
+                        ""
+                   )
+    , busyDot =
+        \modelName offline ->
+            modelName
+                ++ " · Varattu"
+                ++ (if offline then
+                        " · Ei verkkoyhteyttä"
+
+                    else
+                        ""
+                   )
+                ++ " (päivitä napsauttamalla)"
+    , readyDot =
+        \modelName offline ->
+            modelName
+                ++ " · Valmis"
+                ++ (if offline then
+                        " · Ei verkkoyhteyttä"
+
+                    else
+                        ""
+                   )
+                ++ " (päivitä napsauttamalla)"
+    , backgroundGenInProgress = "Taustagenerointi käynnissä"
+    , openChatsAria = "Avoimet keskustelut"
+    , generationInProgressTitle = "Generointi tai työkalukutsu käynnissä"
+    , inProgressSr = " (käynnissä)"
+    , closeTabTitle = "Sulje välilehti (keskustelu säilyy sivupalkissa)"
+    , closeTabAria = \title -> "Sulje välilehti " ++ title
+    , batchesNavLabel =
+        \count ->
+            if count > 0 then
+                "Eräajot · " ++ String.fromInt count
+
+            else
+                "Eräajot"
+    , batchesNavTooltip = "Palvelinpuolen offline-eräajot"
+    , estimatedContextTooltip =
+        \used maxCtx pct ->
+            "Arvioitu kontekstin käyttö: "
+                ++ String.fromInt used
+                ++ " / "
+                ++ String.fromInt maxCtx
+                ++ " tokenia ("
+                ++ String.fromInt pct
+                ++ " %)"
+    , queuePillTokens = \n -> String.fromInt n ++ " tok"
+    , queuePillPrefill = \dur -> "Esitäyttö " ++ dur
+    , queuePillVision = "Näkö"
+    , queuePillLoading = "Ladataan…"
+    , queuePillBusy = \dur -> "Varattu " ++ dur
+    , queuePillBusyShort = "Varattu"
+    , queuePillDepth = \depth activeShort -> "J:" ++ String.fromInt depth ++ " · " ++ activeShort
+    , queuePillEmpty = "Jono: 0"
+    , showQueueTooltip = "Näytä reaaliaikaisen NPU-jonon tiedot"
+    , queuePanelAria = "NPU-jonon tiedot"
+    , queuePanelTitle = \waiting -> "NPU-jono (" ++ String.fromInt waiting ++ " jonossa)"
+    , refreshQueue = "Päivitä jono"
+    , closeQueuePanel = "Sulje jonopaneeli"
+    , queueIdle = "NPU on tällä hetkellä vapaa."
+    , queueEmpty = "Jonossa ei ole odottavia pyyntöjä."
+    , queueWaitingItem = \kind modelName dur -> kind ++ " · " ++ modelName ++ " · odottanut " ++ dur
+    , queueSrcAsync = "tausta"
+    , queueSrcClient = "asiakas"
+    , formatPhase =
+        \phase ->
+            case phase of
+                "prefill" ->
+                    "Esitäyttö"
+
+                "generate" ->
+                    "Generoidaan"
+
+                "vision" ->
+                    "Näkö"
+
+                "switching_model" ->
+                    "Ladataan mallia"
+
+                "model_switch" ->
+                    "Mallin vaihto"
+
+                "prompt_cache_save" ->
+                    "Välimuistin tallennus"
+
+                "kv_cache_clear" ->
+                    "KV-tyhjennys"
+
+                _ ->
+                    phase
+    , formatQueueKind =
+        \kind ->
+            case kind of
+                "chat" ->
+                    "keskustelu"
+
+                "completions" ->
+                    "täydennys"
+
+                "batch" ->
+                    "eräajo"
+
+                _ ->
+                    kind
+    , activeChatModel = "Aktiivinen keskustelumalli"
+    , activeModel = "Aktiivinen malli"
+    , selectChatModelAria = "Valitse aktiivinen keskustelumalli"
+    , switchChatModelTitle = "Vaihda aktiivinen RKLLM-malli vuorovaikutteiseen keskusteluun"
+    , optionLoadingSuffix = " (ladataan…)"
+    , optionBatchOnlySuffix = " (vain eräajo)"
+    , hiddenBatchOnlyHint = \n -> plural n "vain eräajoon tarkoitettu malli" "vain eräajoon tarkoitettua mallia" ++ " piilotettu keskustelusta — valittavissa Eräajot-näkymässä."
+    , allowAllTools = "Salli kaikki työkalukutsut"
+    , allowAllToolsTooltip = "Ota kaikki saatavilla olevat työkalut käyttöön ja suorita kutsut ilman vahvistusta"
+    , confirmWebFetch = "Vahvista web_fetch-osoitteet"
+    , autoTrimContext = "Rajaa kontekstia automaattisesti"
+    , autoTrimContextTooltip = "Pudota vanhimmat vuorot lähtevistä pyynnöistä automaattisesti lähestyttäessä mallin kontekstirajaa"
+    , systemPrompt = "Järjestelmäkehote"
+    , temperature = "Lämpötila"
+    , maxTokens = "Enimmäistokenit"
+    , autoPlaceholder = "Autom."
+    , themeLabel = "Teema"
+    , themeAuto = "Autom."
+    , themeLight = "Vaalea"
+    , themeDark = "Tumma"
+    , languageLabel = "Kieli"
+    , languageAuto = "Autom."
+    , languageEn = "English"
+    , languageFi = "Suomi"
+    , apiKey = "API-avain"
+    , apiKeyPlaceholder = "Valinnainen bearer-tunniste"
+    , contextBannerText =
+        \pct usedStr maxStr autoTrim ->
+            "Konteksti "
+                ++ String.fromInt pct
+                ++ " % täynnä ("
+                ++ usedStr
+                ++ " / "
+                ++ maxStr
+                ++ " tok)"
+                ++ (if autoTrim then
+                        " · autom. rajaus päällä"
+
+                    else
+                        ""
+                   )
+    , trimOldest = "Poista vanhimmat"
+    , chatMessagesAria = "Keskusteluviestit"
+    , webFetchApprovalAria = "web_fetch-vahvistus"
+    , approveWebFetch = "Sallitaanko web_fetch?"
+    , deny = "Estä"
+    , allow = "Salli"
+    , emptySubtitle = "Paikallinen keskustelu · avaa valikko työkaluille ja asetuksille"
+    , ctxChip = \maxCtx -> String.fromInt maxCtx ++ " kont."
+    , starterPrompts =
+        [ "Selitä, miten RK3588:n yhteinen RAM-muisti toimii NPU:n kanssa."
+        , "Kirjoita lyhyt bash-skripti vapaan RAM-muistin ja NPU-kuorman tarkistamiseen."
+        , "Laske korkoa korolle -tuotto summalle 10 000 € korolla 5,2 % 15 vuoden ajalta käyttäen run_js-työkalua."
+        ]
+    , attachedPhotoAlt = "Liitetty kuva"
+    , chartOutputAlt = "Kaaviotuloste"
+    , toolFallbackName = "työkalu"
+    , toolOkBadge = "ok"
+    , toolErrorBadge = "virhe"
+    , toolCallBadge = "kutsu"
+    , jobOfflineBanner = "Ei yhteyttä — jatketaan palvelimella (yhdistetään uudelleen…)"
+    , jobSubmittingBanner = "Lähetetään palvelimelle…"
+    , jobQueuedBanner =
+        \maybePos depth ->
+            let
+                posText =
+                    case maybePos of
+                        Just pos ->
+                            if pos > 0 then
+                                "#"
+                                    ++ String.fromInt pos
+                                    ++ (if depth > 0 then
+                                            " / " ++ String.fromInt (max pos depth)
+
+                                        else
+                                            ""
+                                       )
+
+                            else
+                                "seuraavana"
+
+                        Nothing ->
+                            if depth > 0 then
+                                String.fromInt depth ++ " jonossa"
+
+                            else
+                                "odottaa"
+            in
+            "Jonossa (" ++ posText ++ ") · Voit sulkea välilehden tai siirtyä offline-tilaan"
+    , jobSwitchingModelBanner = "Ladataan mallia NPU:lle · Voit siirtyä offline-tilaan"
+    , jobVisionBanner = "Koodataan kuvia NPU:lla · Voit siirtyä offline-tilaan"
+    , jobPrefillBanner = "Esitäytetään kehotetta NPU:lla · Voit siirtyä offline-tilaan"
+    , thinkingNow = "Ajattelee…"
+    , reasoningLabel = "Päättely"
+    , statsCached = \n -> " (" ++ String.fromInt n ++ " välimuistista)"
+    , statsTokens = \p cachedPart c tps -> String.fromInt p ++ cachedPart ++ "→" ++ String.fromInt c ++ " tok" ++ tps
+    , statsTps = \v -> " · " ++ v ++ " tok/s"
+    , codeBlockFallback = "koodi"
+    , copied = "Kopioitu"
+    , copyCode = "Kopioi koodi"
+    , removeFile = "Poista tiedosto"
+    , removePhoto = "Poista kuva"
+    , removeNamed = \name -> "Poista " ++ name
+    , attachFileTitle = "Liitä PDF, Office (DOCX/PPTX/XLSX/ODT/ODS/ODP), CSV-, JSON- tai tekstitiedosto"
+    , attachFileAria = "Liitä tiedosto"
+    , attachPhotoTitle = "Ota valokuva tai valitse kuva"
+    , attachPhotoAria = "Liitä kuva"
+    , voiceIdleTitle = "Äänitä puhetta (tai valitse äänitiedosto) litteroitavaksi keskusteluun"
+    , voiceIdleAria = "Puhesyöte"
+    , voiceRecordingTitle = "Lopeta äänitys ja litteroi"
+    , voiceRecordingAria = "Lopeta äänitys"
+    , voiceTranscribingTitle = "Litteroidaan ääntä…"
+    , voiceTranscribingAria = "Litteroidaan ääntä"
+    , messageInputAria = "Viestikenttä"
+    , queueNextPlaceholder = "Lisää seuraava kehote jonoon…"
+    , messagePlaceholder = "Viesti…"
+    , promptLangAutoShort = "Auto"
+    , promptLangLabel = "Kehotteen ja vastauksen kieli"
+    , promptLangTooltip = "Kehotteen ja vastauksen kieli (Auto seuraa viestisi kieltä)"
+    , contextHintSuffix = \usedStr maxStr pct -> " · Konteksti: " ++ usedStr ++ " / " ++ maxStr ++ " tok (" ++ String.fromInt pct ++ " %)"
+    , stopTitle = "Pysäytä"
+    , stopAria = "Pysäytä generointi"
+    , sendTitle = "Lähetä"
+    , sendAria = "Lähetä viesti"
+    , queueNextTitle = "Lisää seuraava kehote jonoon (Enter)"
+    , queueNextAria = "Lisää seuraava kehote jonoon"
+    , defaultPhotoPrompt = "Kuvaile tämä kuva."
+    , queuedPromptsAria = "Jonossa olevat kehotteet"
+    , queuedNextBadge = "Seuraava"
+    , queuedPhotoCount = \n -> "[" ++ plural n "kuva" "kuvaa" ++ "]"
+    , editQueuedInputAria = "Muokkaa jonossa olevaa kehotetta"
+    , saveEditTitle = "Tallenna muokkaus"
+    , saveQueuedAria = "Tallenna jonossa oleva kehote"
+    , cancelEdit = "Peruuta muokkaus"
+    , moveUpTitle = "Siirrä ylemmäs jonossa"
+    , moveUpAria = "Siirrä jonossa olevaa kehotetta ylemmäs"
+    , moveDownTitle = "Siirrä alemmas jonossa"
+    , moveDownAria = "Siirrä jonossa olevaa kehotetta alemmas"
+    , forceSendTitle = "Lähetä nyt (pysäytä nykyinen ja lähetä)"
+    , forceSendAria = "Pakota jonossa olevan kehotteen lähetys"
+    , editQueuedLabel = "Muokkaa jonossa olevaa kehotetta"
+    , removeQueuedLabel = "Poista jonossa oleva kehote"
+    , loadingModelOnNpu = \m -> "Ladataan mallia " ++ m ++ " NPU:lle…"
+    , switchedToModel = \m -> "Vaihdettiin malliin " ++ m ++ "."
+    , failedSwitchModel = "NPU-mallin vaihto epäonnistui. Tarkista API-avain tai palvelinloki."
+    , cancelled = "Peruutettu."
+    , cancellingJob = "Peruutetaan työtä…"
+    , toolStopped = "Työkalun suoritus pysäytetty."
+    , generationStopped = "Generointi pysäytetty."
+    , stoppingToSendQueued = "Pysäytetään nykyinen generointi jonossa olevan kehotteen lähettämiseksi…"
+    , maxToolRoundsReached = \n -> "Työkalukierrosten enimmäismäärä (" ++ String.fromInt n ++ ") saavutettu."
+    , stoppedRepeatedToolErrors = \n -> "Pysäytetty " ++ String.fromInt n ++ " identtisen työkaluvirheen jälkeen."
+    , runningToolName = \name -> "Suoritetaan " ++ name ++ "…"
+    , waitingWebFetchApproval = "Odotetaan web_fetch-vahvistusta…"
+    , fetchingUrl = \u -> "Haetaan " ++ u ++ "…"
+    , runningPythonSandbox = "Suoritetaan Python WASM -hiekkalaatikossa…"
+    , readingAttachedDoc = "Luetaan liitettyä asiakirjaa…"
+    , searchingAttachedDoc = "Haetaan liitetystä asiakirjasta…"
+    , runningJsSandbox = "Suoritetaan JS WASM -hiekkalaatikossa…"
+    , runningGenericTool = \name -> "Suoritetaan työkalua " ++ name ++ "…"
+    , attachedLocalFiles = \n -> "Liitettiin " ++ plural n "paikallinen tiedosto" "paikallista tiedostoa" ++ " selaimen WASM-analyysiin."
+    , skippedAttachments =
+        \items ->
+            let
+                prefix =
+                    if List.length items == 1 then
+                        "Ohitettu liite: "
+
+                    else
+                        "Ohitetut liitteet: "
+            in
+            prefix ++ String.join ", " items
+    , formatSkippedFile =
+        \fname reason ->
+            case reason of
+                SkippedLegacyExt ext ->
+                    fname ++ " (vanha ." ++ ext ++ " — muunna muotoon ." ++ ext ++ "x tai .pdf)"
+
+                SkippedTooLargeMb mb ->
+                    fname ++ " (> " ++ String.fromInt mb ++ " Mt)"
+
+                SkippedParseError detail ->
+                    if String.isEmpty detail then
+                        fname ++ " (jäsennysvirhe)"
+
+                    else
+                        fname ++ " (" ++ detail ++ ")"
+
+                SkippedReadError ->
+                    fname
+
+                SkippedRaw raw ->
+                    raw
+    , visionUnavailableError = "Palvelin on käynnissä ilman --vision-model-asetusta; kuvasyöte ei ole käytettävissä."
+    , attachedPhotosNotice = \n -> "Liitettiin " ++ plural n "kuva" "kuvaa" ++ " kuvantunnistukseen."
+    , nothingOlderToTrim = "Ei vanhempia viestejä rajattavaksi — vain viimeisin vuoro on jäljellä."
+    , trimmedOlderMessages = \n -> "Poistettiin " ++ plural n "vanhempi viesti" "vanhempaa viestiä" ++ " kontekstin vapauttamiseksi."
+    , contextPackedCompacted = \n -> "Konteksti tiivistetty: tiivistettiin " ++ plural n "viesti" "viestiä" ++ " konteksti-ikkunaan sopivaksi."
+    , contextPackedTrimmed = \n -> "Konteksti tiivistetty: poistettiin " ++ plural n "vanhempi viesti" "vanhempaa viestiä" ++ " konteksti-ikkunaan sopivaksi."
+    , contextPackedBoth = \c d -> "Konteksti tiivistetty: tiivistettiin " ++ String.fromInt c ++ " ja poistettiin " ++ plural d "vanhempi viesti" "vanhempaa viestiä" ++ " konteksti-ikkunaan sopivaksi."
+    , clearingKvCache = "Tyhjennetään NPU KV-välimuistia…"
+    , kvCacheCleared = "NPU KV-välimuisti tyhjennetty."
+    , failedClearKvCache = "NPU KV-välimuistin tyhjennys epäonnistui."
+    , downloadedTranscript = \fmt -> "Keskustelu ladattu (." ++ fmt ++ ")."
+    , backgroundChatFallback = "taustakeskustelu"
+    , toolCallReadyIn = \title -> "Työkalukutsu valmis keskustelussa \"" ++ title ++ "\"."
+    , replyReadyIn = \title -> "Vastaus valmis keskustelussa \"" ++ title ++ "\"."
+    , backgroundJobFailed = "Taustatyö epäonnistui."
+    , backgroundJobExpired = "Taustatyö vanheni tai palvelin käynnistyi uudelleen ennen valmistumista."
+    , queuedNextPromptNotice = "Seuraava kehote lisätty jonoon."
+    , voiceTranscribingStart = "Litteroidaan puhesyötettä…"
+    , voiceRecordingNotice = "Äänitetään puhetta… pysäytä napsauttamalla pysäytyskuvaketta."
+    , voiceTranscribingAudio = "Litteroidaan ääntä…"
+    , voiceNoSpeech = "Äänessä ei havaittu puhetta."
+    , voiceTranscribedNotice = "Ääni litteroitu viestikenttään."
+    , voiceFailedDefault = "Äänen litterointi epäonnistui."
+    , errNetwork = "Verkkovirhe"
+    , errStreamUnavailable = "Suoratoistovastaus ei ole käytettävissä"
+    , errJobFailed = "Työ epäonnistui"
+    , errMissingJobId = "Palvelin ei palauttanut työn tunnistetta."
+    , errJobSubmitNetwork = "Verkkovirhe työn lähetyksessä"
+    , errMicRequiresHttps = "Mikrofonin äänitys vaatii HTTPS-yhteyden (suojattu konteksti)."
+    , errMicPermissionDenied = "Mikrofonin käyttöoikeus evättiin."
+    , errBatchListFailed = \status -> "Eräajojen lataus epäonnistui (HTTP " ++ String.fromInt status ++ ")"
+    , errBatchUploadFailed = \idx detail -> "Kohteen " ++ String.fromInt idx ++ " lähetys epäonnistui: " ++ detail
+    , errBatchStartFailed = \detail -> "Eräajon käynnistys epäonnistui: " ++ detail
+    , errBatchFailedDefault = "Eräajotoiminto epäonnistui."
+    , batchFallbackTitle = "Eräajo"
+    , batchStartedNotice = "Eräajo lähetetty ja käynnistetty palvelimella. Voit sulkea sivun tai siirtyä offline-tilaan turvallisesti."
+    , batchStartedShortNotice = "Eräajo käynnistetty palvelimella."
+    , batchDeletedNotice = "Eräajo poistettu palvelimelta."
+    , batchExportedNotice = \fname -> "Viety tiedosto " ++ fname
+    , batchDownloadingExport = \fmt -> "Ladataan eräajon vientiä (" ++ fmt ++ ")…"
+    , batchNeedUrlError = "Liitä vähintään yksi URL-osoite (yksi riviä kohden) URL-koosteen käynnistämiseksi."
+    , batchNeedFileError = "Valitse vähintään yksi tiedosto ennen eräajon käynnistämistä."
+    , batchPresetLabel =
+        \preset ->
+            case preset of
+                "describe_images" ->
+                    "Kuvaile kuvat (Näkö)"
+
+                "summarize_docs" ->
+                    "Tiivistä asiakirjat"
+
+                "extract_table" ->
+                    "Poimi rakenteinen taulukko"
+
+                "url_digest" ->
+                    "URL-kooste (Verkkohaku)"
+
+                "transcribe_audio" ->
+                    "Litteroi ääni (ASR)"
+
+                _ ->
+                    "Mukautettu kehote-eräajo"
+    , batchPresetOption =
+        \preset ->
+            case preset of
+                "describe_images" ->
+                    "Kuvaile kuvat (Näkö → EXIF / XMP / CSV)"
+
+                "summarize_docs" ->
+                    "Tiivistä asiakirjat (PDF / Office / Teksti)"
+
+                "extract_table" ->
+                    "Poimi rakenteinen taulukko (Kuitit / Lomakkeet → CSV)"
+
+                "url_digest" ->
+                    "URL-kooste (Hae ja tiivistä linkit)"
+
+                "transcribe_audio" ->
+                    "Litteroi ääni (ASR)"
+
+                _ ->
+                    "Mukautettu kehote tiedostokohtaisesti"
+    , batchStatusLabel =
+        \status ->
+            case status of
+                "queued" ->
+                    "jonossa"
+
+                "running" ->
+                    "käynnissä"
+
+                "paused" ->
+                    "tauolla"
+
+                "completed" ->
+                    "valmis"
+
+                "failed" ->
+                    "epäonnistui"
+
+                "cancelled" ->
+                    "peruutettu"
+
+                "uploading" ->
+                    "lähetetään"
+
+                _ ->
+                    status
+    , batchReduceStatusLabel =
+        \status ->
+            case status of
+                "pending" ->
+                    "odottaa"
+
+                "running" ->
+                    "käynnissä"
+
+                "completed" ->
+                    "valmis"
+
+                "failed" ->
+                    "epäonnistui"
+
+                "none" ->
+                    "ei käytössä"
+
+                _ ->
+                    status
+    , batchTagBatchOnly = "vain eräajo"
+    , batchTagVision = "näkö"
+    , batchTagAudio = "ääni"
+    , batchNewTitle = "Uusi offline-eräajo"
+    , batchNewSubtitle = "Lähetetään NVMe-jonoon; suoritetaan myös offline-tilassa"
+    , batchPresetField = "Esiasetus"
+    , batchModelField = "Malli (sisältää vain eräajoon tarkoitetut mallit)"
+    , batchDefaultServerModel = "Palvelimen oletusmalli"
+    , batchAsrParakeetReady = "ASR-taustajärjestelmä valmis: Parakeet TDT 0.6B v3 (sherpa-onnx CPU + Silero VAD, automaattinen kielentunnistus suomelle, englannille ja 23 muulle eurooppalaiselle kielelle). Lähetä WAV/MP3/M4A/OGG/Opus/FLAC/WebM-tiedostoja."
+    , batchAsrGenericReady = \backend -> "ASR-taustajärjestelmä valmis: " ++ backend ++ ". Lähetä WAV/MP3/M4A/OGG/Opus/FLAC/WebM-tiedostoja."
+    , batchAsrNotConfigured = "ASR-taustajärjestelmää ei ole määritetty. Aseta asr_model_dir (Parakeet TDT 0.6B v3), audio_model (.rknn) tai asr_command tiedostossa rkllm.toml."
+    , batchTitleField = "Otsikko (valinnainen)"
+    , batchTitlePlaceholder = "esim. Lomakuvat / laskut"
+    , batchLanguageField = "Kehotteen kieli"
+    , batchLanguageCustomOption = "Muu…"
+    , batchLanguageCustomPlaceholder = "esim. sv"
+    , batchTtlField = "Automaattinen poisto (TTL)"
+    , batchTtl24h = "24 tuntia"
+    , batchTtl3d = "3 päivää (72 t)"
+    , batchTtl7d = "7 päivää (168 t)"
+    , batchTtl14d = "14 päivää (336 t)"
+    , batchSchemaField = "JSON / CSV -sarakkeet (pilkulla erotettuna)"
+    , batchPromptField = "Mukautetut kohdekohtaiset ohjeet (valinnainen)"
+    , batchPromptPlaceholder = "Jätä tyhjäksi käyttääksesi esiasetuksen oletusta"
+    , batchReduceField = "Lopullinen yhteenvetokehote (Reduce, valinnainen)"
+    , batchReducePlaceholder = "esim. Yhdistä kaikki tiivistelmät yhdeksi johdon yhteenvedoksi ja nosta 5 pääkohtaa"
+    , batchUrlsField = "URL-osoitteet (yksi riviä kohden)"
+    , batchFilesField = "Tiedostot"
+    , batchChooseFiles = "Valitse tiedostot…"
+    , batchClearFiles = \n -> "Tyhjennä (" ++ String.fromInt n ++ ")"
+    , batchNoFilesSelected = "Ei valittuja tiedostoja."
+    , batchMoreFiles = \n -> "…ja " ++ plural n "muu tiedosto" "muuta tiedostoa"
+    , batchDeleteInputsLabel = "Poista lähetetyt syötetiedostot palvelimelta heti kohteen valmistuttua"
+    , batchUploadingBtn = \done total -> "Lähetetään " ++ String.fromInt done ++ " / " ++ String.fromInt total ++ "…"
+    , batchUploadStartBtn = "Lataa ja käynnistä eräajo"
+    , batchQueueTitle = "Palvelimen eräajojono"
+    , batchNvmeCache = \used maxStr -> " · NVMe-välimuisti: " ++ used ++ " / " ++ maxStr
+    , batchLoadingList = "Ladataan eräajoja…"
+    , batchEmptyList = "Palvelimella ei ole vielä eräajoja. Luo uusi vasemmalta."
+    , batchFailedCountSuffix = \n -> " (" ++ String.fromInt n ++ " epäonnistui)"
+    , batchCloseDetails = "Sulje tiedot"
+    , batchProgressSummary =
+        \c ->
+            String.fromInt c.completed
+                ++ " valmis, "
+                ++ String.fromInt c.running
+                ++ " käynnissä, "
+                ++ String.fromInt c.queued
+                ++ " jonossa, "
+                ++ String.fromInt c.failed
+                ++ " epäonnistui"
+    , batchPause = "Tauko"
+    , batchResume = "Jatka"
+    , batchCancel = "Peruuta"
+    , batchRetryFailed = "Yritä uudelleen"
+    , batchExportPrefix = "Vie:"
+    , batchReduceHeading = "Yhteenvetosynteesi (Reduce)"
+    , batchReduceFailedHeading = "Yhteenvetosynteesi epäonnistui"
+    , batchReduceStatusLine = \st -> "Yhteenvetosynteesin tila: " ++ st
+    , exportMdTitlePrefix = "RKLLM-keskusteluloki"
+    , exportMdUntitled = "Nimetön"
+    , exportMdExported = "Viety"
+    , exportMdConversationId = "Keskustelutunniste"
+    , exportMdServer = "Palvelin"
+    , exportMdTemplate = "malli"
+    , exportMdCapabilities = "Palvelimen ominaisuudet"
+    , exportMdNone = "(ei mitään)"
+    , exportMdSettings = "Asetukset"
+    , exportMdDefault = "oletus"
+    , exportMdAuto = "autom."
+    , exportMdConfirm = "vahvistus"
+    , exportMdErrorBanner = "Aktiivinen virheilmoitus"
+    , exportMdSystemPrompt = "Järjestelmäkehote"
+    , exportMdAttachedFiles = "Liitetyt paikalliset tiedostot"
+    , exportMdBytes = "tavua"
+    , exportMdMessages = "Viestit"
+    , exportMdUser = "Käyttäjä"
+    , exportMdAssistant = "Avustaja"
+    , exportMdTool = "Työkalu"
+    , exportMdPhotosAttached = "liitettyä kuvaa"
+    , exportMdChartsRendered = "renderöityä kaaviokuvaa"
+    , exportMdReasoning = "Päättely"
+    , exportMdToolCall = "Työkalukutsu"
+    , exportMdStats = "Tilastot"
+    , exportMdPrompt = "kehote"
+    , exportMdGen = "vastaus"
+    , exportMdClientLog = "Asiakkaan tapahtumaloki"
+    }
