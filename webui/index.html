@@ -2641,7 +2641,13 @@
           parts.push("[" + res.images.length + " chart image(s) rendered inline]");
         }
         if (res.files && res.files.length > 0) {
-          const names = res.files.map((f) => (f && f.name) ? f.name : "file").join(", ");
+          const names = res.files.map((f) => {
+            const fname = (f && f.name) ? f.name : "file";
+            const sz = (f && typeof f.size === "number")
+              ? (f.size < 1024 ? `${f.size} B` : `${Math.round(f.size / 1024)} KB`)
+              : "";
+            return sz ? `${fname} (${sz})` : fname;
+          }).join(", ");
           parts.push("[Generated files ready for download: " + names + "]");
         }
         const joined = parts.length > 0 ? parts.join("\n\n") : "(no output)";

@@ -343,6 +343,8 @@ type alias Model =
     , toolQueue : List ToolCall
     , pendingApproval : Maybe PendingApproval
     , toolRound : Int
+    , lastToolError : Maybe ( String, String )
+    , consecutiveSameToolError : Int
     , lastUserPrompt : String
     , attachedFiles : List AttachedFile
     , pendingPhotos : List AttachedPhoto
@@ -471,6 +473,8 @@ init rawFlags =
             , toolQueue = []
             , pendingApproval = Nothing
             , toolRound = 0
+            , lastToolError = Nothing
+            , consecutiveSameToolError = 0
             , lastUserPrompt = ""
             , attachedFiles = []
             , pendingPhotos = []
@@ -1144,18 +1148,59 @@ update msg model =
                             safeFiles =
                                 List.filter (\f -> isSafeDataFileUrl f.dataUrl && not (String.isEmpty f.name)) res.generatedFiles
 
+                            ( nextLastErr, nextErrCount, annotatedOutput ) =
+                                if res.ok then
+                                    ( Nothing, 0, res.output )
+
+                                else
+                                    let
+                                        isSame =
+                                            model.lastToolError == Just ( activeCall.name, res.output )
+
+                                        cnt =
+                                            if isSame then
+                                                model.consecutiveSameToolError + 1
+
+                                            else
+                                                1
+
+                                        out =
+                                            if cnt == 2 then
+                                                res.output ++ "\n\n[Note: This exact error repeated. Change your approach or library instead of retrying the same code.]"
+
+                                            else
+                                                res.output
+                                    in
+                                    ( Just ( activeCall.name, res.output ), cnt, out )
+
                             withResult =
                                 appendToolResultMessage
                                     { callId = res.callId
                                     , name = activeCall.name
                                     , ok = res.ok
-                                    , output = res.output
+                                    , output = annotatedOutput
                                     , images = safeImages
                                     , generatedFiles = safeFiles
                                     }
-                                    { model | runningTool = Nothing }
+                                    { model
+                                        | runningTool = Nothing
+                                        , lastToolError = nextLastErr
+                                        , consecutiveSameToolError = nextErrCount
+                                    }
                         in
-                        continueAfterToolResult withResult
+                        if nextErrCount >= 3 then
+                            let
+                                stoppedModel =
+                                    { withResult
+                                        | toolQueue = []
+                                        , statusNotice = Just "Stopped after 3 identical tool errors."
+                                    }
+                            in
+                            maybeRunNextQueued stoppedModel
+                                (Cmd.batch [ persist stoppedModel, fetchHealth, scrollBottom () ])
+
+                        else
+                            continueAfterToolResult withResult
 
                 ( Just _, Err _ ) ->
                     ( { model | runningTool = Nothing }, Cmd.none )
@@ -3259,13 +3304,13 @@ buildEnabledTools model =
                             "Run Python inside an isolated Pyodide WebAssembly sandbox (no network, cache-only offline mode). Available pre-cached packages: " ++ String.join ", " pkgs ++ ". Attached files are available in FILES[filename] and /files/<filename>."
 
                     else if List.isEmpty pkgs then
-                        "Run Python inside an isolated Pyodide WebAssembly sandbox (no network). Supports numpy, pandas, matplotlib (figures render inline), pillow, openpyxl, xlsxwriter, python-docx, python-pptx, pypdf, fpdf2, tabulate, markdown, csv, zipfile. Attached files are available in FILES[filename] and /files/<filename>. Files saved to the working directory (or /output/) are automatically offered to the user for download."
+                        "Run Python inside an isolated Pyodide WebAssembly sandbox (no network). Supports numpy, pandas, matplotlib (figures render inline), pillow, openpyxl, xlsxwriter, python-docx, python-pptx, pypdf, fpdf2, tabulate, markdown, csv, zipfile. For .xlsx spreadsheets prefer openpyxl. Attached files are available in FILES[filename] and /files/<filename>. Files saved to the working directory (or /output/) are automatically offered to the user for download. After creating or modifying a file, read it back and print a short verification summary (e.g. sheet names, row/column count, or sample cells) before finishing."
 
                     else
-                        "Run Python inside an isolated Pyodide WebAssembly sandbox (no network). Supports numpy, pandas, matplotlib (figures render inline), pillow, openpyxl, xlsxwriter, python-docx, python-pptx, pypdf, fpdf2, tabulate, markdown, csv, zipfile; pre-cached packages: " ++ String.join ", " pkgs ++ ". Attached files are available in FILES[filename] and /files/<filename>. Files saved to the working directory (or /output/) are automatically offered to the user for download."
+                        "Run Python inside an isolated Pyodide WebAssembly sandbox (no network). Supports numpy, pandas, matplotlib (figures render inline), pillow, openpyxl, xlsxwriter, python-docx, python-pptx, pypdf, fpdf2, tabulate, markdown, csv, zipfile; pre-cached packages: " ++ String.join ", " pkgs ++ ". For .xlsx spreadsheets prefer openpyxl. Attached files are available in FILES[filename] and /files/<filename>. Files saved to the working directory (or /output/) are automatically offered to the user for download. After creating or modifying a file, read it back and print a short verification summary (e.g. sheet names, row/column count, or sample cells) before finishing."
 
                 Nothing ->
-                    "Run Python inside an isolated Pyodide WebAssembly sandbox (no network). Supports numpy, pandas, matplotlib (figures render inline), pillow, openpyxl, xlsxwriter, python-docx, python-pptx, pypdf, fpdf2, tabulate, markdown, csv, zipfile. Attached files are available in FILES[filename] and /files/<filename>. Files saved to the working directory (or /output/) are automatically offered to the user for download."
+                    "Run Python inside an isolated Pyodide WebAssembly sandbox (no network). Supports numpy, pandas, matplotlib (figures render inline), pillow, openpyxl, xlsxwriter, python-docx, python-pptx, pypdf, fpdf2, tabulate, markdown, csv, zipfile. For .xlsx spreadsheets prefer openpyxl. Attached files are available in FILES[filename] and /files/<filename>. Files saved to the working directory (or /output/) are automatically offered to the user for download. After creating or modifying a file, read it back and print a short verification summary (e.g. sheet names, row/column count, or sample cells) before finishing."
 
         pyTool =
             if model.settings.enablePySandbox && srvPy then
