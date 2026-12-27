@@ -230,9 +230,10 @@ translations =
     , emptySubtitle = "On-device chat · open menu for tools & settings"
     , ctxChip = \maxCtx -> String.fromInt maxCtx ++ " ctx"
     , starterPrompts =
-        [ "Explain how RK3588 unified RAM works with the NPU."
-        , "Write a concise bash script to check free RAM and NPU load."
-        , "Calculate compound interest for 10,000 at 5.2% over 15 years using run_js."
+        [ "Suggest three quick weeknight dinners I can make in under 25 minutes."
+        , "Help me write a friendly message to reschedule coffee with a friend."
+        , "Give me a relaxed weekend itinerary for a rainy Saturday at home."
+        , "Recommend a cozy book or movie for a quiet evening."
         ]
     , attachedPhotoAlt = "Attached photo"
     , chartOutputAlt = "Chart output"

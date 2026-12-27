@@ -540,6 +540,7 @@
     }
 
     .topbar {
+      --topbar-control-height: 32px;
       padding: calc(6px + env(safe-area-inset-top)) 10px 6px;
       background: var(--bg-elev);
       border-bottom: 1px solid var(--border);
@@ -561,8 +562,18 @@
     .topbar-right {
       display: flex;
       align-items: center;
-      gap: 4px;
+      gap: 6px;
       flex-shrink: 0;
+    }
+
+    .topbar .btn-icon {
+      width: var(--topbar-control-height);
+      height: var(--topbar-control-height);
+    }
+
+    .topbar .menu-active-dot {
+      top: 5px;
+      right: 5px;
     }
 
     .model-pill {
@@ -645,8 +656,8 @@
       display: inline-flex;
       align-items: center;
       gap: 2px;
-      height: 30px;
-      padding: 0 4px 0 9px;
+      height: var(--topbar-control-height);
+      padding: 0 5px 0 10px;
       border-radius: 8px;
       border: 1px solid transparent;
       background: transparent;
@@ -671,12 +682,14 @@
       display: inline-flex;
       align-items: center;
       gap: 5px;
+      height: 100%;
       background: transparent;
       border: none;
       color: inherit;
       font: inherit;
       font-size: 12.5px;
       font-weight: 500;
+      line-height: 1;
       padding: 0;
       min-width: 0;
       cursor: pointer;
@@ -730,8 +743,8 @@
     }
 
     .status-dot-btn {
-      width: 28px;
-      height: 28px;
+      width: var(--topbar-control-height);
+      height: var(--topbar-control-height);
       border: none;
       padding: 0;
       border-radius: 50%;
@@ -772,8 +785,9 @@
     .queue-pill {
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 5px;
-      height: 30px;
+      height: var(--topbar-control-height);
       padding: 0 10px;
       border-radius: 999px;
       border: 1px solid var(--border);
@@ -782,6 +796,7 @@
       font: inherit;
       font-size: 11.5px;
       font-weight: 600;
+      line-height: 1;
       cursor: pointer;
       white-space: nowrap;
       flex-shrink: 0;
@@ -802,14 +817,16 @@
     .ctx-pill {
       display: inline-flex;
       align-items: center;
-      height: 28px;
-      padding: 0 9px;
+      justify-content: center;
+      height: var(--topbar-control-height);
+      padding: 0 10px;
       border-radius: 999px;
       border: 1px solid var(--border);
       background: var(--bg-card);
       color: var(--text-muted);
-      font-size: 11px;
+      font-size: 11.5px;
       font-weight: 600;
+      line-height: 1;
       font-variant-numeric: tabular-nums;
       white-space: nowrap;
       flex-shrink: 0;
@@ -1913,17 +1930,22 @@
     .batches-nav-btn {
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 6px;
-      padding: 5px 10px;
+      height: var(--topbar-control-height);
+      padding: 0 11px;
       border-radius: 999px;
       border: 1px solid var(--border);
       background: var(--bg-card);
       color: var(--text);
+      font: inherit;
       font-size: 12.5px;
       font-weight: 500;
+      line-height: 1;
       cursor: pointer;
       white-space: nowrap;
       flex-shrink: 0;
+      transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
     }
     .batches-nav-btn:hover {
       border-color: var(--accent);

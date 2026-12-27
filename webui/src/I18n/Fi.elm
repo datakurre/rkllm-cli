@@ -230,9 +230,10 @@ translations =
     , emptySubtitle = "Paikallinen keskustelu · avaa valikko työkaluille ja asetuksille"
     , ctxChip = \maxCtx -> String.fromInt maxCtx ++ " kont."
     , starterPrompts =
-        [ "Selitä, miten RK3588:n yhteinen RAM-muisti toimii NPU:n kanssa."
-        , "Kirjoita lyhyt bash-skripti vapaan RAM-muistin ja NPU-kuorman tarkistamiseen."
-        , "Laske korkoa korolle -tuotto summalle 10 000 € korolla 5,2 % 15 vuoden ajalta käyttäen run_js-työkalua."
+        [ "Ehdota kolme nopeaa arkiruokaa, jotka valmistuvat alle 25 minuutissa."
+        , "Auta minua kirjoittamaan ystävällinen viesti kahvitapaamisen siirtämisestä."
+        , "Anna rento viikonloppusuunnitelma sateiselle lauantaille kotona."
+        , "Suosittele hyvää kirjaa tai elokuvaa rauhalliseen iltaan."
         ]
     , attachedPhotoAlt = "Liitetty kuva"
     , chartOutputAlt = "Kaaviotuloste"
