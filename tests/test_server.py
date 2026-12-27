@@ -1737,15 +1737,130 @@ def test_stream_parser_incremental_xml_tool_calls():
     assert json.loads(acc3[1]) == {"path": "cut.js", "content": "const a = 1;"}
 
 
+def test_stream_parser_incremental_xml_tag_boundary_splits():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "timeout": {"type": "number"},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "offset": {"type": "integer"},
+                    },
+                },
+            },
+        },
+    ]
+
+    # 1. Exact Qwen3.5 BPE split where `</parameter` / `</function` arrive without `>`
+    p = OutputStreamParser(
+        parse_tools=True,
+        tool_schemas=tools,
+        stream_xml_tool_calls=True,
+    )
+    bpe_chunks = [
+        "<tool_call>",
+        "\n",
+        "<function",
+        "=bash",
+        ">\n",
+        "<parameter",
+        "=command",
+        ">\n",
+        "ls -la /workspace/mind2-demo/",
+        "\n",
+        "</parameter",
+        ">\n",
+        "</function",
+        ">\n",
+        "</tool_call>",
+    ]
+    args_stream = ""
+    for ch in bpe_chunks:
+        for td in p.feed(ch).tool_call_deltas:
+            args_stream += td.arguments_delta
+    for td in p.finish().tool_call_deltas:
+        args_stream += td.arguments_delta
+    assert len(p.tool_calls) == 1
+    assert p.tool_calls[0].name == "bash"
+    assert json.loads(args_stream) == {"command": "ls -la /workspace/mind2-demo/"}
+    assert json.loads(p.tool_calls[0].arguments) == {
+        "command": "ls -la /workspace/mind2-demo/"
+    }
+
+    # 2. 1-character-at-a-time split across string params, buffered params,
+    #    whitespace inside closing tags, unclosed parameter before `<parameter name=...>`,
+    #    stray text between functions, hybrid JSON fallback, and literal `<` / `<parameters>`.
+    corpus = (
+        "<tool_call>\n"
+        "<function=bash>\n"
+        "<parameter=command>\n"
+        "echo '<parameters> 1 < 2'\n"
+        "</parameter >\n"
+        '<parameter name="timeout">\n30\n</parameter>\n'
+        "</function >\n"
+        "ignored stray text "
+        "<function=read>\n"
+        "<parameter=path>\na.py\n"
+        '<parameter name="offset">\n12\n</parameter>\n'
+        "</function>\n"
+        "<function=read>\n"
+        '{"path": "b.py"}\n'
+        "</function>\n"
+        "</tool_call>"
+    )
+    p_char = OutputStreamParser(
+        parse_tools=True,
+        tool_schemas=tools,
+        stream_xml_tool_calls=True,
+    )
+    rebuilt: dict[int, dict[str, str]] = {}
+    for ch in corpus:
+        for td in p_char.feed(ch).tool_call_deltas:
+            entry = rebuilt.setdefault(td.index, {"name": "", "args": ""})
+            if td.name:
+                entry["name"] = td.name
+            entry["args"] += td.arguments_delta
+    for td in p_char.finish().tool_call_deltas:
+        rebuilt[td.index]["args"] += td.arguments_delta
+
+    assert len(p_char.tool_calls) == 3
+    assert rebuilt[0]["name"] == "bash"
+    assert json.loads(rebuilt[0]["args"]) == {
+        "command": "echo '<parameters> 1 < 2'",
+        "timeout": 30,
+    }
+    assert rebuilt[1]["name"] == "read"
+    assert json.loads(rebuilt[1]["args"]) == {"path": "a.py", "offset": 12}
+    assert rebuilt[2]["name"] == "read"
+    assert json.loads(rebuilt[2]["args"]) == {"path": "b.py"}
+
+
 def test_chat_completions_streaming_incremental_xml_tool_calls_and_parallel_limit():
     fake = MockStreamingRKLLMLib(
         responses=[
             [
                 b"<tool_call>\n<function=write>\n",
-                b"<parameter=path>\njs/game.js\n</parameter>\n",
-                b"<parameter=content>\nconst x = 1;\n",
-                b"const y = 2;\n</parameter>\n",
-                b"</function>\n",
+                b"<parameter=path>\njs/game.js\n</parameter",
+                b">\n<parameter=content>\nconst x = 1;\n",
+                b"const y = 2;\n</parameter",
+                b">\n</function",
+                b">\n",
                 b"<function=write>\n<parameter=path>extra.js</parameter><parameter=content>hi</parameter></function>\n",
                 b"</tool_call>",
             ]

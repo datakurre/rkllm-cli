@@ -5,6 +5,7 @@ import json
 import re
 import uuid
 
+
 SUPPORTED_CHAT_TEMPLATES = ("auto", "chatml", "gemma4", "hf", "runtime")
 
 _THINK_OPEN_TAGS = (
@@ -981,29 +982,67 @@ def _longest_prefix_suffix_len(text: str, candidates: tuple[str, ...]) -> int:
     return best
 
 
-def _longest_prefix_suffix_len_ci(text: str, candidates: tuple[str, ...]) -> int:
-    """Case-insensitive variant of `_longest_prefix_suffix_len`."""
-    return _longest_prefix_suffix_len(
-        text.lower(), tuple(c.lower() for c in candidates)
-    )
-
-
 _XML_PARAM_STOP_RE = re.compile(
     r"</parameter\s*>|<parameter(?:\s*=|\s+name\s*=)|</function\s*>|</tool_call>|"
     r"</tool>",
     re.IGNORECASE,
 )
-_XML_PARAM_STOP_PREFIXES = (
-    "</parameter",
-    "<parameter",
-    "</function",
+_XML_PARAM_STOP_LITERAL_PREFIXES = (
+    "</parameter>",
+    "<parameter=",
+    "</function>",
     "</tool_call>",
     "</tool>",
+)
+_XML_PARAM_STOP_PARTIAL_RE = re.compile(
+    r"^(?:"
+    r"</parameter\s*"
+    r"|<parameter(?:\s+(?:n(?:a(?:m(?:e\s*)?)?)?)?)?"
+    r"|</function\s*"
+    r")$",
+    re.IGNORECASE,
 )
 _XML_FUNC_CLOSE_OR_END_RE = re.compile(
     r"</function\s*>|</tool_call>|</tool>",
     re.IGNORECASE,
 )
+_XML_FUNC_CLOSE_LITERAL_PREFIXES = (
+    "</function>",
+    "</tool_call>",
+    "</tool>",
+)
+_XML_FUNC_CLOSE_PARTIAL_RE = re.compile(r"^</function\s*$", re.IGNORECASE)
+_XML_BETWEEN_FUNCS_LITERAL_PREFIXES = (
+    "<function=",
+    "</tool_call>",
+    "</tool>",
+)
+_XML_BETWEEN_FUNCS_PARTIAL_RE = re.compile(
+    r"^<function(?:(?:=|\s)[^<>]*)?$",
+    re.IGNORECASE,
+)
+
+
+def _xml_tag_hold_len(
+    text: str,
+    literal_prefixes: tuple[str, ...],
+    partial_re: re.Pattern[str] | None = None,
+) -> int:
+    """Return length of trailing suffix of `text` that may still complete an XML tag.
+
+    Every watched XML delimiter starts with '<' and contains no other '<', so any
+    incomplete trailing delimiter must begin at the final '<' in `text`.
+    """
+    idx = text.rfind("<")
+    if idx == -1:
+        return 0
+    tail = text[idx:]
+    lower = tail.lower()
+    if any(cand.startswith(lower) for cand in literal_prefixes):
+        return len(tail)
+    if partial_re is not None and partial_re.fullmatch(lower):
+        return len(tail)
+    return 0
 
 
 def _json_escape_fragment(text: str) -> str:
@@ -1255,7 +1294,10 @@ class OutputStreamParser:
                     self._finish_active_xml_function(delta)
                     self._xml_state = "between_funcs"
                     continue
-                if "</function".startswith(lower) and not final:
+                if (
+                    "</function".startswith(lower)
+                    or _XML_FUNC_CLOSE_PARTIAL_RE.fullmatch(lower)
+                ) and not final:
                     self._buf = stripped
                     return False
 
@@ -1334,7 +1376,11 @@ class OutputStreamParser:
                     self.in_tool_call = False
                     self._reset_xml_state()
                     return False
-                hold = _longest_prefix_suffix_len_ci(stripped, _XML_PARAM_STOP_PREFIXES)
+                hold = _xml_tag_hold_len(
+                    stripped,
+                    _XML_PARAM_STOP_LITERAL_PREFIXES,
+                    _XML_PARAM_STOP_PARTIAL_RE,
+                )
                 self._buf = stripped[len(stripped) - hold :] if hold else ""
                 return False
 
@@ -1387,8 +1433,10 @@ class OutputStreamParser:
                     self.in_tool_call = False
                     self._reset_xml_state()
                     return False
-                hold = _longest_prefix_suffix_len_ci(
-                    self._buf, ("</function", "</tool_call>", "</tool>")
+                hold = _xml_tag_hold_len(
+                    self._buf,
+                    _XML_FUNC_CLOSE_LITERAL_PREFIXES,
+                    _XML_FUNC_CLOSE_PARTIAL_RE,
                 )
                 emit_len = len(self._buf) - hold
                 if emit_len > 0:
@@ -1435,8 +1483,10 @@ class OutputStreamParser:
                     self._reset_xml_state()
                     return False
 
-                hold = _longest_prefix_suffix_len_ci(
-                    self._buf, _XML_PARAM_STOP_PREFIXES
+                hold = _xml_tag_hold_len(
+                    self._buf,
+                    _XML_PARAM_STOP_LITERAL_PREFIXES,
+                    _XML_PARAM_STOP_PARTIAL_RE,
                 )
                 safe_len = len(self._buf) - hold
                 if safe_len > 0:
@@ -1478,8 +1528,10 @@ class OutputStreamParser:
                     self._reset_xml_state()
                     return False
 
-                hold = _longest_prefix_suffix_len_ci(
-                    self._buf, _XML_PARAM_STOP_PREFIXES
+                hold = _xml_tag_hold_len(
+                    self._buf,
+                    _XML_PARAM_STOP_LITERAL_PREFIXES,
+                    _XML_PARAM_STOP_PARTIAL_RE,
                 )
                 emit_len = len(self._buf) - hold
                 if emit_len > 0:
@@ -1547,16 +1599,22 @@ class OutputStreamParser:
                     return False
 
                 # Skip stray text until next </tool_call> or <function
-                if tc_close_pos is not None:
-                    self._buf = stripped[tc_close_pos:]
+                m_fn = _XML_FUNC_OPEN_RE.search(stripped)
+                next_pos: int | None = tc_close_pos
+                if m_fn is not None and (next_pos is None or m_fn.start() < next_pos):
+                    next_pos = m_fn.start()
+                if next_pos is not None:
+                    self._buf = stripped[next_pos:]
                     continue
                 if final:
                     self._buf = ""
                     self.in_tool_call = False
                     self._reset_xml_state()
                     return False
-                hold = _longest_prefix_suffix_len_ci(
-                    stripped, ("<function", "</tool_call>", "</tool>")
+                hold = _xml_tag_hold_len(
+                    stripped,
+                    _XML_BETWEEN_FUNCS_LITERAL_PREFIXES,
+                    _XML_BETWEEN_FUNCS_PARTIAL_RE,
                 )
                 self._buf = stripped[len(stripped) - hold :] if hold else ""
                 return False
