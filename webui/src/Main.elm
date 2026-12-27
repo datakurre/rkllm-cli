@@ -5299,6 +5299,7 @@ viewComposer model =
             , textarea
                 [ Attr.id "composer-input"
                 , Attr.attribute "aria-label" "Message input"
+                , Attr.attribute "enterkeyhint" "enter"
                 , Attr.placeholder
                     (if isBusy model then
                         "Queue next prompt…"
@@ -5547,9 +5548,9 @@ onQueuedEditKeyDown =
 onEnterSend : Msg -> Html.Attribute Msg
 onEnterSend msg =
     Events.preventDefaultOn "keydown"
-        (Decode.map2
-            (\key shift ->
-                if key == "Enter" && not shift then
+        (Decode.map5
+            (\key shift ctrl meta alt ->
+                if key == "Enter" && (shift || ctrl || meta || alt) then
                     ( msg, True )
 
                 else
@@ -5557,6 +5558,9 @@ onEnterSend msg =
             )
             (Decode.field "key" Decode.string)
             (Decode.field "shiftKey" Decode.bool)
+            (Decode.field "ctrlKey" Decode.bool)
+            (Decode.field "metaKey" Decode.bool)
+            (Decode.field "altKey" Decode.bool)
         )
 
 
