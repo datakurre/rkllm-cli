@@ -5749,13 +5749,55 @@ viewEmptyState model =
 
                 _ ->
                     []
+        starters =
+            let
+                sp =
+                    t.starterPrompts
+            in
+            case model.health of
+                HealthOk h ->
+                    [ if h.pyodide then
+                        Just sp.python
+
+                      else
+                        Nothing
+                    , if h.quickjs then
+                        Just sp.js
+
+                      else
+                        Nothing
+                    , if h.docs then
+                        Just sp.docs
+
+                      else
+                        Nothing
+                    , if h.vision then
+                        Just sp.vision
+
+                      else if h.webFetch then
+                        Just sp.webFetch
+
+                      else
+                        Nothing
+                    ]
+                        |> List.filterMap identity
+                        |> (\items ->
+                                if List.length items < 4 && h.webFetch && not (List.member sp.webFetch items) then
+                                    items ++ [ sp.webFetch ]
+
+                                else
+                                    items
+                           )
+
+                _ ->
+                    [ sp.python, sp.js, sp.docs, sp.webFetch ]
     in
     div [ Attr.class "empty-state" ]
         [ img [ Attr.src "/icon.svg", Attr.alt "RKLLM", Attr.class "empty-logo" ] []
         , h1 [] [ text modelTitle ]
         , p [] [ text t.emptySubtitle ]
         , div [ Attr.class "meta-chips" ] chips
-        , div [ Attr.class "starters" ] (List.map starterButton t.starterPrompts)
+        , div [ Attr.class "starters" ] (List.map starterButton starters)
         ]
 
 

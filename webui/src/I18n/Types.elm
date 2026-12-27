@@ -134,7 +134,13 @@ type alias Translations =
     -- Empty state & starter prompts
     , emptySubtitle : String
     , ctxChip : Int -> String
-    , starterPrompts : List String
+    , starterPrompts :
+        { python : String
+        , js : String
+        , docs : String
+        , vision : String
+        , webFetch : String
+        }
 
     -- Message view
     , attachedPhotoAlt : String

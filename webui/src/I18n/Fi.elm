@@ -230,11 +230,12 @@ translations =
     , emptySubtitle = "Paikallinen keskustelu · avaa valikko työkaluille ja asetuksille"
     , ctxChip = \maxCtx -> String.fromInt maxCtx ++ " kont."
     , starterPrompts =
-        [ "Ehdota kolme nopeaa arkiruokaa, jotka valmistuvat alle 25 minuutissa."
-        , "Auta minua kirjoittamaan ystävällinen viesti kahvitapaamisen siirtämisestä."
-        , "Anna rento viikonloppusuunnitelma sateiselle lauantaille kotona."
-        , "Suosittele hyvää kirjaa tai elokuvaa rauhalliseen iltaan."
-        ]
+        { python = "Piirrä viikon palaveri- ja keskittymistunnit Pythonilla (ma–pe: 3/5, 4/4, 2/6, 5/3, 1/7 h) ja laske keskiarvot."
+        , js = "Aja JS-skripti, joka siivoaa CSV-rivit, normalisoi ISO-päivämäärät, poistaa duplikaatit ja tulostaa JSONin."
+        , docs = "Tiivistä liitetty PDF-, Excel- tai Word-asiakirja avainlukuihin, riskeihin ja toimenpiteisiin taulukkona."
+        , vision = "Poimi rivit, päivämäärät ja summat liitetystä kuitti-, lasku- tai taulukkokuvasta CSV-muotoon."
+        , webFetch = "Hae julkinen verkkosivu tai PDF-raportti URL-osoitteesta ja tiivistä avainluvut ja havainnot taulukkoon."
+        }
     , attachedPhotoAlt = "Liitetty kuva"
     , chartOutputAlt = "Kaaviotuloste"
     , toolFallbackName = "työkalu"

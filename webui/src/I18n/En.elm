@@ -230,11 +230,12 @@ translations =
     , emptySubtitle = "On-device chat · open menu for tools & settings"
     , ctxChip = \maxCtx -> String.fromInt maxCtx ++ " ctx"
     , starterPrompts =
-        [ "Suggest three quick weeknight dinners I can make in under 25 minutes."
-        , "Help me write a friendly message to reschedule coffee with a friend."
-        , "Give me a relaxed weekend itinerary for a rainy Saturday at home."
-        , "Recommend a cozy book or movie for a quiet evening."
-        ]
+        { python = "Plot my weekly meeting vs. focus hours in Python (Mon–Fri: 3/5, 4/4, 2/6, 5/3, 1/7 h) and compute the averages."
+        , js = "Run a JS script to clean messy CSV rows, normalize ISO dates, remove duplicates, and output valid JSON."
+        , docs = "Summarize the attached PDF, Excel, or Word document into key figures, risks, and action items in a table."
+        , vision = "Extract line items, dates, and totals from an attached photo of a receipt, invoice, or table into CSV."
+        , webFetch = "Fetch a public webpage or PDF report URL and extract its key metrics, dates, and takeaways into a table."
+        }
     , attachedPhotoAlt = "Attached photo"
     , chartOutputAlt = "Chart output"
     , toolFallbackName = "tool"
