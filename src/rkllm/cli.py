@@ -738,6 +738,7 @@ def serve(
     from rkllm.server import create_app
     from rkllm.server import RKLLMServerEngine
     from rkllm.server import ServerConfig
+    import copy
     import logging
     import uvicorn
 
@@ -772,6 +773,17 @@ def serve(
                 isinstance(f, _HealthAccessLogFilter) for f in access_logger.filters
             ):
                 access_logger.addFilter(_HealthAccessLogFilter())
+
+    def _build_uvicorn_log_config() -> dict[str, object]:
+        log_cfg = copy.deepcopy(uvicorn.config.LOGGING_CONFIG)
+        formatters = log_cfg.get("formatters", {})
+        for key in ("default", "access"):
+            if key in formatters:
+                fmt = formatters[key].get("fmt", "%(levelprefix)s %(message)s")
+                if "%(asctime)s" not in fmt:
+                    formatters[key]["fmt"] = f"%(asctime)s {fmt}"
+                formatters[key]["datefmt"] = "%Y-%m-%dT%H:%M:%S"
+        return log_cfg
 
     def _from_cli(param_name: str) -> bool:
         return ctx.get_parameter_source(param_name) == ParameterSource.COMMANDLINE
@@ -989,7 +1001,12 @@ def serve(
         engine = RKLLMServerEngine(server_cfg)
         app = create_app(engine)
         uvicorn.run(
-            app, host=eff_host, port=eff_port, log_level=eff_log_level, **ssl_kwargs
+            app,
+            host=eff_host,
+            port=eff_port,
+            log_level=eff_log_level,
+            log_config=_build_uvicorn_log_config(),
+            **ssl_kwargs,
         )
         return
 
@@ -1067,7 +1084,14 @@ def serve(
         ssl_kwargs = _resolve_tls_files(tls_cert, tls_key)
         engine = RKLLMServerEngine(server_cfg)
         app = create_app(engine)
-        uvicorn.run(app, host=host, port=port, log_level=log_level, **ssl_kwargs)
+        uvicorn.run(
+            app,
+            host=host,
+            port=port,
+            log_level=log_level,
+            log_config=_build_uvicorn_log_config(),
+            **ssl_kwargs,
+        )
         return
 
     if not model:
@@ -1147,7 +1171,14 @@ def serve(
     ssl_kwargs = _resolve_tls_files(tls_cert, tls_key)
     engine = RKLLMServerEngine(server_cfg)
     app = create_app(engine)
-    uvicorn.run(app, host=host, port=port, log_level=log_level, **ssl_kwargs)
+    uvicorn.run(
+        app,
+        host=host,
+        port=port,
+        log_level=log_level,
+        log_config=_build_uvicorn_log_config(),
+        **ssl_kwargs,
+    )
 
 
 @cli.command(name="top")

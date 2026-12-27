@@ -3956,6 +3956,25 @@
         });
       }
 
+      if (app.ports.fetchPyodideAvailable) {
+        app.ports.fetchPyodideAvailable.subscribe(async (apiKey) => {
+          try {
+            const resp = await fetchWithHarnessAuth(
+              "/vendor/pyodide/available",
+              { cache: "no-store" },
+              apiKey
+            );
+            if (!resp.ok) return;
+            const data = await resp.json();
+            if (app.ports.onPyodideAvailable) {
+              app.ports.onPyodideAvailable.send(data);
+            }
+          } catch (err) {
+            warn("pyodide available fetch failed", err);
+          }
+        });
+      }
+
       // Adaptive visibility-aware /health polling with exponential backoff (2s -> 4s -> 8s -> 30s)
       let healthPollTimer = null;
       let lastHealthFast = false;

@@ -60,6 +60,9 @@ port downloadTranscript : Encode.Value -> Cmd msg
 port scrollBottom : () -> Cmd msg
 
 
+port fetchPyodideAvailable : String -> Cmd msg
+
+
 port onStreamEvent : (Encode.Value -> msg) -> Sub msg
 
 
@@ -67,6 +70,9 @@ port onJobEvent : (Encode.Value -> msg) -> Sub msg
 
 
 port onHealthUpdate : (Encode.Value -> msg) -> Sub msg
+
+
+port onPyodideAvailable : (Encode.Value -> msg) -> Sub msg
 
 
 port onReconnect : (() -> msg) -> Sub msg
@@ -483,7 +489,7 @@ init rawFlags =
 
 type Msg
     = GotHealth (Result Http.Error HealthInfo)
-    | GotPyodideAvailable (Result Http.Error (List String))
+    | GotPyodideAvailable Encode.Value
     | HealthPolled Decode.Value
     | BrowserReconnected
     | RefreshHealth
@@ -621,11 +627,13 @@ update msg model =
         GotHealth (Err _) ->
             ( { model | health = HealthError "Disconnected" }, Cmd.none )
 
-        GotPyodideAvailable (Ok pkgs) ->
-            ( { model | pyodidePackages = Just pkgs }, Cmd.none )
+        GotPyodideAvailable rawVal ->
+            case Decode.decodeValue pyodideAvailableDecoder rawVal of
+                Ok pkgs ->
+                    ( { model | pyodidePackages = Just pkgs }, Cmd.none )
 
-        GotPyodideAvailable (Err _) ->
-            ( model, Cmd.none )
+                Err _ ->
+                    ( model, Cmd.none )
 
         HealthPolled rawVal ->
             case Decode.decodeValue healthPollDecoder rawVal of
@@ -3359,27 +3367,6 @@ fetchHealth =
         }
 
 
-fetchPyodideAvailable : String -> Cmd Msg
-fetchPyodideAvailable apiKey =
-    let
-        headers =
-            if String.isEmpty (String.trim apiKey) then
-                []
-
-            else
-                [ Http.header "Authorization" ("Bearer " ++ String.trim apiKey) ]
-    in
-    Http.request
-        { method = "GET"
-        , headers = headers
-        , url = "/vendor/pyodide/available"
-        , body = Http.emptyBody
-        , expect = Http.expectJson GotPyodideAvailable pyodideAvailableDecoder
-        , timeout = Just 5000
-        , tracker = Nothing
-        }
-
-
 pyodideAvailableDecoder : Decoder (List String)
 pyodideAvailableDecoder =
     optionalField "packages" (Decode.list Decode.string) []
@@ -3449,6 +3436,7 @@ subscriptions _ =
         [ onStreamEvent StreamEventReceived
         , onJobEvent JobEventReceived
         , onHealthUpdate HealthPolled
+        , onPyodideAvailable GotPyodideAvailable
         , onReconnect (\() -> BrowserReconnected)
         , onToolResult ToolResultReceived
         , onFilesAttached FilesAttached
