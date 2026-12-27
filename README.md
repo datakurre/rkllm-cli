@@ -83,7 +83,7 @@ Useful REPL options and commands:
 
 ### OpenAI-Compatible Server (`rkllm serve`)
 
-Serves `/v1/models`, `/v1/chat/completions` (streaming SSE, reasoning, tool calling, multimodal vision, prompt caching), `/v1/completions`, `/v1/kv_cache/clear`, `/v1/prompt_cache` (`GET`, `/save`, `/clear`, `DELETE /{id}`), `/health`, and the built-in web UI at `/` behind a strict single-worker FIFO queue so concurrent client requests never collide on the RK3588 NPU.
+Serves `/v1/models`, `/v1/chat/completions` (streaming SSE, reasoning, tool calling, multimodal vision, prompt caching), `/v1/chat/jobs/*` (offline-resilient async chat jobs), `/v1/completions`, `/v1/audio/transcriptions`, `WS /v1/audio/stream`, `/v1/batches/*` (offline-resilient NVMe batch queue), `/v1/kv_cache/clear`, `/v1/prompt_cache` (`GET`, `/save`, `/clear`, `DELETE /{id}`), `/v1/tools/fetch`, `/v1/tools/pdf`, `/health`, and the built-in web UI at `/` behind a strict single-worker FIFO NPU queue (while CPU Parakeet ASR runs on Cortex-A76 cores without blocking the NPU). The Nix `rkllm-cli` package automatically bundles `librkllmrt.so`, `librknnrt.so`, the Elm web UI, `sherpa-onnx`, and runtime CLI tools (`ffmpeg`, `pdftotext`, `exiftool`) on `PATH`.
 
 ```bash
 rkllm serve ./Ornith-1.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
@@ -122,8 +122,9 @@ Key options:
 - `--prompt-cache-path` — optional static `.bin` prompt cache file to reuse on every text request.
 - `--thinking / --no-thinking` — default thinking mode (can be overridden per request via `enable_thinking`, `chat_template_kwargs.enable_thinking`, or `reasoning_effort`).
 - `--api-key` (or `RKLLM_API_KEY`) — optional Bearer token required on `/v1/*`.
-- `--webui / --no-webui` & `--webui-dir` (or `RKLLM_WEBUI_DIR`) — serves the built-in web UI at `/` (pre-wired automatically in the Nix `rkllm-cli` package).
+- `--webui / --no-webui`, `--webui-dir` (`RKLLM_WEBUI_DIR`), and `--webui-title` (`RKLLM_WEBUI_TITLE`) — serves the built-in web UI at `/` with an optional custom brand title (pre-wired automatically in the Nix `rkllm-cli` package).
 - `--web-fetch / --no-web-fetch` — enables the SSRF-hardened `POST /v1/tools/fetch` endpoint for the web UI's `web_fetch` tool.
+- `--pdf-extract / --no-pdf-extract` — enables `POST /v1/tools/pdf` for server-side PDF text extraction (using `pdftotext` when on `PATH` or a pure-Python fallback, with SSRF-checked URL fetching disabled in `--offline` mode).
 - `--pyodide-cache / --no-pyodide-cache`, `--pyodide-cache-dir` (`RKLLM_PYODIDE_CACHE_DIR`), `--pyodide-max-cache-mb` — SHA-256 verified pull-through cache at `/vendor/pyodide/*` for in-browser Python analysis.
 - `--vision-model` (`RKLLM_VISION_MODEL`), `--vision-core-num`, `--vision-keep-loaded / --no-vision-keep-loaded`, `--image-start`, `--image-end`, `--image-content` — matching `.rknn` vision encoder for multimodal photo/image input (defaults to `<|vision_start|>`, `<|vision_end|>`, `<|image_pad|>` for Ornith-1.5 and Qwen3.5, enables OpenAI `image_url` base64 data URIs and the web UI **+ Photo** camera button).
 - `--audio-model` (`RKLLM_AUDIO_MODEL`), `--audio-core-num`, `--audio-keep-loaded / --no-audio-keep-loaded` — matching `.rknn` audio encoder for native RKLLM v2.0.0 multimodal audio models (e.g. Gemma 4 audio / Qwen3-ASR) via `POST /v1/audio/transcriptions`.
@@ -132,7 +133,7 @@ Key options:
 
 #### Configuration file & dynamic model switching (`--config`)
 
-Write a TOML (or JSON) config file (e.g. `rkllm.toml`) in your models directory to register all three LLM + vision models once, set `ornith-ai/Ornith-1.5-9B` as the default, and switch between them at runtime from the WebUI topbar dropdown, `POST /v1/models/select`, or automatically whenever an OpenAI client (`pi`, `opencode`, etc.) requests another configured `"model"` ID:
+Write a TOML (or JSON) config file (e.g. `rkllm.toml`) in your models directory to register all three LLM + vision models once, default interactive Chat to `Qwen/Qwen3.5-4B` (marking the heavier 9B models `interactive = false` so they stay hidden from the Chat dropdown while remaining selectable in Batches and via the API), and enable the NVMe batch queue and Parakeet TDT ASR:
 
 ```bash
 cat <<'EOF' > rkllm.toml
@@ -208,7 +209,7 @@ Because RK3588 shares unified RAM with the NPU, only one model is resident at a 
   - **Python WASM:** runs Python (`numpy`, `pandas`, inline `matplotlib` charts) inside the same isolated browser sandbox using packages cached and SHA-256 verified by your server (no direct third-party CDN requests from your browser).
   - **Local document & file attachments (`+ File`):** attach **PDF** (`.pdf`), **Office** (`.docx`, `.pptx`, `.xlsx`, `.xls`, `.odt`, `.ods`, `.odp` up to 15 MB), and `.csv`/`.json`/`.txt`/log/code files (up to 2 MB) directly in browser memory so the model can search, read sections/sheets/slides/pages, or analyze them in JS/Python.
   - **Multimodal camera & photo input (`+ Photo`):** automatically enabled when a matching `.rknn` vision encoder is configured—take a photo on mobile, pick images, or paste from the clipboard.
-  - **Voice / audio input in Chat (microphone button):** automatically enabled when an ASR backend (`audio_model` or `asr_command`) is configured—record voice directly in the browser (client-side 16 kHz PCM WAV encoding via Web Audio API, with automatic audio file picker fallback if microphone capture is unavailable) and transcribe into the message composer via `POST /v1/audio/transcriptions`.
+  - **Voice / audio input in Chat (microphone button):** automatically enabled when an ASR backend (`asr_model_dir` for Parakeet TDT 0.6B v3, `audio_model`, or `asr_command`) is configured—record voice directly in the browser (client-side 16 kHz PCM WAV encoding via Web Audio API, with automatic audio file picker fallback if microphone capture is unavailable) and transcribe into the message composer via `POST /v1/audio/transcriptions`.
 - **Installable mobile PWA:** install to your phone or desktop home screen over Tailscale Serve HTTPS; offline shell caching never interferes with live streaming or authenticated API calls.
 - **Offline-resilient server-side Batch Queue (`Batches` tab & `/v1/batches`):**
   - Upload photos, PDF/Office/text documents, audio files, or URLs once into a file-based NVMe queue (`batches_dir`, configurable up to e.g. `512 GB`), then close the browser or go offline while Mind2 processes the batch in the background.
@@ -278,6 +279,37 @@ Key options:
 - `--write-exif`, `--exif-tag` (repeatable or comma-separated; defaults to `ImageDescription,UserComment` plus title/keywords when `--structured`), `--exif-backend auto|exiftool|builtin` (`auto` uses `exiftool` when installed and falls back to a pixel-lossless built-in writer for JPEG, PNG, and WebP), `--skip-existing-exif`, `--backup` (saves `<image>_original`).
 - `--max-size` (default `896` px resize before upload; `0` sends original bytes when supported), `--jpeg-quality` (default `85`), `--max-tokens`, `--temperature`, `--top-p`, `--thinking / --no-thinking`, `--continue-on-error`.
 
+### Speech-to-Text ASR (Parakeet TDT 0.6B v3)
+
+`rkllm serve` includes built-in CPU ASR via **NVIDIA Parakeet TDT 0.6B v3 (`sherpa-onnx`)** + **Silero VAD** (25 European languages including Finnish and English with automatic language detection, running on RK3588 Cortex-A76 cores so the NPU stays free for RKLLM):
+
+```bash
+# Download Parakeet TDT 0.6B v3 (int8) and Silero VAD once:
+hf download csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8 \
+  --local-dir ./parakeet-tdt-0.6b-v3-int8
+curl -L -o ./silero_vad.onnx \
+  https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx
+
+# Transcribe via OpenAI-compatible HTTP endpoint (json, verbose_json, text, srt, vtt):
+curl -X POST http://127.0.0.1:8080/v1/audio/transcriptions \
+  -F "file=@sample.wav" \
+  -F "model=parakeet-tdt-0.6b-v3" \
+  -F "response_format=verbose_json" \
+  -F "timestamp_granularities[]=segment" \
+  -F "timestamp_granularities[]=word"
+```
+
+Near-real-time VAD-gated streaming is also available over `WS /v1/audio/stream` (send binary 16 kHz mono `pcm_s16le` frames and `{"type": "eof"}` to flush).
+
+### Lightweight Remote Client (`tonttu`)
+
+For laptops/workstations talking to a remote `rkllm serve` instance without pulling in RKLLM/torch dependencies, the flake exposes a lightweight `tonttu` CLI (`x86_64-linux` and `aarch64-linux`) supporting `describe`, `ask`, `create`, `update`, `summarize`, `pdf`, `health`, and `config`:
+
+```bash
+nix run github:datakurre/rkllm-cli#tonttu -- health
+nix run github:datakurre/rkllm-cli#tonttu -- describe photos/*.jpg --into exif
+```
+
 ### Live Monitor Dashboard (`rkllm top`)
 
 Auto-refreshing terminal dashboard for RK3588 / Mind2 RAM, Swap, CPU, 3-core NPU load, NPU clock/governor, SoC/NPU thermals, active `rkllm` process RSS/peak/swap, and live `rkllm serve` `/health` status:
@@ -298,7 +330,7 @@ The recommended setup keeps `rkllm serve` bound to loopback (`127.0.0.1`) and us
 
 ### 1. Start `rkllm serve` on the RK3588 host
 
-On your Mind2 / RK3588 device, start the server using the `rkllm.toml` configuration file from above (loads `ornith-ai/Ornith-1.5-9B` with vision by default and supports switching to `Qwen/Qwen3.5-9B` and `Qwen/Qwen3.5-4B`):
+On your Mind2 / RK3588 device, start the server using the `rkllm.toml` configuration file from above (loads `Qwen/Qwen3.5-4B` with vision by default, keeps 9B models batch-only in the WebUI, and enables Parakeet TDT ASR + the NVMe batch queue):
 
 ```bash
 rkllm serve --config ./rkllm.toml
@@ -388,6 +420,10 @@ Wants=network-online.target
 Type=simple
 User=defaultuser
 WorkingDirectory=/home/defaultuser/models
+# Pin to RK3588 Cortex-A76 big cores for optimal RKLLM + Parakeet CPU ASR latency
+CPUAffinity=4 5 6 7
+Environment=OMP_NUM_THREADS=4
+Environment=OMP_WAIT_POLICY=PASSIVE
 Environment=RKLLM_LOG_LEVEL=1
 # Optional: require Bearer authentication on /v1/*
 # Environment=RKLLM_API_KEY=your-secret-token
