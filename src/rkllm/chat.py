@@ -1125,6 +1125,7 @@ class OutputStreamParser:
         self.full_content: list[str] = []
         self.full_reasoning: list[str] = []
         self.tool_calls: list[ParsedToolCall] = []
+        self.truncated_tool_call: bool = False
 
     def feed(self, chunk: str) -> StreamDelta:
         if self._stopped or not chunk:
@@ -1132,8 +1133,8 @@ class OutputStreamParser:
         self._buf += chunk
         return self._drain(final=False)
 
-    def finish(self) -> StreamDelta:
-        return self._drain(final=True)
+    def finish(self, *, truncated: bool = False) -> StreamDelta:
+        return self._drain(final=True, truncated=truncated)
 
     def _emit_buffered_tool_calls(
         self, calls: list[ParsedToolCall], delta: StreamDelta
@@ -1223,7 +1224,9 @@ class OutputStreamParser:
         self._xml_fn_param_count += 1
         self._xml_param_key = ""
 
-    def _drain_xml_tool_call(self, *, final: bool, delta: StreamDelta) -> bool:
+    def _drain_xml_tool_call(
+        self, *, final: bool, truncated: bool, delta: StreamDelta
+    ) -> bool:
         """Process `self._buf` while `self.in_tool_call` with incremental XML streaming.
 
         Returns True if the outer `_drain` loop should `continue` (e.g. tool call closed
@@ -1237,6 +1240,8 @@ class OutputStreamParser:
                 stripped = self._buf.lstrip()
                 if not stripped:
                     if final:
+                        if truncated:
+                            self.truncated_tool_call = True
                         raw = f"{_TOOL_OPEN_TAG}{self._buf}"
                         self._buf = ""
                         self.in_tool_call = False
@@ -1269,6 +1274,15 @@ class OutputStreamParser:
                 if fn_prefix is not None:
                     if len(stripped) < len(fn_prefix) + 1:
                         if final:
+                            if truncated:
+                                self.truncated_tool_call = True
+                                raw = f"{_TOOL_OPEN_TAG}{self._buf}"
+                                self._buf = ""
+                                self.in_tool_call = False
+                                self._reset_xml_state()
+                                self.full_content.append(raw)
+                                delta.content += raw
+                                return False
                             self._xml_state = "buffered"
                             return True
                         return False
@@ -1279,6 +1293,15 @@ class OutputStreamParser:
                     gt_pos = stripped.find(">")
                     if gt_pos == -1:
                         if final:
+                            if truncated:
+                                self.truncated_tool_call = True
+                                raw = f"{_TOOL_OPEN_TAG}{self._buf}"
+                                self._buf = ""
+                                self.in_tool_call = False
+                                self._reset_xml_state()
+                                self.full_content.append(raw)
+                                delta.content += raw
+                                return False
                             self._xml_state = "buffered"
                             return True
                         return False
@@ -1322,7 +1345,10 @@ class OutputStreamParser:
                 if not stripped:
                     if final:
                         self._buf = ""
-                        self._finish_active_xml_function(delta)
+                        if truncated:
+                            self.truncated_tool_call = True
+                        else:
+                            self._finish_active_xml_function(delta)
                         self.in_tool_call = False
                         self._reset_xml_state()
                         return False
@@ -1369,7 +1395,10 @@ class OutputStreamParser:
                     if gt_pos == -1:
                         if final:
                             self._buf = ""
-                            self._finish_active_xml_function(delta)
+                            if truncated:
+                                self.truncated_tool_call = True
+                            else:
+                                self._finish_active_xml_function(delta)
                             self.in_tool_call = False
                             self._reset_xml_state()
                             return False
@@ -1422,7 +1451,10 @@ class OutputStreamParser:
                     continue
                 if final:
                     self._buf = ""
-                    self._finish_active_xml_function(delta)
+                    if truncated:
+                        self.truncated_tool_call = True
+                    else:
+                        self._finish_active_xml_function(delta)
                     self.in_tool_call = False
                     self._reset_xml_state()
                     return False
@@ -1465,6 +1497,12 @@ class OutputStreamParser:
                     self._reset_xml_state()
                     return True
                 if final:
+                    if truncated:
+                        self.truncated_tool_call = True
+                        self._buf = ""
+                        self.in_tool_call = False
+                        self._reset_xml_state()
+                        return False
                     self._xml_param_buf.append(self._buf)
                     self._buf = ""
                     args_dict = _parse_xml_function_args("".join(self._xml_param_buf))
@@ -1498,8 +1536,11 @@ class OutputStreamParser:
                 if self._xml_param_leading_nl:
                     if not self._buf:
                         if final:
-                            self._flush_xml_string_param_close("", delta)
-                            self._finish_active_xml_function(delta)
+                            if truncated:
+                                self.truncated_tool_call = True
+                            else:
+                                self._flush_xml_string_param_close("", delta)
+                                self._finish_active_xml_function(delta)
                             self.in_tool_call = False
                             self._reset_xml_state()
                         return False
@@ -1527,8 +1568,11 @@ class OutputStreamParser:
                 if final:
                     remaining = self._buf
                     self._buf = ""
-                    self._flush_xml_string_param_close(remaining, delta)
-                    self._finish_active_xml_function(delta)
+                    if truncated:
+                        self.truncated_tool_call = True
+                    else:
+                        self._flush_xml_string_param_close(remaining, delta)
+                        self._finish_active_xml_function(delta)
                     self.in_tool_call = False
                     self._reset_xml_state()
                     return False
@@ -1572,8 +1616,11 @@ class OutputStreamParser:
                 if final:
                     remaining = self._buf
                     self._buf = ""
-                    self._flush_xml_buffered_param_close(remaining, delta)
-                    self._finish_active_xml_function(delta)
+                    if truncated:
+                        self.truncated_tool_call = True
+                    else:
+                        self._flush_xml_buffered_param_close(remaining, delta)
+                        self._finish_active_xml_function(delta)
                     self.in_tool_call = False
                     self._reset_xml_state()
                     return False
@@ -1624,6 +1671,8 @@ class OutputStreamParser:
                     gt_pos = stripped.find(">")
                     if gt_pos == -1:
                         if final:
+                            if truncated:
+                                self.truncated_tool_call = True
                             self._buf = ""
                             self.in_tool_call = False
                             self._reset_xml_state()
@@ -1665,6 +1714,8 @@ class OutputStreamParser:
                     self._buf = stripped[next_pos:]
                     continue
                 if final:
+                    if truncated and stripped:
+                        self.truncated_tool_call = True
                     self._buf = ""
                     self.in_tool_call = False
                     self._reset_xml_state()
@@ -1679,7 +1730,7 @@ class OutputStreamParser:
 
             return True
 
-    def _drain(self, *, final: bool) -> StreamDelta:
+    def _drain(self, *, final: bool, truncated: bool = False) -> StreamDelta:
         delta = StreamDelta()
         while self._buf or (final and self.in_tool_call):
             # 1. Check stop sequences first (outside tool call buffering or anywhere)
@@ -1704,7 +1755,7 @@ class OutputStreamParser:
                     and self._xml_state != "buffered"
                 ):
                     should_continue = self._drain_xml_tool_call(
-                        final=final, delta=delta
+                        final=final, truncated=truncated, delta=delta
                     )
                     if should_continue:
                         continue
@@ -1727,18 +1778,25 @@ class OutputStreamParser:
                     self._tool_buf = ""
                     continue
                 if final:
-                    # Unterminated tool call at end of stream: try parsing or emit raw
+                    # Unterminated tool call at end of stream: when cut off by max_tokens
+                    # (truncated=True), do not synthetically execute a partial tool call.
                     self._tool_buf += self._buf
                     self._buf = ""
                     self.in_tool_call = False
                     self._reset_xml_state()
-                    parsed_calls = parse_tool_calls(self._tool_buf)
-                    if parsed_calls:
-                        self._emit_buffered_tool_calls(parsed_calls, delta)
-                    else:
+                    if truncated:
+                        self.truncated_tool_call = True
                         raw = f"{_TOOL_OPEN_TAG}{self._tool_buf}"
                         self.full_content.append(raw)
                         delta.content += raw
+                    else:
+                        parsed_calls = parse_tool_calls(self._tool_buf)
+                        if parsed_calls:
+                            self._emit_buffered_tool_calls(parsed_calls, delta)
+                        else:
+                            raw = f"{_TOOL_OPEN_TAG}{self._tool_buf}"
+                            self.full_content.append(raw)
+                            delta.content += raw
                     self._tool_buf = ""
                     break
                 hold = _longest_prefix_suffix_len(self._buf, _TOOL_CLOSE_TAGS)

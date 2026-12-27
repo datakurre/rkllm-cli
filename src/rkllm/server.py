@@ -455,11 +455,24 @@ def _build_sampling_params(
     )
 
 
+def _hit_length_limit(stats: GenerationStats, max_new_tokens: int) -> bool:
+    return (
+        not stats.stopped_by_seq
+        and not stats.hit_eos
+        and max_new_tokens > 0
+        and stats.completion_tokens >= max_new_tokens
+    )
+
+
 def _finish_reason(
     stats: GenerationStats,
     max_new_tokens: int,
     has_tool_calls: bool,
+    *,
+    truncated_tool_call: bool = False,
 ) -> str:
+    if truncated_tool_call and _hit_length_limit(stats, max_new_tokens):
+        return "length"
     if has_tool_calls:
         return "tool_calls"
     if stats.stopped_by_seq or stats.hit_eos:
@@ -4544,7 +4557,9 @@ def create_app(
                     )
                     return
 
-                tail = parser.finish()
+                tail = parser.finish(
+                    truncated=_hit_length_limit(stats, max_new_tokens)
+                )
                 tail_tools: list[dict[str, Any]] = []
                 for tc in tail.tool_calls:
                     if not req.parallel_tool_calls and tool_index >= 1:
@@ -4561,10 +4576,17 @@ def create_app(
                     stats.stopped_by_seq = True
 
                 reason = _finish_reason(
-                    stats, max_new_tokens, has_tool_calls=(tool_index > 0)
+                    stats,
+                    max_new_tokens,
+                    has_tool_calls=(tool_index > 0),
+                    truncated_tool_call=parser.truncated_tool_call,
                 )
                 req_log.on_finish(stats, finish_reason=reason, parser=parser)
-                if tool_index > 0 and req.suspend_on_tool_call:
+                if (
+                    tool_index > 0
+                    and not parser.truncated_tool_call
+                    and req.suspend_on_tool_call
+                ):
                     engine.job_manager.suspend_for_tool(
                         job,
                         finish_reason=reason,
@@ -5363,7 +5385,9 @@ def create_app(
                         )
                         return
 
-                    tail = parser.finish()
+                    tail = parser.finish(
+                        truncated=_hit_length_limit(stats, max_new_tokens)
+                    )
                     if not role_sent:
                         yield make_chunk({"role": "assistant", "content": ""})
                         role_sent = True
@@ -5383,6 +5407,7 @@ def create_app(
                         stats,
                         max_new_tokens,
                         has_tool_calls=bool(emitted_tool_indices),
+                        truncated_tool_call=parser.truncated_tool_call,
                     )
                     req_log.on_finish(
                         stats,
@@ -5549,7 +5574,9 @@ def create_app(
                         err_status, err_msg, error_type=err_type, code=err_code
                     )
 
-                tail = parser.finish()
+                tail = parser.finish(
+                    truncated=_hit_length_limit(stats, max_new_tokens)
+                )
                 if tail.stopped:
                     stats.stopped_by_seq = True
 
@@ -5571,7 +5598,10 @@ def create_app(
                     message["tool_calls"] = [tc.to_openai_dict() for tc in tool_calls]
 
                 reason = _finish_reason(
-                    stats, max_new_tokens, has_tool_calls=bool(tool_calls)
+                    stats,
+                    max_new_tokens,
+                    has_tool_calls=bool(tool_calls),
+                    truncated_tool_call=parser.truncated_tool_call,
                 )
                 req_log.on_finish(
                     stats,

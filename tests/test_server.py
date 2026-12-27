@@ -39,11 +39,13 @@ class MockStreamingRKLLMLib:
         chunk_delay: float = 0.0,
         error_on_run: bool = False,
         error_after_chunks: int | None = None,
+        emit_eos: bool = True,
     ):
         self.responses = list(responses or [[b"Hello ", b"world!"]])
         self.chunk_delay = chunk_delay
         self.error_on_run = error_on_run
         self.error_after_chunks = error_after_chunks
+        self.emit_eos = emit_eos
 
         self.init_param = None
         self.init_callback = None
@@ -226,7 +228,7 @@ class MockStreamingRKLLMLib:
                     )
                     return -1
 
-            if not self._abort_flag.is_set():
+            if self.emit_eos and not self._abort_flag.is_set():
                 eos_res = RKLLMResult(text=b"", token_id=999)
                 cb(ctypes.pointer(eos_res), None, LLMCallState.RKLLM_RUN_NORMAL)
 
@@ -2402,3 +2404,268 @@ def test_async_job_tool_suspension_releases_npu_and_resumes(tmp_path):
         assert "id: " in b_ev.decode("utf-8")
 
     run_with_engine(engine, scenario)
+
+
+def test_truncated_tool_call_reports_length_not_tool_calls(tmp_path):
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "write",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "edit",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "edits": {"type": "array"},
+                    },
+                },
+            },
+        },
+    ]
+
+    # 1. Parser unit checks: truncated=True never synthetically closes a half-written call
+    p_str = OutputStreamParser(
+        parse_tools=True, tool_schemas=tools, stream_xml_tool_calls=True
+    )
+    acc = ""
+    for ch in (
+        "<tool_call>\n<function=write>\n<parameter=path>\ngame.js\n</parameter>\n",
+        "<parameter=content>\nconst x = 1;\n// cut off mid-file",
+    ):
+        for td in p_str.feed(ch).tool_call_deltas:
+            acc += td.arguments_delta
+    tail_str = p_str.finish(truncated=True)
+    assert p_str.truncated_tool_call is True
+    assert p_str.tool_calls == []
+    assert tail_str.tool_call_deltas == []
+    assert not acc.endswith("}")
+
+    p_buf = OutputStreamParser(
+        parse_tools=True, tool_schemas=tools, stream_xml_tool_calls=True
+    )
+    acc_edit = ""
+    for ch in (
+        "<tool_call>\n<function=edit>\n<parameter=path>\ngame.js\n</parameter>\n",
+        '<parameter=edits>\n[{"oldText": "const x = 1;',
+    ):
+        for td in p_buf.feed(ch).tool_call_deltas:
+            acc_edit += td.arguments_delta
+    tail_buf = p_buf.finish(truncated=True)
+    assert p_buf.truncated_tool_call is True
+    assert p_buf.tool_calls == []
+    assert tail_buf.tool_call_deltas == []
+    assert '"oldText"' not in acc_edit
+
+    p_nonstream = OutputStreamParser(
+        parse_tools=True, tool_schemas=tools, stream_xml_tool_calls=False
+    )
+    p_nonstream.feed(
+        "<tool_call>\n<function=write>\n<parameter=path>game.js</parameter>\n<parameter=content>partial"
+    )
+    p_nonstream.finish(truncated=True)
+    assert p_nonstream.truncated_tool_call is True
+    assert p_nonstream.tool_calls == []
+    assert "<tool_call>" in p_nonstream.content_text
+
+    # 2. HTTP streaming, non-streaming, and background job when max_tokens cuts off a tool call
+    fake_trunc = MockStreamingRKLLMLib(
+        responses=[
+            # Call 1 (stream=True, write truncated mid-content at 3 tokens)
+            [
+                b"<tool_call>\n<function=write>\n<parameter=path>\ngame.js\n</parameter>\n",
+                b"<parameter=content>\nconst x = 1;\n",
+                b"floatingTexts.splice(i, 1",
+            ],
+            # Call 2 (stream=True, edit truncated mid-edits array at 3 tokens)
+            [
+                b"<tool_call>\n<function=edit>\n<parameter=path>\ngame.js\n</parameter>\n",
+                b'<parameter=edits>\n[{"oldText": "foo',
+                b' // Spawn',
+            ],
+            # Call 3 (stream=False, write truncated at 2 tokens)
+            [
+                b"<tool_call>\n<function=write>\n<parameter=path>\ngame.js\n</parameter>\n",
+                b"<parameter=content>\nconst a = 1;",
+            ],
+            # Call 4 (background job with suspend_on_tool_call=True, truncated at 2 tokens)
+            [
+                b"<tool_call>\n<function=write>\n<parameter=path>\ngame.js\n</parameter>\n",
+                b"<parameter=content>\nconst a = 1;",
+            ],
+        ],
+        emit_eos=False,
+    )
+    engine_trunc = RKLLMServerEngine(
+        ServerConfig(
+            model_path="/models/Qwen3.5-4B.rkllm",
+            model_name="Qwen/Qwen3.5-4B",
+            chat_template="chatml",
+            jobs_dir=str(tmp_path / "trunc_jobs"),
+            auto_prompt_cache=False,
+        ),
+        rkllm_lib=fake_trunc,
+    )
+
+    async def scenario_trunc(app):
+        # 2a. Streaming write truncated at max_tokens=3 -> finish_reason="length"
+        s1, _, b1 = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-4B",
+                "messages": [{"role": "user", "content": "Write game.js"}],
+                "tools": tools,
+                "max_tokens": 3,
+                "stream": True,
+            },
+        )
+        assert s1 == 200
+        evs1 = [
+            json.loads(line[6:])
+            for line in b1.decode("utf-8").splitlines()
+            if line.startswith("data: ") and line != "data: [DONE]"
+        ]
+        assert evs1[-1]["choices"][0]["finish_reason"] == "length"
+        assembled1 = "".join(
+            tc["function"].get("arguments", "")
+            for ev in evs1
+            if ev["choices"]
+            for tc in ev["choices"][0]["delta"].get("tool_calls", [])
+        )
+        # Must NOT have been synthetically closed into valid JSON
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(assembled1)
+
+        # 2b. Streaming edit truncated mid-array at max_tokens=3 -> finish_reason="length"
+        s2, _, b2 = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-4B",
+                "messages": [{"role": "user", "content": "Edit game.js"}],
+                "tools": tools,
+                "max_tokens": 3,
+                "stream": True,
+            },
+        )
+        assert s2 == 200
+        evs2 = [
+            json.loads(line[6:])
+            for line in b2.decode("utf-8").splitlines()
+            if line.startswith("data: ") and line != "data: [DONE]"
+        ]
+        assert evs2[-1]["choices"][0]["finish_reason"] == "length"
+
+        # 2c. Non-streaming write truncated at max_tokens=2 -> finish_reason="length", no tool_calls
+        s3, _, b3 = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-4B",
+                "messages": [{"role": "user", "content": "Write game.js"}],
+                "tools": tools,
+                "max_tokens": 2,
+                "stream": False,
+            },
+        )
+        assert s3 == 200
+        data3 = json.loads(b3)
+        assert data3["choices"][0]["finish_reason"] == "length"
+        assert "tool_calls" not in data3["choices"][0]["message"]
+
+        # 2d. Background chat job with suspend_on_tool_call=True completes with "length"
+        s4, _, b4 = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/jobs",
+            json_body={
+                "model": "Qwen/Qwen3.5-4B",
+                "messages": [{"role": "user", "content": "Write game.js"}],
+                "tools": tools,
+                "max_tokens": 2,
+                "suspend_on_tool_call": True,
+                "client_request_id": "trunc-job-1",
+            },
+        )
+        assert s4 == 202
+        job_id = json.loads(b4)["job_id"]
+        deadline = time.monotonic() + 3.0
+        j_state = None
+        while time.monotonic() < deadline:
+            _, _, bj = await asgi_request(app, "GET", f"/v1/chat/jobs/{job_id}")
+            j_state = json.loads(bj)
+            if j_state["status"] in ("completed", "awaiting_client_tool", "failed"):
+                break
+            await asyncio.sleep(0.02)
+        assert j_state is not None
+        assert j_state["status"] == "completed"
+        assert j_state["finish_reason"] == "length"
+        assert j_state["tool_calls"] == []
+
+    run_with_engine(engine_trunc, scenario_trunc)
+
+    # 3. Natural EOS (emit_eos=True) with omitted closing </tool_call> still recovers as tool_calls
+    fake_eos = MockStreamingRKLLMLib(
+        responses=[
+            [
+                b"<tool_call>\n<function=write>\n<parameter=path>\nok.js\n</parameter>\n",
+                b"<parameter=content>\nconst ok = true;\n</parameter>",
+            ]
+        ],
+        emit_eos=True,
+    )
+    engine_eos = RKLLMServerEngine(
+        ServerConfig(
+            model_path="/models/Qwen3.5-4B.rkllm",
+            model_name="Qwen/Qwen3.5-4B",
+            chat_template="chatml",
+            auto_prompt_cache=False,
+        ),
+        rkllm_lib=fake_eos,
+    )
+
+    async def scenario_eos(app):
+        s, _, b = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "Qwen/Qwen3.5-4B",
+                "messages": [{"role": "user", "content": "Write ok.js"}],
+                "tools": tools,
+                "max_tokens": 100,
+                "stream": True,
+            },
+        )
+        assert s == 200
+        evs = [
+            json.loads(line[6:])
+            for line in b.decode("utf-8").splitlines()
+            if line.startswith("data: ") and line != "data: [DONE]"
+        ]
+        assert evs[-1]["choices"][0]["finish_reason"] == "tool_calls"
+        assembled = "".join(
+            tc["function"].get("arguments", "")
+            for ev in evs
+            if ev["choices"]
+            for tc in ev["choices"][0]["delta"].get("tool_calls", [])
+        )
+        assert json.loads(assembled) == {"path": "ok.js", "content": "const ok = true;"}
+
+    run_with_engine(engine_eos, scenario_eos)

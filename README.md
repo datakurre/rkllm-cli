@@ -509,7 +509,7 @@ Register your Mind2 / RK3588 server as a custom `openai-completions` provider in
 Notes for Pi:
 - **`apiKey`**: Use `"-"` when `rkllm serve` is running without `--api-key`, or `"$RKLLM_API_KEY"` (env var reference) if you enabled `--api-key` / `RKLLM_API_KEY`.
 - **`thinkingFormat: "qwen-chat-template"`**: Lets Pi's thinking-level toggle (`Shift+Tab` / `--thinking`) dynamically switch `chat_template_kwargs.enable_thinking` per request without restarting `rkllm serve`. (If you omit `thinkingFormat`, `rkllm serve` also maps OpenAI `reasoning_effort`.)
-- **`contextWindow` & `maxTokens`**: Match `contextWindow` to `max_context_len` (`16384`, with `maxTokens: 4096`, `<= contextWindow`) configured in `rkllm.toml` / `rkllm serve` so Pi triggers auto-compaction before hitting the NPU runtime context limit.
+- **`contextWindow` & `maxTokens`**: Match `contextWindow` to `max_context_len` (`16384`, with `maxTokens: 2048` or `4096`, `<= contextWindow`) configured in `rkllm.toml` / `rkllm serve`. Also configure `compaction.reserveTokens` / `keepRecentTokens` below `contextWindow` (see `settings.json` below)—Pi's defaults (`16384` / `20000`) are tuned for 100K+ cloud models and can let a 16K session hit Pi's `max_tokens: 1` clamp cliff without compacting.
 - **`input: ["text", "image"]`**: Enables sending images when the matching `.rknn` vision encoder is configured (change to `["text"]` if running text-only).
 
 Select `Qwen/Qwen3.5-4B` (recommended for Pi on Mind2 — W8A8 is significantly more reliable for tool calling than the W4A8 9B models with `--thinking off`), or any other registered model ID:
@@ -518,7 +518,7 @@ Select `Qwen/Qwen3.5-4B` (recommended for Pi on Mind2 — W8A8 is significantly 
 pi --provider mind2 --model Qwen/Qwen3.5-4B
 ```
 
-Or switch interactively inside a running Pi session with `/model`, or set it as your default in `~/.pi/agent/settings.json` (with generous timeouts for long RK3588 prefills and multi-minute generations):
+Or switch interactively inside a running Pi session with `/model`, or set it as your default in `~/.pi/agent/settings.json` (with 16K-safe compaction thresholds and generous timeouts for long RK3588 prefills and multi-minute generations):
 
 ```json
 {
@@ -527,6 +527,11 @@ Or switch interactively inside a running Pi session with `/model`, or set it as 
   "defaultModel": "Qwen/Qwen3.5-4B",
   "defaultThinkingLevel": "off",
   "httpIdleTimeoutMs": 0,
+  "compaction": {
+    "enabled": true,
+    "reserveTokens": 6144,
+    "keepRecentTokens": 4096
+  },
   "retry": {
     "enabled": true,
     "maxRetries": 3,
@@ -544,10 +549,11 @@ Or switch interactively inside a running Pi session with `/model`, or set it as 
 
 This repository includes a Pi extension at [`extensions/rkllm-local.ts`](extensions/rkllm-local.ts) tuned for `Qwen/Qwen3.5-4B` on Mind2 / RKLLM:
 
-- Strips Pi's ~250-token `<docs>` harness reference from the system prompt and appends concise 4B coding rules (relative paths, prefer `write` over brittle `edit` on short files, built-in `assert` over Mocha/Jest, no redundant `mkdir -p`/`ls`/`find`, `node --check` verification) while keeping the prompt deterministic for prefix checkpoint reuse.
-- Forces clean non-thinking coding sampling (`repeat_penalty: 1.0`, `presence_penalty: 0.0`, `frequency_penalty: 0.0`, `temperature: 0.6`), preventing repetition penalties from causing double-space drift, failed `edit` whitespace matches, or dropped filename extensions.
+- Strips Pi's ~250-token `<docs>` harness reference from the system prompt and appends concise 4B coding rules (small modular `write` calls under ~120 lines, relative paths, prefer `write` over brittle `edit` on short files, no `<script>` tags in `.js` files, built-in `assert` over Mocha/Jest, no redundant `mkdir -p`/`ls`/`find`, `node --check` verification) while keeping the prompt deterministic for prefix checkpoint reuse.
+- Forces clean non-thinking coding sampling (`repeat_penalty: 1.0`, `presence_penalty: 0.0`, `frequency_penalty: 0.0`, `temperature: 0.6`), preventing repetition penalties from causing double-space/identifier drift (`CANVAS_ WIDTH`, `ball. x`), failed `edit` whitespace matches, or dropped filename extensions.
+- Rescues 16K–32K sessions from Pi's `max_tokens: 1` clamping deadlock when real context headroom remains and triggers compaction proactively before hitting the safety-buffer cliff.
 - Sends a stable per-session `prompt_cache_key` (used by full-attention models with inline disk prompt caching; harmless on checkpointed models).
-- Blocks malformed trailing-dot `write` paths (such as `css/style.` or `test_todo.`) with a content-inferred extension suggestion, and blocks stuck identical repeated tool calls after 2 retries.
+- Blocks malformed trailing-dot paths on `write`/`edit`/`read` (such as `game.` or `css/style.`), `<script>`-wrapped `.js`/`.ts` writes, spacing-corrupted code writes, and stuck identical repeated tool calls after 2 retries.
 
 Install it using any of Pi's standard methods:
 
