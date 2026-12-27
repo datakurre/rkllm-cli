@@ -10,6 +10,10 @@ from tonttu import __version__
 from tonttu.client import ClientConfig
 from tonttu.client import RkllmHttpClient
 from tonttu.client import TonttuError
+from tonttu.config import default_config_path
+from tonttu.config import load_config_file
+from tonttu.config import prompt_and_save_config
+from tonttu.config import should_prompt_first_run
 from tonttu.tasks import answer_with_web_fetch
 from tonttu.tasks import create_script
 from tonttu.tasks import describe_images
@@ -21,6 +25,13 @@ from tonttu.tasks import update_script
 
 def _add_common_options(parser: argparse.ArgumentParser, *, suppress_defaults: bool) -> None:
     default_none = argparse.SUPPRESS if suppress_defaults else None
+    parser.add_argument(
+        "-c",
+        "--config",
+        type=Path,
+        default=default_none,
+        help="Config file path (default: ~/.config/tonttu/config.toml or TONTTU_CONFIG).",
+    )
     parser.add_argument(
         "-u",
         "--url",
@@ -305,7 +316,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_pdf.add_argument("--json", action="store_true", help="Output full JSON response.")
     p_pdf.add_argument("-o", "--output", type=Path, default=None, help="Write output to file.")
 
-    # 7. health
+    # 7. config
+    p_cfg = sub.add_parser(
+        "config",
+        parents=[common_sub],
+        help="Show or interactively initialize tonttu configuration.",
+    )
+    p_cfg.add_argument(
+        "--init",
+        action="store_true",
+        help="Interactively prompt and save configuration.",
+    )
+    p_cfg.add_argument(
+        "--show",
+        action="store_true",
+        help="Print resolved configuration as JSON.",
+    )
+
+    # 8. health
     sub.add_parser(
         "health",
         parents=[common_sub],
@@ -339,6 +367,40 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        cfg_path = args.config if args.config is not None else default_config_path()
+        file_cfg = load_config_file(cfg_path)
+
+        if args.command == "config":
+            if args.init or (not args.show and not cfg_path.exists()):
+                file_cfg = prompt_and_save_config(cfg_path, existing=file_cfg)
+            if args.show or not args.init:
+                resolved = ClientConfig.from_env(
+                    base_url=args.url,
+                    api_key=args.api_key,
+                    model=args.model,
+                    timeout=args.timeout,
+                    temperature=args.temperature,
+                    max_tokens=args.max_tokens,
+                    thinking=args.thinking,
+                    file_config=file_cfg,
+                )
+                print(
+                    json.dumps(
+                        {
+                            "config_path": str(cfg_path),
+                            "exists": cfg_path.exists(),
+                            "url": resolved.base_url,
+                            "model": resolved.model,
+                            "api_key_set": bool(resolved.api_key),
+                        },
+                        indent=2,
+                    )
+                )
+            return 0
+
+        if should_prompt_first_run(cfg_path, cli_url=args.url):
+            file_cfg = prompt_and_save_config(cfg_path, existing=file_cfg)
+
         config = ClientConfig.from_env(
             base_url=args.url,
             api_key=args.api_key,
@@ -347,6 +409,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             temperature=args.temperature,
             max_tokens=args.max_tokens,
             thinking=args.thinking,
+            file_config=file_cfg,
         )
         client = RkllmHttpClient(config)
 

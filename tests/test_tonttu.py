@@ -13,6 +13,10 @@ from tonttu.client import ClientConfig
 from tonttu.client import normalize_base_url
 from tonttu.client import RkllmHttpClient
 from tonttu.client import TonttuError
+from tonttu.config import load_config_file
+from tonttu.config import prompt_and_save_config
+from tonttu.config import save_config_file
+from tonttu.config import should_prompt_first_run
 from tonttu.tasks import answer_with_web_fetch
 from tonttu.tasks import create_script
 from tonttu.tasks import deduce_language
@@ -309,6 +313,7 @@ class TestWebFetchAsk(unittest.TestCase):
                 raise AssertionError(f"Unexpected URL: {url}")
 
             with (
+                patch("tonttu.cli.should_prompt_first_run", return_value=False),
                 patch("tonttu.cli.RkllmHttpClient") as mock_cls,
                 patch("sys.stdout", new_callable=io.StringIO) as out,
             ):
@@ -319,6 +324,110 @@ class TestWebFetchAsk(unittest.TestCase):
 
             self.assertEqual(rc, 0)
             self.assertEqual(out.getvalue().strip(), "- Revenue grew 20%.")
+
+
+class TestConfigAndFirstRun(unittest.TestCase):
+    def test_config_file_precedence_and_permissions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "tonttu" / "config.toml"
+            save_config_file(
+                cfg_path,
+                url="https://mind2.example.ts.net/",
+                model="Qwen/Qwen3.5-4B",
+                api_key="top-secret",
+            )
+            mode = stat.S_IMODE(cfg_path.stat().st_mode)
+            self.assertEqual(mode, 0o600)
+
+            loaded = load_config_file(cfg_path)
+            # Config file used when env & CLI are unset
+            with patch.dict(os.environ, {}, clear=True):
+                eff = ClientConfig.from_env(file_config=loaded)
+                self.assertEqual(eff.base_url, "https://mind2.example.ts.net")
+                self.assertEqual(eff.model, "Qwen/Qwen3.5-4B")
+                self.assertEqual(eff.api_key, "top-secret")
+
+            # Env overrides config file
+            with patch.dict(
+                os.environ,
+                {"RKLLM_URL": "http://10.0.0.5:8080", "RKLLM_MODEL": "OtherModel"},
+                clear=True,
+            ):
+                eff_env = ClientConfig.from_env(file_config=loaded)
+                self.assertEqual(eff_env.base_url, "http://10.0.0.5:8080")
+                self.assertEqual(eff_env.model, "OtherModel")
+
+            # CLI overrides env and config file
+            with patch.dict(
+                os.environ,
+                {"RKLLM_URL": "http://10.0.0.5:8080"},
+                clear=True,
+            ):
+                eff_cli = ClientConfig.from_env(
+                    base_url="http://127.0.0.1:9000",
+                    model="CliModel",
+                    file_config=loaded,
+                )
+                self.assertEqual(eff_cli.base_url, "http://127.0.0.1:9000")
+                self.assertEqual(eff_cli.model, "CliModel")
+
+    def test_first_run_prompt_and_should_prompt_logic(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            with patch.dict(os.environ, {}, clear=True):
+                self.assertTrue(should_prompt_first_run(cfg_path, is_tty=True))
+                self.assertFalse(should_prompt_first_run(cfg_path, is_tty=False))
+                self.assertFalse(
+                    should_prompt_first_run(
+                        cfg_path, cli_url="http://localhost:8080", is_tty=True
+                    )
+                )
+
+            answers = iter(["https://mind2.local:8443", "Qwen/Qwen3.5-4B", ""])
+            saved = prompt_and_save_config(
+                cfg_path,
+                input_fn=lambda _prompt, secret=False: next(answers),
+            )
+            self.assertEqual(saved["url"], "https://mind2.local:8443")
+            self.assertEqual(saved["model"], "Qwen/Qwen3.5-4B")
+            self.assertTrue(cfg_path.is_file())
+            self.assertFalse(should_prompt_first_run(cfg_path, is_tty=True))
+
+    def test_cli_first_run_triggers_prompt_and_uses_saved_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+
+            def fake_http(
+                method: str,
+                url: str,
+                payload: dict[str, Any] | None,
+                headers: dict[str, str],
+                timeout: float,
+            ) -> tuple[int, bytes]:
+                self.assertEqual(url, "http://mind2.local:8080/health")
+                return 200, json.dumps({"status": "ok"}).encode("utf-8")
+
+            with (
+                patch.dict(os.environ, {"TONTTU_CONFIG": str(cfg_path)}, clear=True),
+                patch("tonttu.cli.should_prompt_first_run", return_value=True),
+                patch(
+                    "tonttu.cli.prompt_and_save_config",
+                    side_effect=lambda p, existing=None: save_config_file(
+                        p, url="http://mind2.local:8080", model="Qwen/Qwen3.5-4B"
+                    )
+                    and load_config_file(p),
+                ),
+                patch("tonttu.cli.RkllmHttpClient") as mock_cls,
+                patch("sys.stdout", new_callable=io.StringIO) as out,
+            ):
+                mock_cls.side_effect = lambda cfg: RkllmHttpClient(
+                    cfg, http_request=fake_http
+                )
+                rc = tonttu_main(["health"])
+
+            self.assertEqual(rc, 0)
+            self.assertIn('"status": "ok"', out.getvalue())
+            self.assertTrue(cfg_path.is_file())
 
 
 class TestScriptsAndSummary(unittest.TestCase):
@@ -424,6 +533,7 @@ class TestScriptsAndSummary(unittest.TestCase):
             return 200, _chat_response("TL;DR: All good.")
 
         with (
+            patch("tonttu.cli.should_prompt_first_run", return_value=False),
             patch("tonttu.cli.RkllmHttpClient") as mock_cls,
             patch("sys.stdin", io.StringIO("Some long text to summarize.")),
             patch("sys.stdout", new_callable=io.StringIO) as out,

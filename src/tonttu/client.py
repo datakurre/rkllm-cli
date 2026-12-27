@@ -48,31 +48,51 @@ class ClientConfig:
         temperature: float | None = None,
         max_tokens: int | None = None,
         thinking: bool | None = None,
+        file_config: dict[str, Any] | None = None,
     ) -> "ClientConfig":
+        cfg = file_config or {}
+        cfg_url = str(cfg["url"]).strip() if cfg.get("url") else None
+        cfg_key = str(cfg["api_key"]).strip() if cfg.get("api_key") else None
+        cfg_model = str(cfg["model"]).strip() if cfg.get("model") else None
+
         resolved_url = (
             base_url
             or os.environ.get("RKLLM_URL")
             or os.environ.get("RKLLM_API_URL")
+            or cfg_url
             or DEFAULT_SERVER_URL
         )
         resolved_key = (
             api_key
             if api_key is not None
-            else (os.environ.get("RKLLM_API_KEY") or None)
+            else (os.environ.get("RKLLM_API_KEY") or cfg_key or None)
         )
         resolved_model = (
             model
             if model is not None
-            else (os.environ.get("RKLLM_MODEL") or None)
+            else (os.environ.get("RKLLM_MODEL") or cfg_model or None)
         )
+        eff_timeout = timeout
+        if eff_timeout is None and cfg.get("timeout") is not None:
+            eff_timeout = float(cfg["timeout"])
+        eff_temp = temperature
+        if eff_temp is None and cfg.get("temperature") is not None:
+            eff_temp = float(cfg["temperature"])
+        eff_max_tokens = max_tokens
+        if eff_max_tokens is None and cfg.get("max_tokens") is not None:
+            eff_max_tokens = int(cfg["max_tokens"])
+        eff_thinking = thinking
+        if eff_thinking is None and isinstance(cfg.get("thinking"), bool):
+            eff_thinking = cfg["thinking"]
+
         return cls(
             base_url=normalize_base_url(resolved_url),
             api_key=resolved_key.strip() if resolved_key and resolved_key.strip() else None,
             model=resolved_model.strip() if resolved_model and resolved_model.strip() else None,
-            timeout=timeout if timeout is not None else DEFAULT_TIMEOUT_SECONDS,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            thinking=thinking,
+            timeout=eff_timeout if eff_timeout is not None else DEFAULT_TIMEOUT_SECONDS,
+            temperature=eff_temp,
+            max_tokens=eff_max_tokens,
+            thinking=eff_thinking,
         )
 
 
