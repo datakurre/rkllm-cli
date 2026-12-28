@@ -2531,10 +2531,13 @@ def test_playwright_interactive_elements_and_webui_tool_guards(tmp_path):
     assert 'getByRole("listitem"' in pw_src
     assert "preActionTexts" in pw_src
     assert "formatLinkHref" in pw_src
+    assert "extractTargetQueries" in pw_src
 
     index_html = (repo_root / "webui" / "index.html").read_text(encoding="utf-8")
     assert "!availList.includes(name)" in index_html
-    assert "s.webFetchMode" in index_html
+    assert 'name === "web_fetch" || name === "web_browse"' in index_html
+    assert 'reqBody.mode = "browser"' in index_html
+    assert "s.webFetchMode" not in index_html
     # Guard check must appear before dispatching web_search / run_js
     assert index_html.index("!availList.includes(name)") < index_html.index(
         'if (name === "web_search")'
@@ -2543,7 +2546,8 @@ def test_playwright_interactive_elements_and_webui_tool_guards(tmp_path):
     main_elm = (repo_root / "webui" / "src" / "Main.elm").read_text(encoding="utf-8")
     assert "hasDuplicateToolCallInTurn" in main_elm
     assert "isEmptyAbortedAssistant" in main_elm
-    assert '( "webFetchMode", Encode.string s.webFetchMode )' in main_elm
+    assert '"web_browse"' in main_elm
+    assert "webFetchMode" not in main_elm
     assert "extractShortcutPlaceholders" in main_elm
     assert "renderShortcutPrompt" in main_elm
     assert "RequireText" in main_elm

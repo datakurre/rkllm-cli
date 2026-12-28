@@ -53,11 +53,6 @@ type alias Translations =
     , jsTooltip : String
     , enableJsSandboxLabel : String
     , helpEnableJsSandbox : String
-    , webFetchModeLabel : String
-    , webFetchModeAuto : String
-    , webFetchModeHttp : String
-    , webFetchModeBrowser : String
-    , helpWebFetchMode : String
     , pythonLabel : String
     , pythonTooltip : String
     , docsChip : String
@@ -160,8 +155,8 @@ type alias Translations =
     , chatMessagesAria : String
     , webFetchApprovalAria : String
     , approveWebFetch : String
+    , approveWebBrowse : String
     , approveWebSearch : String
-    , allowBrowser : String
     , deny : String
     , allow : String
 
@@ -302,8 +297,10 @@ type alias Translations =
     , stoppedRepeatedToolErrors : Int -> String
     , runningToolName : String -> String
     , waitingWebFetchApproval : String
+    , waitingWebBrowseApproval : String
     , waitingWebSearchApproval : String
     , fetchingUrl : String -> String
+    , browsingUrl : String -> String
     , searchingWeb : String -> String
     , runningPythonSandbox : String
     , readingAttachedDoc : String

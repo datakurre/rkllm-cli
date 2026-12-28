@@ -213,7 +213,6 @@ type alias Settings =
     , enableJsSandbox : Bool
     , enablePySandbox : Bool
     , confirmWebFetch : Bool
-    , webFetchMode : String
     , autoTrimContext : Bool
     , theme : String
     , language : String
@@ -555,7 +554,6 @@ type alias PendingApproval =
     { call : ToolCall
     , url : String
     , query : String
-    , mode : String
     , actions : List String
     }
 
@@ -637,7 +635,6 @@ defaultSettings =
     , enableJsSandbox = False
     , enablePySandbox = True
     , confirmWebFetch = False
-    , webFetchMode = "browser"
     , autoTrimContext = True
     , theme = "auto"
     , language = "auto"
@@ -889,7 +886,6 @@ type Msg
     | JobEventReceived Decode.Value
     | ToolResultReceived Decode.Value
     | ApprovePendingTool
-    | ApprovePendingToolBrowser
     | DenyPendingTool
     | PickFiles
     | FilesAttached Decode.Value
@@ -927,7 +923,6 @@ type Msg
     | ToggleJsSandbox
     | TogglePySandbox
     | ToggleConfirmWebFetch
-    | UpdateWebFetchMode String
     | ToggleAutoTrimContext
     | ToggleAllowAllTools
     | TrimConversationContext
@@ -1957,23 +1952,7 @@ update msg model =
                                 , statusNotice = Just (t.runningToolName pending.call.name)
                             }
                     in
-                    ( nextModel, dispatchToolCall nextModel pending.call Nothing )
-
-                Nothing ->
-                    ( model, Cmd.none )
-
-        ApprovePendingToolBrowser ->
-            case model.pendingApproval of
-                Just pending ->
-                    let
-                        nextModel =
-                            { model
-                                | pendingApproval = Nothing
-                                , runningTool = Just pending.call
-                                , statusNotice = Just (t.runningToolName pending.call.name)
-                            }
-                    in
-                    ( nextModel, dispatchToolCall nextModel pending.call (Just "browser") )
+                    ( nextModel, dispatchToolCall nextModel pending.call )
 
                 Nothing ->
                     ( model, Cmd.none )
@@ -2841,21 +2820,6 @@ update msg model =
         ToggleConfirmWebFetch ->
             updateSettings (\s -> { s | confirmWebFetch = not s.confirmWebFetch }) model
 
-        UpdateWebFetchMode val ->
-            let
-                cleanMode =
-                    case val of
-                        "http" ->
-                            "http"
-
-                        "browser" ->
-                            "browser"
-
-                        _ ->
-                            "auto"
-            in
-            updateSettings (\s -> { s | webFetchMode = cleanMode }) model
-
         ToggleAutoTrimContext ->
             updateSettings (\s -> { s | autoTrimContext = not s.autoTrimContext }) model
 
@@ -2942,7 +2906,7 @@ update msg model =
                                     , statusNotice = Just (t.runningToolName pending.call.name)
                                 }
                         in
-                        ( running, Cmd.batch [ saveCmd, dispatchToolCall running pending.call Nothing ] )
+                        ( running, Cmd.batch [ saveCmd, dispatchToolCall running pending.call ] )
 
                     Nothing ->
                         ( updated, saveCmd )
@@ -4615,6 +4579,9 @@ toolCallSignature tc =
             String.toLower (String.trim tc.name)
     in
     if normName == "web_fetch" then
+        "web_fetch:" ++ String.trim (extractUrlArg tc.arguments)
+
+    else if normName == "web_browse" then
         let
             u =
                 String.trim (extractUrlArg tc.arguments)
@@ -4622,7 +4589,7 @@ toolCallSignature tc =
             acts =
                 String.join "|" (extractActionsSummary tc.arguments)
         in
-        "web_fetch:" ++ u ++ "::" ++ acts
+        "web_browse:" ++ u ++ "::" ++ acts
 
     else if normName == "web_search" then
         "web_search:" ++ String.toLower (String.trim (extractQueryArg tc.arguments))
@@ -4762,7 +4729,12 @@ processNextToolCall model =
                         if nextCall.name == "web_fetch" then
                             "Duplicate web_fetch blocked: you already fetched '"
                                 ++ extractUrlArg nextCall.arguments
-                                ++ "' with the same actions in this turn (see result above). Copy a different URL verbatim from web_search, add a 'click' or 'press' action using [Interactive elements], or answer with the data you already have."
+                                ++ "' in this turn (see result above). Copy a different URL verbatim from web_search, use web_browse to interact with page elements, or answer with the data you already have."
+
+                        else if nextCall.name == "web_browse" then
+                            "Duplicate web_browse blocked: you already browsed '"
+                                ++ extractUrlArg nextCall.arguments
+                                ++ "' with the same actions in this turn (see result above). Add or change 'actions' (e.g. chain 'fill' + 'press' Enter or 'click') using [Interactive elements], or answer with the data you already have."
 
                         else if nextCall.name == "web_search" then
                             "Duplicate web_search blocked: you already searched for \""
@@ -4790,7 +4762,6 @@ processNextToolCall model =
                                         { call = nextCall
                                         , url = ""
                                         , query = queryText
-                                        , mode = ""
                                         , actions = []
                                         }
                                 , statusNotice = Just t.waitingWebSearchApproval
@@ -4806,18 +4777,22 @@ processNextToolCall model =
                                 , statusNotice = Just (t.searchingWeb queryText)
                             }
                     in
-                    ( running, Cmd.batch [ persist running, dispatchToolCall running nextCall Nothing, scrollBottom False ] )
+                    ( running, Cmd.batch [ persist running, dispatchToolCall running nextCall, scrollBottom False ] )
 
-            else if nextCall.name == "web_fetch" then
+            else if nextCall.name == "web_fetch" || nextCall.name == "web_browse" then
                 let
+                    isBrowse =
+                        nextCall.name == "web_browse"
+
                     targetUrl =
                         extractUrlArg nextCall.arguments
 
-                    reqMode =
-                        extractModeArg nextCall.arguments
-
                     actionSummaries =
-                        extractActionsSummary nextCall.arguments
+                        if isBrowse then
+                            extractActionsSummary nextCall.arguments
+
+                        else
+                            []
 
                     userExplicitlyTypedUrl =
                         List.isEmpty actionSummaries
@@ -4833,10 +4808,16 @@ processNextToolCall model =
                                         { call = nextCall
                                         , url = targetUrl
                                         , query = ""
-                                        , mode = reqMode
                                         , actions = actionSummaries
                                         }
-                                , statusNotice = Just t.waitingWebFetchApproval
+                                , statusNotice =
+                                    Just
+                                        (if isBrowse then
+                                            t.waitingWebBrowseApproval
+
+                                         else
+                                            t.waitingWebFetchApproval
+                                        )
                             }
                     in
                     ( waiting, Cmd.batch [ persist waiting, scrollBottom False ] )
@@ -4846,10 +4827,17 @@ processNextToolCall model =
                         running =
                             { mRest
                                 | runningTool = Just nextCall
-                                , statusNotice = Just (t.fetchingUrl targetUrl)
+                                , statusNotice =
+                                    Just
+                                        (if isBrowse then
+                                            t.browsingUrl targetUrl
+
+                                         else
+                                            t.fetchingUrl targetUrl
+                                        )
                             }
                     in
-                    ( running, Cmd.batch [ persist running, dispatchToolCall running nextCall Nothing, scrollBottom False ] )
+                    ( running, Cmd.batch [ persist running, dispatchToolCall running nextCall, scrollBottom False ] )
 
             else
                 let
@@ -4875,7 +4863,7 @@ processNextToolCall model =
                             , statusNotice = Just label
                         }
                 in
-                ( running, Cmd.batch [ persist running, dispatchToolCall running nextCall Nothing, scrollBottom False ] )
+                ( running, Cmd.batch [ persist running, dispatchToolCall running nextCall, scrollBottom False ] )
 
 
 continueAfterToolResult : Model -> ( Model, Cmd Msg )
@@ -4939,19 +4927,8 @@ maxToolOutputChars model =
             12000
 
 
-dispatchToolCall : Model -> ToolCall -> Maybe String -> Cmd Msg
-dispatchToolCall model call modeOverride =
-    let
-        caps =
-            serverCaps model
-
-        effWebFetchMode =
-            if caps.webFetchBrowser then
-                Maybe.withDefault model.settings.webFetchMode modeOverride
-
-            else
-                "auto"
-    in
+dispatchToolCall : Model -> ToolCall -> Cmd Msg
+dispatchToolCall model call =
     executeTool
         (Encode.object
             [ ( "callId", Encode.string call.id )
@@ -4960,7 +4937,6 @@ dispatchToolCall model call modeOverride =
             , ( "apiKey", Encode.string model.settings.apiKey )
             , ( "maxOutputChars", Encode.int (maxToolOutputChars model) )
             , ( "availableTools", Encode.list Encode.string (buildEnabledToolNames model) )
-            , ( "webFetchMode", Encode.string effWebFetchMode )
             , ( "promptLanguage", Encode.string model.settings.promptLanguage )
             , ( "files"
               , Encode.object
@@ -4977,6 +4953,7 @@ buildEnabledToolNames model =
             case model.health of
                 HealthOk h ->
                     { fetch = h.webFetch && not h.offline
+                    , browser = h.webFetchBrowser && not h.offline
                     , search = h.webSearch && not h.offline
                     , qjs = h.quickjs
                     , py = h.pyodide
@@ -4984,6 +4961,7 @@ buildEnabledToolNames model =
 
                 _ ->
                     { fetch = True
+                    , browser = False
                     , search = True
                     , qjs = True
                     , py = True
@@ -4997,6 +4975,12 @@ buildEnabledToolNames model =
     )
         ++ (if model.settings.enableWebFetch && srv.fetch then
                 [ "web_fetch" ]
+
+            else
+                []
+           )
+        ++ (if model.settings.enableWebFetch && srv.fetch && srv.browser then
+                [ "web_browse" ]
 
             else
                 []
@@ -5031,14 +5015,6 @@ extractQueryArg : String -> String
 extractQueryArg rawArgs =
     Decode.decodeString (Decode.field "query" Decode.string) rawArgs
         |> Result.withDefault rawArgs
-
-
-extractModeArg : String -> String
-extractModeArg rawArgs =
-    Decode.decodeString (Decode.field "mode" Decode.string) rawArgs
-        |> Result.withDefault ""
-        |> String.trim
-        |> String.toLower
 
 
 extractActionsSummary : String -> List String
@@ -5220,9 +5196,6 @@ buildEnabledTools model =
                     , py = True
                     }
 
-        allowBrowserMode =
-            srv.browser && model.settings.webFetchMode /= "http"
-
         webSearchTool =
             if model.settings.enableWebFetch && srv.search then
                 [ Encode.object
@@ -5230,7 +5203,7 @@ buildEnabledTools model =
                     , ( "function"
                       , Encode.object
                             [ ( "name", Encode.string "web_search" )
-                            , ( "description", Encode.string "Search the public web and return ranked titles, URLs, and snippets. Use this first when you need current information or need to find the right website URL, then copy the most relevant result URL(s) verbatim into web_fetch (never guess, translate, or alter URL paths)." )
+                            , ( "description", Encode.string "Search the public web and return ranked titles, URLs, and snippets. Skip search and call web_fetch or web_browse directly if the user already named a specific domain or URL. Otherwise search first, then copy the most relevant result URL(s) verbatim into web_fetch or web_browse (never guess, translate, or alter URL paths)." )
                             , ( "parameters"
                               , Encode.object
                                     [ ( "type", Encode.string "object" )
@@ -5261,72 +5234,9 @@ buildEnabledTools model =
             else
                 []
 
-        webFetchProps =
-            if allowBrowserMode then
-                [ ( "url"
-                  , Encode.object
-                        [ ( "type", Encode.string "string" )
-                        , ( "description", Encode.string "Public http:// or https:// URL to fetch." )
-                        ]
-                  )
-                , ( "mode"
-                  , Encode.object
-                        [ ( "type", Encode.string "string" )
-                        , ( "enum", Encode.list Encode.string [ "auto", "http", "browser" ] )
-                        , ( "description"
-                          , Encode.string
-                                (if model.settings.webFetchMode == "browser" then
-                                    "Optional fetch backend. Headless Chromium ('browser') is currently the active default and automatically returns [Interactive elements]."
-
-                                 else
-                                    "Optional fetch backend. Omit ('auto') by default; pass 'browser' to force headless Chromium rendering and inspect [Interactive elements]."
-                                )
-                          )
-                        ]
-                  )
-                , ( "actions"
-                  , Encode.object
-                        [ ( "type", Encode.string "array" )
-                        , ( "description", Encode.string "Optional ordered UI steps (max 6) executed in headless Chromium after page load: fill {type:'fill', target, value}, click {type:'click', target}, press {type:'press', key, target?}, select {type:'select', target, value}, wait {type:'wait', ms}. Match target to labels, placeholders, links, or items shown in [Interactive elements]. To submit or pick an autocomplete result, chain fill + click (or press Enter) in one call rather than repeating fill + wait." )
-                        , ( "items"
-                          , Encode.object
-                                [ ( "type", Encode.string "object" )
-                                , ( "properties"
-                                  , Encode.object
-                                        [ ( "type"
-                                          , Encode.object
-                                                [ ( "type", Encode.string "string" )
-                                                , ( "enum", Encode.list Encode.string [ "fill", "click", "press", "select", "wait" ] )
-                                                ]
-                                          )
-                                        , ( "target", Encode.object [ ( "type", Encode.string "string" ) ] )
-                                        , ( "value", Encode.object [ ( "type", Encode.string "string" ) ] )
-                                        , ( "key", Encode.object [ ( "type", Encode.string "string" ) ] )
-                                        , ( "ms", Encode.object [ ( "type", Encode.string "integer" ) ] )
-                                        ]
-                                  )
-                                , ( "required", Encode.list Encode.string [ "type" ] )
-                                ]
-                          )
-                        ]
-                  )
-                ]
-
-            else
-                [ ( "url"
-                  , Encode.object
-                        [ ( "type", Encode.string "string" )
-                        , ( "description", Encode.string "Public http:// or https:// URL to fetch." )
-                        ]
-                  )
-                ]
-
         webFetchDesc =
-            if allowBrowserMode && model.settings.webFetchMode == "browser" then
-                "Fetch a public HTTP/HTTPS web page using headless Chromium and return extracted readable Markdown plus [Interactive elements]. Always copy URLs verbatim from web_search results or links (never invent or translate paths). For interactive pages (e.g. search/timetable lookup), if 'fill' reveals suggestions or links in [Interactive elements], chain 'fill' + 'click' (or 'press' Enter) in one actions array instead of repeating 'fill' + 'wait'."
-
-            else if allowBrowserMode then
-                "Fetch a public HTTP/HTTPS web page and return extracted readable Markdown. Uses fast HTTP first and automatically escalates JS/SPA pages to headless Chromium. Always copy URLs verbatim from web_search results or links (never invent or translate paths). For interactive pages (e.g. station/timetable lookup), fetch with mode='browser' first to see [Interactive elements], then chain 'fill' + 'click' (or 'press' Enter) in one actions array instead of repeating 'fill' + 'wait'."
+            if srv.browser then
+                "Fetch a public HTTP/HTTPS web page and return readable Markdown. Best for reading articles, docs, and static pages (automatically renders JS/SPA pages when needed). Always copy URLs verbatim from web_search results or links. For interactive pages requiring clicking, typing, or form/timetable lookup, use web_browse instead."
 
             else
                 "Fetch a public HTTP/HTTPS web page and return extracted readable text/Markdown. Always copy URLs verbatim from web_search results."
@@ -5342,7 +5252,74 @@ buildEnabledTools model =
                             , ( "parameters"
                               , Encode.object
                                     [ ( "type", Encode.string "object" )
-                                    , ( "properties", Encode.object webFetchProps )
+                                    , ( "properties"
+                                      , Encode.object
+                                            [ ( "url"
+                                              , Encode.object
+                                                    [ ( "type", Encode.string "string" )
+                                                    , ( "description", Encode.string "Public http:// or https:// URL to fetch." )
+                                                    ]
+                                              )
+                                            ]
+                                      )
+                                    , ( "required", Encode.list Encode.string [ "url" ] )
+                                    ]
+                              )
+                            ]
+                      )
+                    ]
+                ]
+
+            else
+                []
+
+        webBrowseTool =
+            if model.settings.enableWebFetch && srv.fetch && srv.browser then
+                [ Encode.object
+                    [ ( "type", Encode.string "function" )
+                    , ( "function"
+                      , Encode.object
+                            [ ( "name", Encode.string "web_browse" )
+                            , ( "description", Encode.string "Open a public HTTP/HTTPS web page in headless Chromium, optionally run UI actions, and return readable Markdown plus [Interactive elements]. Each call starts a fresh page from url (stateless), so include all needed steps in one actions array (e.g. chain fill + press Enter or fill + click) rather than calling fill alone and fetching again. Match target to the label/placeholder shown in [Interactive elements]." )
+                            , ( "parameters"
+                              , Encode.object
+                                    [ ( "type", Encode.string "object" )
+                                    , ( "properties"
+                                      , Encode.object
+                                            [ ( "url"
+                                              , Encode.object
+                                                    [ ( "type", Encode.string "string" )
+                                                    , ( "description", Encode.string "Public http:// or https:// URL to open in headless Chromium." )
+                                                    ]
+                                              )
+                                            , ( "actions"
+                                              , Encode.object
+                                                    [ ( "type", Encode.string "array" )
+                                                    , ( "description", Encode.string "Optional ordered UI steps (max 6) executed in headless Chromium after loading url: fill {type:'fill', target, value}, click {type:'click', target}, press {type:'press', key, target?}, select {type:'select', target, value}, wait {type:'wait', ms}. Match target to the label, placeholder, or link text shown in [Interactive elements]." )
+                                                    , ( "items"
+                                                      , Encode.object
+                                                            [ ( "type", Encode.string "object" )
+                                                            , ( "properties"
+                                                              , Encode.object
+                                                                    [ ( "type"
+                                                                      , Encode.object
+                                                                            [ ( "type", Encode.string "string" )
+                                                                            , ( "enum", Encode.list Encode.string [ "fill", "click", "press", "select", "wait" ] )
+                                                                            ]
+                                                                      )
+                                                                    , ( "target", Encode.object [ ( "type", Encode.string "string" ) ] )
+                                                                    , ( "value", Encode.object [ ( "type", Encode.string "string" ) ] )
+                                                                    , ( "key", Encode.object [ ( "type", Encode.string "string" ) ] )
+                                                                    , ( "ms", Encode.object [ ( "type", Encode.string "integer" ) ] )
+                                                                    ]
+                                                              )
+                                                            , ( "required", Encode.list Encode.string [ "type" ] )
+                                                            ]
+                                                      )
+                                                    ]
+                                              )
+                                            ]
+                                      )
                                     , ( "required", Encode.list Encode.string [ "url" ] )
                                     ]
                               )
@@ -5532,7 +5509,7 @@ buildEnabledTools model =
             else
                 []
     in
-    docTools ++ webSearchTool ++ webFetchTool ++ jsTool ++ pyTool
+    docTools ++ webSearchTool ++ webFetchTool ++ webBrowseTool ++ jsTool ++ pyTool
 
 
 
@@ -6363,26 +6340,6 @@ viewDrawerSettings model caps =
                                 , viewSettingHelpButton model "confirmWebFetch" t.confirmWebFetch
                                 ]
                             , viewSettingHelpBox model "confirmWebFetch" t.helpConfirmWebFetch
-                            ]
-
-                      else
-                        text ""
-                    , if caps.webFetch && caps.webFetchBrowser then
-                        div [ Attr.class "field" ]
-                            [ div [ Attr.class "field-header" ]
-                                [ label [ Attr.for "web-fetch-mode-select" ] [ text t.webFetchModeLabel ]
-                                , viewSettingHelpButton model "webFetchMode" t.webFetchModeLabel
-                                ]
-                            , viewSettingHelpBox model "webFetchMode" t.helpWebFetchMode
-                            , select
-                                [ Attr.id "web-fetch-mode-select"
-                                , Attr.value model.settings.webFetchMode
-                                , Events.onInput UpdateWebFetchMode
-                                ]
-                                [ option [ Attr.value "browser" ] [ text t.webFetchModeBrowser ]
-                                , option [ Attr.value "auto" ] [ text t.webFetchModeAuto ]
-                                , option [ Attr.value "http" ] [ text t.webFetchModeHttp ]
-                                ]
                             ]
 
                       else
@@ -7306,8 +7263,8 @@ viewApprovalCard model t pending =
         isSearch =
             pending.call.name == "web_search"
 
-        caps =
-            serverCaps model
+        isBrowse =
+            pending.call.name == "web_browse"
 
         ( baseUrl, queryPart ) =
             case String.split "?" pending.url of
@@ -7318,23 +7275,11 @@ viewApprovalCard model t pending =
                     ( pending.url, "" )
 
         effModeBadge =
-            if isSearch then
-                ""
-
-            else if caps.webFetchBrowser && (not (List.isEmpty pending.actions) || pending.mode == "browser" || model.settings.webFetchMode == "browser") then
+            if isBrowse then
                 "browser"
-
-            else if pending.mode == "http" || model.settings.webFetchMode == "http" then
-                "http"
 
             else
                 ""
-
-        showAllowBrowserBtn =
-            not isSearch
-                && caps.webFetchBrowser
-                && effModeBadge /= "browser"
-                && List.isEmpty pending.actions
     in
     div
         [ Attr.class "approval-card"
@@ -7347,6 +7292,9 @@ viewApprovalCard model t pending =
                 [ text
                     (if isSearch then
                         t.approveWebSearch
+
+                     else if isBrowse then
+                        t.approveWebBrowse
 
                      else
                         t.approveWebFetch
@@ -7386,18 +7334,6 @@ viewApprovalCard model t pending =
                 [ Icons.close 13
                 , span [] [ text t.deny ]
                 ]
-            , if showAllowBrowserBtn then
-                button
-                    [ Attr.type_ "button"
-                    , Attr.class "btn btn-sm"
-                    , Events.onClick ApprovePendingToolBrowser
-                    ]
-                    [ Icons.globe 13
-                    , span [] [ text t.allowBrowser ]
-                    ]
-
-              else
-                text ""
             , button
                 [ Attr.type_ "button"
                 , Attr.class "btn btn-sm btn-primary"
@@ -9795,7 +9731,6 @@ settingsDecoder =
         |> andMap (optionalField "enableJsSandbox" Decode.bool defaultSettings.enableJsSandbox)
         |> andMap (optionalField "enablePySandbox" Decode.bool defaultSettings.enablePySandbox)
         |> andMap (optionalField "confirmWebFetch" Decode.bool defaultSettings.confirmWebFetch)
-        |> andMap (optionalField "webFetchMode" Decode.string defaultSettings.webFetchMode)
         |> andMap (optionalField "autoTrimContext" Decode.bool defaultSettings.autoTrimContext)
         |> andMap (optionalField "theme" Decode.string defaultSettings.theme)
         |> andMap (optionalField "language" Decode.string defaultSettings.language)
@@ -10391,7 +10326,6 @@ encodeSettings s =
         , ( "enableJsSandbox", Encode.bool s.enableJsSandbox )
         , ( "enablePySandbox", Encode.bool s.enablePySandbox )
         , ( "confirmWebFetch", Encode.bool s.confirmWebFetch )
-        , ( "webFetchMode", Encode.string s.webFetchMode )
         , ( "autoTrimContext", Encode.bool s.autoTrimContext )
         , ( "theme", Encode.string s.theme )
         , ( "language", Encode.string s.language )
@@ -10554,7 +10488,6 @@ encodeTranscriptExport fmt model =
                 , ( "enableJsSandbox", Encode.bool s.enableJsSandbox )
                 , ( "enablePySandbox", Encode.bool s.enablePySandbox )
                 , ( "confirmWebFetch", Encode.bool s.confirmWebFetch )
-                , ( "webFetchMode", Encode.string s.webFetchMode )
                 ]
           )
         , ( "health", encodeHealthVal )

@@ -4823,10 +4823,8 @@
         const enabledTools = [];
         if (s.enableWebFetch) {
           const approveLabel = s.confirmWebFetch ? (L.confirm || "confirm") : (L.auto || "auto");
-          const modeLabel = (typeof s.webFetchMode === "string" && s.webFetchMode.trim()) ? s.webFetchMode.trim() : "";
-          enabledTools.push(
-            "web_fetch (" + approveLabel + (modeLabel ? (", mode=" + modeLabel) : "") + ")"
-          );
+          const webTools = (h && h.webFetchBrowser) ? "web_fetch, web_browse" : "web_fetch";
+          enabledTools.push(webTools + " (" + approveLabel + ")");
         }
         if (s.enableJsSandbox) enabledTools.push("run_js");
         if (s.enablePySandbox) enabledTools.push("run_python");
@@ -5383,7 +5381,6 @@
             files,
             availableTools,
             maxOutputChars,
-            webFetchMode,
             promptLanguage
           } = req;
           const outLimit = (typeof maxOutputChars === "number" && maxOutputChars >= 500) ? Math.floor(maxOutputChars) : 12000;
@@ -5402,7 +5399,7 @@
             callId,
             name,
             filesCount: files ? Object.keys(files).length : 0,
-            url: name === "web_fetch" ? (parsedArgs.url || "") : undefined,
+            url: (name === "web_fetch" || name === "web_browse") ? (parsedArgs.url || "") : undefined,
             query: name === "web_search" ? (parsedArgs.query || "") : undefined
           });
           const sendToolResult = (ok, output, images, filesOut, renderedWith) => {
@@ -5485,21 +5482,18 @@
               return;
             }
 
-            if (name === "web_fetch") {
+            if (name === "web_fetch" || name === "web_browse") {
+              const isBrowse = name === "web_browse";
               const url = typeof parsedArgs.url === "string" ? parsedArgs.url : String(parsedArgs.url || "");
               const reqBody = {
                 url,
                 max_chars: Math.min(Math.max(500, Number(parsedArgs.max_chars) || outLimit), outLimit)
               };
-              const argMode = typeof parsedArgs.mode === "string" ? parsedArgs.mode.trim().toLowerCase() : "";
-              const uiMode = typeof webFetchMode === "string" ? webFetchMode.trim().toLowerCase() : "auto";
-              if (uiMode === "http" || uiMode === "browser") {
-                reqBody.mode = uiMode;
-              } else if (argMode === "auto" || argMode === "http" || argMode === "browser") {
-                reqBody.mode = argMode;
-              }
-              if (Array.isArray(parsedArgs.actions) && parsedArgs.actions.length > 0) {
-                reqBody.actions = parsedArgs.actions;
+              if (isBrowse) {
+                reqBody.mode = "browser";
+                if (Array.isArray(parsedArgs.actions) && parsedArgs.actions.length > 0) {
+                  reqBody.actions = parsedArgs.actions;
+                }
               }
               const fetchCtrl = new AbortController();
               activeToolFetchController = fetchCtrl;
@@ -5523,8 +5517,8 @@
               const data = await resp.json().catch(() => ({}));
               if (!resp.ok) {
                 const errMsg = (data && data.error && data.error.message) || ("HTTP " + resp.status);
-                warn("web_fetch rejected/failed", { status: resp.status, errMsg });
-                sendToolResult(false, "web_fetch error: " + errMsg, [], [], "");
+                warn(name + " rejected/failed", { status: resp.status, errMsg });
+                sendToolResult(false, name + " error: " + errMsg, [], [], "");
                 return;
               }
               sendToolResult(

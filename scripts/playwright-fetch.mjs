@@ -107,32 +107,79 @@ function hostsShareSite(hostA, hostB) {
   );
 }
 
+function extractTargetQueries(target) {
+  const clean = String(target || "").trim();
+  if (!clean) return [];
+  const queries = [];
+  const add = (val) => {
+    const v = String(val || "").trim();
+    if (v && !queries.includes(v)) queries.push(v);
+  };
+
+  const normalized = clean
+    .replace(/^-\s+/, "")
+    .replace(/^\[\d+\]\s*/, "")
+    .trim();
+
+  const phMatch = normalized.match(
+    /\(\s*placeholder\s*=\s*["']([^"']+)["']\s*\)\s*$/i
+  );
+  const placeholderFallback = phMatch ? phMatch[1] : "";
+
+  const strippedSuffix = normalized
+    .replace(/\s*\(\s*placeholder\s*=\s*["'][^"']*["']\s*\)\s*$/i, "")
+    .replace(/\s*\[\s*options:\s*[^\]]*\]\s*$/i, "")
+    .replace(/\s*\(\s*(?:https?:\/\/|\/)[^)]*\)\s*$/i, "")
+    .trim();
+
+  const kindMatch = strippedSuffix.match(
+    /^(?:input(?:\[[a-z0-9_-]+\])?|textarea|select|button|link|item|combobox|searchbox|textbox|option|tab|menuitem|checkbox|radio|listitem)\s+["'](.+?)["']$/i
+  );
+  if (kindMatch) {
+    add(kindMatch[1]);
+  }
+  const outerQuoted = strippedSuffix.match(/^["'](.+?)["']$/);
+  if (outerQuoted) {
+    add(outerQuoted[1]);
+  }
+  add(strippedSuffix);
+  add(normalized);
+  add(clean);
+  if (placeholderFallback) {
+    add(placeholderFallback);
+  }
+  return queries;
+}
+
 async function resolveAccessibleLocator(page, target, kind, timeoutMs) {
   const clean = String(target || "").trim();
   if (!clean) {
     throw new Error(`Empty target for ${kind} action.`);
   }
+  const queries = extractTargetQueries(clean);
   const perProbe = Math.max(300, Math.min(1200, Math.floor(timeoutMs / 4)));
   const candidates = [];
 
-  if (kind === "fill" || kind === "select") {
-    candidates.push(page.getByLabel(clean, { exact: false }));
-    candidates.push(page.getByPlaceholder(clean, { exact: false }));
-    candidates.push(page.getByRole("combobox", { name: clean, exact: false }));
-    candidates.push(page.getByRole("searchbox", { name: clean, exact: false }));
-    candidates.push(page.getByRole("textbox", { name: clean, exact: false }));
-    candidates.push(page.getByRole("listbox", { name: clean, exact: false }));
-  } else {
-    candidates.push(page.getByRole("button", { name: clean, exact: false }));
-    candidates.push(page.getByRole("option", { name: clean, exact: false }));
-    candidates.push(page.getByRole("link", { name: clean, exact: false }));
-    candidates.push(page.getByRole("tab", { name: clean, exact: false }));
-    candidates.push(page.getByRole("menuitem", { name: clean, exact: false }));
-    candidates.push(page.getByRole("checkbox", { name: clean, exact: false }));
-    candidates.push(page.getByRole("radio", { name: clean, exact: false }));
-    candidates.push(page.getByRole("listitem", { name: clean, exact: false }));
-    candidates.push(page.getByLabel(clean, { exact: false }));
-    candidates.push(page.getByText(clean, { exact: false }));
+  for (const q of queries) {
+    if (kind === "fill" || kind === "select") {
+      candidates.push(page.getByLabel(q, { exact: false }));
+      candidates.push(page.getByPlaceholder(q, { exact: false }));
+      candidates.push(page.getByRole("combobox", { name: q, exact: false }));
+      candidates.push(page.getByRole("searchbox", { name: q, exact: false }));
+      candidates.push(page.getByRole("textbox", { name: q, exact: false }));
+      candidates.push(page.getByRole("listbox", { name: q, exact: false }));
+    } else {
+      candidates.push(page.getByRole("button", { name: q, exact: false }));
+      candidates.push(page.getByRole("option", { name: q, exact: false }));
+      candidates.push(page.getByRole("link", { name: q, exact: false }));
+      candidates.push(page.getByRole("tab", { name: q, exact: false }));
+      candidates.push(page.getByRole("menuitem", { name: q, exact: false }));
+      candidates.push(page.getByRole("checkbox", { name: q, exact: false }));
+      candidates.push(page.getByRole("radio", { name: q, exact: false }));
+      candidates.push(page.getByRole("listitem", { name: q, exact: false }));
+      candidates.push(page.getByLabel(q, { exact: false }));
+      candidates.push(page.getByText(q, { exact: false }));
+    }
   }
   candidates.push(page.locator(clean));
 
