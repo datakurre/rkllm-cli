@@ -1,4 +1,13 @@
-module I18n.Types exposing (SkippedFileReason(..), Translations)
+module I18n.Types exposing (DefaultShortcutSpec, SkippedFileReason(..), Translations)
+
+
+type alias DefaultShortcutSpec =
+    { id : String
+    , title : String
+    , prompt : String
+    , requirement : String
+    , capability : Maybe String
+    }
 
 
 type SkippedFileReason
@@ -144,16 +153,51 @@ type alias Translations =
     , deny : String
     , allow : String
 
-    -- Empty state & starter prompts
+    -- Empty state & shortcuts
     , emptySubtitle : String
     , ctxChip : Int -> String
-    , starterPrompts :
-        { python : String
-        , js : String
-        , docs : String
-        , vision : String
-        , webFetch : String
-        }
+    , defaultShortcuts : List DefaultShortcutSpec
+    , shortcutsHeading : String
+    , shortcutNewBtn : String
+    , shortcutEditModeBtn : String
+    , shortcutDoneEditingBtn : String
+    , shortcutResetDefaultsBtn : String
+    , shortcutReqNone : String
+    , shortcutReqAttachment : String
+    , shortcutReqImage : String
+    , shortcutBadgeFile : String
+    , shortcutBadgeImage : String
+    , shortcutNeedsVisionHint : String
+    , shortcutArmedFileHint : String -> String
+    , shortcutArmedImageHint : String -> String
+    , shortcutArmedReadyHint : String -> String
+    , shortcutAttachFileBtn : String
+    , shortcutAttachImageBtn : String
+    , shortcutDismissArmedAria : String
+    , shortcutSendBlockedFile : String
+    , shortcutSendBlockedImage : String
+    , shortcutMoveEarlier : String
+    , shortcutMoveLater : String
+    , shortcutEditTitle : String
+    , shortcutCreateTitle : String
+    , shortcutCompressTitle : String
+    , shortcutTitleField : String
+    , shortcutTitlePlaceholder : String
+    , shortcutPromptField : String
+    , shortcutPromptPlaceholder : String
+    , shortcutRequirementField : String
+    , shortcutSaveBtn : String
+    , shortcutCancelBtn : String
+    , shortcutDeleteAria : String -> String
+    , shortcutEditAria : String -> String
+    , saveAsShortcutBtn : String
+    , saveAsShortcutTitle : String
+    , shortcutCompressingNotice : String
+    , shortcutRefinePlaceholder : String
+    , shortcutRefineBtn : String
+    , shortcutCompressFailed : String
+    , shortcutSavedNotice : String -> String
+    , shortcutEmptyListHint : String
 
     -- Message view
     , attachedPhotoAlt : String

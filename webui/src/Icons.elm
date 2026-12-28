@@ -5,6 +5,8 @@ module Icons exposing
     , camera
     , check
     , chevronDown
+    , chevronLeft
+    , chevronRight
     , close
     , code
     , contextRing
@@ -19,6 +21,7 @@ module Icons exposing
     , mic
     , paperclip
     , pencil
+    , plus
     , refresh
     , rotateCcw
     , shieldAlert
@@ -327,6 +330,28 @@ chevronDown : Int -> Html msg
 chevronDown size =
     icon size
         [ polyline "6 9 12 15 18 9"
+        ]
+
+
+chevronLeft : Int -> Html msg
+chevronLeft size =
+    icon size
+        [ polyline "15 18 9 12 15 6"
+        ]
+
+
+chevronRight : Int -> Html msg
+chevronRight size =
+    icon size
+        [ polyline "9 18 15 12 9 6"
+        ]
+
+
+plus : Int -> Html msg
+plus size =
+    icon size
+        [ line "12" "5" "12" "19"
+        , line "5" "12" "19" "12"
         ]
 
 

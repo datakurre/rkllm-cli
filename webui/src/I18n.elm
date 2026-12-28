@@ -1,5 +1,6 @@
 module I18n exposing
-    ( Lang(..)
+    ( DefaultShortcutSpec
+    , Lang(..)
     , Translations
     , formatBytes
     , formatDurationShort
@@ -13,6 +14,10 @@ module I18n exposing
 import I18n.En as En
 import I18n.Fi as Fi
 import I18n.Types
+
+
+type alias DefaultShortcutSpec =
+    I18n.Types.DefaultShortcutSpec
 
 
 type alias Translations =

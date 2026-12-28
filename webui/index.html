@@ -1183,9 +1183,39 @@
       border-radius: 999px;
     }
 
+    .shortcuts-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin: 4px 0 10px;
+      text-align: left;
+    }
+
+    .shortcuts-heading {
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+    }
+
+    .shortcuts-bar-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .shortcuts-empty-hint {
+      font-size: 13px;
+      color: var(--text-muted);
+      margin: 12px 0 4px;
+    }
+
     .starters {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
       gap: 10px;
       text-align: left;
     }
@@ -1194,17 +1224,241 @@
       background: var(--bg-elev);
       border: 1px solid var(--border);
       border-radius: 12px;
-      padding: 12px 14px;
+      padding: 11px 13px;
       color: var(--text);
       font: inherit;
       font-size: 13px;
       line-height: 1.45;
       cursor: pointer;
       text-align: left;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
       transition: border-color 0.15s ease, background 0.15s ease;
     }
 
-    .starter:hover { border-color: var(--accent); }
+    .starter:hover:not(:disabled):not(.starter-editing) { border-color: var(--accent); }
+
+    .starter.is-disabled,
+    .starter:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .starter.starter-editing {
+      cursor: default;
+      border-style: dashed;
+    }
+
+    .starter-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .starter-title {
+      font-weight: 600;
+      font-size: 13px;
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+
+    .shortcut-req-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--accent);
+      background: rgba(56, 189, 248, 0.12);
+      border-radius: 999px;
+      padding: 1px 7px;
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+
+    .shortcut-req-badge.is-warn {
+      color: var(--warn);
+      background: rgba(251, 191, 36, 0.14);
+    }
+
+    .starter-preview {
+      font-size: 12.2px;
+      color: var(--text-muted);
+      line-height: 1.4;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
+    .starter-edit-actions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 4px;
+      margin-top: 4px;
+      padding-top: 6px;
+      border-top: 1px solid var(--border);
+    }
+
+    .starter-del-btn:hover:not(:disabled) {
+      color: var(--danger);
+      border-color: rgba(248, 113, 113, 0.4);
+      background: rgba(248, 113, 113, 0.12);
+    }
+
+    .armed-shortcut-bar {
+      width: 100%;
+      max-width: 820px;
+      margin: 0 auto 8px;
+      padding: 7px 10px 7px 12px;
+      border-radius: 10px;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      background: rgba(56, 189, 248, 0.09);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 12.5px;
+      color: var(--text);
+    }
+
+    .armed-shortcut-bar.is-ready {
+      border-color: rgba(52, 211, 153, 0.4);
+      background: rgba(52, 211, 153, 0.1);
+    }
+
+    .armed-shortcut-text {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+
+    .armed-shortcut-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .shortcut-modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 70;
+      background: rgba(0, 0, 0, 0.6);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+
+    .shortcut-modal {
+      width: 100%;
+      max-width: 520px;
+      max-height: min(90dvh, 680px);
+      overflow-y: auto;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+      display: flex;
+      flex-direction: column;
+    }
+
+    .shortcut-modal-header {
+      padding: 12px 14px 10px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .shortcut-modal-header h2 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 650;
+    }
+
+    .shortcut-modal-body {
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .shortcut-modal-body input[type="text"],
+    .shortcut-modal-body textarea {
+      width: 100%;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font: inherit;
+      font-size: 13.5px;
+      line-height: 1.45;
+      outline: none;
+      resize: vertical;
+    }
+
+    .shortcut-modal-body input[type="text"]:focus,
+    .shortcut-modal-body textarea:focus {
+      border-color: var(--accent);
+    }
+
+    .shortcut-compress-banner {
+      margin: 12px 16px 0;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      color: var(--text);
+      font-size: 12.5px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .shortcut-compress-error {
+      margin: 12px 16px 0;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: rgba(248, 113, 113, 0.12);
+      border: 1px solid rgba(248, 113, 113, 0.4);
+      color: var(--danger);
+      font-size: 12.5px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .shortcut-refine-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .shortcut-refine-row input[type="text"] {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .shortcut-modal-footer {
+      padding: 10px 16px 14px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+    }
 
     .msg {
       display: flex;
@@ -4575,12 +4829,218 @@
         });
       }
 
+      // --- Chat auto-follow scroll state ---
+      // Only auto-scroll #messages-scroll during streaming while the user is
+      // following the bottom. Any upward scroll gesture pauses auto-follow
+      // until the user scrolls back to the bottom or triggers an explicit
+      // navigation/submit (force === true).
+      const CHAT_SCROLL_REENGAGE_PX = 24;
+      const CHAT_SCROLL_UPWARD_COOLDOWN_MS = 250;
+      let chatAutoFollow = true;
+      let lastMessagesScrollTop = 0;
+      let lastUpwardScrollIntentAt = 0;
+      let isTouchingMessages = false;
+      let touchMessagesLastY = null;
+      let touchDragDir = null;
+      let isDraggingMessagesScrollbar = false;
+      let pendingScrollRaf = null;
+      let pendingScrollForce = false;
+
+      function getMessagesScrollEl() {
+        return document.getElementById("messages-scroll");
+      }
+
+      function getDistanceFromBottom(el) {
+        return Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight);
+      }
+
+      function hasScrollableOverflow(el) {
+        return Boolean(el) && el.scrollHeight > el.clientHeight + 2;
+      }
+
+      function hasScrollableAncestorAbove(target, stopEl) {
+        let node = target instanceof Element ? target : null;
+        while (node && node !== stopEl) {
+          if (node.scrollTop > 0) {
+            const oy = window.getComputedStyle(node).overflowY;
+            if (oy === "auto" || oy === "scroll" || oy === "overlay") {
+              return true;
+            }
+          }
+          node = node.parentElement;
+        }
+        return false;
+      }
+
+      function pauseChatAutoFollow() {
+        chatAutoFollow = false;
+        lastUpwardScrollIntentAt = performance.now();
+      }
+
+      function isEventOnVerticalScrollbar(ev, el) {
+        if (!el || ev.target !== el) return false;
+        const rect = el.getBoundingClientRect();
+        return ev.clientX >= rect.left + el.clientWidth || ev.clientX < rect.left + el.clientLeft;
+      }
+
+      function resetEmptyComposerHeight() {
+        const ta = document.getElementById("composer-input");
+        if (ta && !ta.value && ta.style.height) {
+          ta.style.height = "";
+        }
+      }
+
+      document.addEventListener("wheel", (ev) => {
+        const el = getMessagesScrollEl();
+        if (!el || !el.contains(ev.target)) return;
+        if (ev.ctrlKey) return;
+        if (ev.deltaY < 0) {
+          if (hasScrollableOverflow(el) && !hasScrollableAncestorAbove(ev.target, el)) {
+            pauseChatAutoFollow();
+          }
+        } else if (ev.deltaY > 0 && !chatAutoFollow) {
+          if (getDistanceFromBottom(el) <= CHAT_SCROLL_REENGAGE_PX) {
+            chatAutoFollow = true;
+          }
+        }
+      }, { passive: true, capture: true });
+
+      document.addEventListener("touchstart", (ev) => {
+        const el = getMessagesScrollEl();
+        if (!el || !el.contains(ev.target) || !ev.touches || ev.touches.length !== 1) return;
+        isTouchingMessages = true;
+        touchMessagesLastY = ev.touches[0].clientY;
+        touchDragDir = null;
+      }, { passive: true, capture: true });
+
+      document.addEventListener("touchmove", (ev) => {
+        if (!isTouchingMessages || touchMessagesLastY === null || !ev.touches || ev.touches.length !== 1) return;
+        const el = getMessagesScrollEl();
+        if (!el) return;
+        const y = ev.touches[0].clientY;
+        const dy = y - touchMessagesLastY;
+        if (dy > 3) {
+          touchDragDir = "up-chat";
+          touchMessagesLastY = y;
+          if (hasScrollableOverflow(el) && !hasScrollableAncestorAbove(ev.target, el)) {
+            pauseChatAutoFollow();
+          }
+        } else if (dy < -3) {
+          touchDragDir = "down-chat";
+          touchMessagesLastY = y;
+        }
+      }, { passive: true, capture: true });
+
+      function endTouchMessages() {
+        const dir = touchDragDir;
+        isTouchingMessages = false;
+        touchMessagesLastY = null;
+        touchDragDir = null;
+        if (dir === "down-chat" && !chatAutoFollow) {
+          const el = getMessagesScrollEl();
+          if (el && getDistanceFromBottom(el) <= CHAT_SCROLL_REENGAGE_PX) {
+            chatAutoFollow = true;
+          }
+        }
+      }
+      document.addEventListener("touchend", endTouchMessages, { passive: true, capture: true });
+      document.addEventListener("touchcancel", endTouchMessages, { passive: true, capture: true });
+
+      document.addEventListener("pointerdown", (ev) => {
+        const el = getMessagesScrollEl();
+        if (el && isEventOnVerticalScrollbar(ev, el)) {
+          isDraggingMessagesScrollbar = true;
+        }
+      }, true);
+
+      function endScrollbarDrag() {
+        if (!isDraggingMessagesScrollbar) return;
+        isDraggingMessagesScrollbar = false;
+        if (!chatAutoFollow) {
+          const el = getMessagesScrollEl();
+          if (
+            el &&
+            getDistanceFromBottom(el) <= CHAT_SCROLL_REENGAGE_PX &&
+            performance.now() - lastUpwardScrollIntentAt > CHAT_SCROLL_UPWARD_COOLDOWN_MS
+          ) {
+            chatAutoFollow = true;
+          }
+        }
+      }
+      window.addEventListener("pointerup", endScrollbarDrag, true);
+      window.addEventListener("pointercancel", endScrollbarDrag, true);
+      window.addEventListener("blur", endScrollbarDrag);
+
+      document.addEventListener("keydown", (ev) => {
+        const target = ev.target;
+        if (
+          target instanceof Element &&
+          target.closest("input, textarea, select, [contenteditable='true'], [contenteditable='']")
+        ) {
+          return;
+        }
+        const el = getMessagesScrollEl();
+        if (!el || !hasScrollableOverflow(el)) return;
+        if (
+          ev.key === "PageUp" ||
+          ev.key === "ArrowUp" ||
+          ev.key === "Home" ||
+          (ev.key === " " && ev.shiftKey)
+        ) {
+          pauseChatAutoFollow();
+        }
+      }, true);
+
+      document.addEventListener("scroll", (ev) => {
+        const el = ev.target;
+        if (!el || el.id !== "messages-scroll") return;
+        const currentTop = el.scrollTop;
+        const distFromBottom = getDistanceFromBottom(el);
+        const now = performance.now();
+        if (currentTop < lastMessagesScrollTop - 1 && distFromBottom > 4) {
+          chatAutoFollow = false;
+          lastUpwardScrollIntentAt = now;
+        } else if (
+          !chatAutoFollow &&
+          !isTouchingMessages &&
+          !isDraggingMessagesScrollbar &&
+          currentTop >= lastMessagesScrollTop &&
+          distFromBottom <= CHAT_SCROLL_REENGAGE_PX &&
+          now - lastUpwardScrollIntentAt > CHAT_SCROLL_UPWARD_COOLDOWN_MS
+        ) {
+          chatAutoFollow = true;
+        }
+        lastMessagesScrollTop = currentTop;
+      }, true);
+
       if (app.ports.scrollBottom) {
-        app.ports.scrollBottom.subscribe(() => {
-          requestAnimationFrame(() => {
-            autoResizeComposer();
-            const el = document.getElementById("messages-scroll");
-            if (el) el.scrollTop = el.scrollHeight;
+        app.ports.scrollBottom.subscribe((force) => {
+          const isForce = Boolean(force);
+          if (isForce) {
+            chatAutoFollow = true;
+            pendingScrollForce = true;
+          } else if (!chatAutoFollow) {
+            resetEmptyComposerHeight();
+            return;
+          }
+          if (pendingScrollRaf !== null) return;
+          pendingScrollRaf = requestAnimationFrame(() => {
+            const shouldForce = pendingScrollForce;
+            pendingScrollRaf = null;
+            pendingScrollForce = false;
+            if (shouldForce) {
+              autoResizeComposer();
+            } else {
+              resetEmptyComposerHeight();
+            }
+            if (!shouldForce && (!chatAutoFollow || isTouchingMessages || isDraggingMessagesScrollbar)) {
+              return;
+            }
+            const el = getMessagesScrollEl();
+            if (el) {
+              el.scrollTop = el.scrollHeight;
+              lastMessagesScrollTop = el.scrollTop;
+            }
           });
         });
       }
@@ -4590,6 +5050,149 @@
           if (activeController) {
             activeController.abort();
             activeController = null;
+          }
+        });
+      }
+
+      let activeCompressController = null;
+
+      function parseShortcutCompressionOutput(rawText, fallbackReq) {
+        let cleaned = typeof rawText === "string" ? rawText : "";
+        cleaned = cleaned
+          .replace(/<think>[\s\S]*?<\/think>/gi, "")
+          .replace(/<\|thought\|>[\s\S]*?(?:<\|\/thought\|>|$)/gi, "")
+          .trim();
+
+        const candidates = [];
+        const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
+        if (fenceMatch && fenceMatch[1]) {
+          candidates.push(fenceMatch[1].trim());
+        }
+        candidates.push(cleaned);
+        const firstBrace = cleaned.indexOf("{");
+        const lastBrace = cleaned.lastIndexOf("}");
+        if (firstBrace >= 0 && lastBrace > firstBrace) {
+          candidates.push(cleaned.slice(firstBrace, lastBrace + 1));
+        }
+
+        const normalizeReq = (val) => {
+          if (typeof val !== "string") return null;
+          const v = val.trim().toLowerCase();
+          if (v === "none") return "none";
+          if (v === "attachment" || v === "file") return "attachment";
+          if (v === "image" || v === "photo") return "image";
+          return null;
+        };
+
+        for (const cand of candidates) {
+          try {
+            const parsed = JSON.parse(cand);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              const title = typeof parsed.title === "string" ? parsed.title.trim() : "";
+              const prompt = typeof parsed.prompt === "string" ? parsed.prompt.trim() : "";
+              const req = normalizeReq(parsed.requirement) || fallbackReq || "none";
+              if (prompt) {
+                return { ok: true, title, prompt, requirement: req, error: null };
+              }
+            }
+          } catch (_) {}
+        }
+
+        if (cleaned) {
+          return {
+            ok: true,
+            title: "",
+            prompt: cleaned.replace(/^```[a-z]*\s*/i, "").replace(/```$/, "").trim(),
+            requirement: fallbackReq || "none",
+            error: null
+          };
+        }
+        return { ok: false, title: "", prompt: "", requirement: fallbackReq || "none", error: "Empty response from model" };
+      }
+
+      if (app.ports.abortCompressShortcut) {
+        app.ports.abortCompressShortcut.subscribe(() => {
+          if (activeCompressController) {
+            activeCompressController.abort();
+            activeCompressController = null;
+          }
+        });
+      }
+
+      if (app.ports.compressShortcut) {
+        app.ports.compressShortcut.subscribe(async (req) => {
+          if (activeCompressController) {
+            activeCompressController.abort();
+          }
+          const controller = new AbortController();
+          activeCompressController = controller;
+          const fallbackReq = (req && typeof req.detectedRequirement === "string") ? req.detectedRequirement : "none";
+          const langHint = (req && typeof req.languageHint === "string" && req.languageHint) ? req.languageHint : "match the chat language";
+          const sysPrompt =
+            "You compress a completed chat conversation into a single reusable prompt shortcut.\n" +
+            "Return ONLY a JSON object with keys: title, prompt, requirement.\n" +
+            "- title: concise 2-5 word label.\n" +
+            "- prompt: self-contained, generalized instruction that reproduces the successful workflow on future inputs (omit one-off personal values, file contents, or specific names from the example chat).\n" +
+            "- requirement: one of \"none\", \"attachment\", or \"image\" (use \"image\" if the workflow needs a photo/image, \"attachment\" if it needs an attached file/document, otherwise \"none\"; heuristic hint from this chat: \"" + fallbackReq + "\").\n" +
+            "- Language: " + langHint + ".\n" +
+            "Output strictly valid JSON with no extra prose.";
+
+          const headers = { "Content-Type": "application/json" };
+          const apiKey = (req && typeof req.apiKey === "string") ? req.apiKey.trim() : "";
+          if (apiKey) {
+            headers["Authorization"] = "Bearer " + apiKey;
+          }
+
+          try {
+            const resp = await fetch("/v1/chat/completions", {
+              method: "POST",
+              headers,
+              signal: controller.signal,
+              body: JSON.stringify({
+                model: (req && req.model) || "rkllm",
+                stream: false,
+                temperature: 0.2,
+                max_tokens: 512,
+                enable_thinking: false,
+                chat_template_kwargs: { enable_thinking: false },
+                messages: [
+                  { role: "system", content: sysPrompt },
+                  { role: "user", content: (req && req.transcript) || "" }
+                ]
+              })
+            });
+            if (!resp.ok) {
+              const errBody = await resp.text().catch(() => "");
+              throw new Error("HTTP " + resp.status + (errBody ? ": " + errBody.slice(0, 160) : ""));
+            }
+            const data = await resp.json();
+            const content =
+              (data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) ||
+              "";
+            const result = parseShortcutCompressionOutput(content, fallbackReq);
+            if (activeCompressController === controller) {
+              activeCompressController = null;
+              if (app.ports.onShortcutCompressed) {
+                app.ports.onShortcutCompressed.send(result);
+              }
+            }
+          } catch (err) {
+            if (activeCompressController === controller) {
+              activeCompressController = null;
+            }
+            if (err && err.name === "AbortError") {
+              return;
+            }
+            warn("shortcut compression failed", err);
+            if (app.ports.onShortcutCompressed) {
+              app.ports.onShortcutCompressed.send({
+                ok: false,
+                title: "",
+                prompt: "",
+                requirement: fallbackReq,
+                error: err && err.message ? String(err.message) : "Request failed"
+              });
+            }
           }
         });
       }
@@ -5521,6 +6124,12 @@
 
       document.addEventListener("keydown", (ev) => {
         if (ev.key === "Escape") {
+          const shortcutClose = document.querySelector('button[data-shortcut-modal-close]');
+          if (shortcutClose) {
+            ev.preventDefault();
+            shortcutClose.click();
+            return;
+          }
           const sidebar = document.getElementById("sidebar-drawer");
           if (sidebar && sidebar.classList.contains("open")) {
             const closeBtn = sidebar.querySelector('button[data-drawer-close]');

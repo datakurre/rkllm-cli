@@ -67,7 +67,7 @@ port downloadContent : Encode.Value -> Cmd msg
 port downloadTranscript : Encode.Value -> Cmd msg
 
 
-port scrollBottom : () -> Cmd msg
+port scrollBottom : Bool -> Cmd msg
 
 
 port fetchPyodideAvailable : String -> Cmd msg
@@ -77,6 +77,12 @@ port batchAction : Encode.Value -> Cmd msg
 
 
 port audioAction : Encode.Value -> Cmd msg
+
+
+port compressShortcut : Encode.Value -> Cmd msg
+
+
+port abortCompressShortcut : () -> Cmd msg
 
 
 port onStreamEvent : (Encode.Value -> msg) -> Sub msg
@@ -121,6 +127,9 @@ port onBatchEvent : (Encode.Value -> msg) -> Sub msg
 port onAudioEvent : (Encode.Value -> msg) -> Sub msg
 
 
+port onShortcutCompressed : (Encode.Value -> msg) -> Sub msg
+
+
 
 -- MAIN
 
@@ -151,11 +160,45 @@ type alias Flags =
     }
 
 
+type ShortcutRequirement
+    = RequireNone
+    | RequireAttachment
+    | RequireImage
+
+
+type alias Shortcut =
+    { id : String
+    , title : String
+    , prompt : String
+    , requirement : ShortcutRequirement
+    , capability : Maybe String
+    }
+
+
+type ShortcutModalMode
+    = ShortcutCreateMode
+    | ShortcutEditMode String
+    | ShortcutCompressMode
+
+
+type alias ShortcutModalState =
+    { mode : ShortcutModalMode
+    , title : String
+    , prompt : String
+    , requirement : ShortcutRequirement
+    , compressing : Bool
+    , compressError : Maybe String
+    , refineInstruction : String
+    , sourceConvId : Maybe String
+    }
+
+
 type alias PersistedState =
     { conversations : List Conversation
     , activeId : String
     , settings : Settings
     , openTabIds : List String
+    , shortcuts : Maybe (List Shortcut)
     }
 
 
@@ -565,6 +608,10 @@ type alias Model =
     , expandedBatchIds : Set String
     , batchLoading : Bool
     , audioState : AudioInputState
+    , customShortcuts : Maybe (List Shortcut)
+    , shortcutsEditMode : Bool
+    , armedShortcut : Maybe Shortcut
+    , shortcutModal : Maybe ShortcutModalState
     }
 
 
@@ -670,7 +717,7 @@ init rawFlags =
                             first =
                                 newConversation ("chat-" ++ String.fromInt flags.nowMs)
                         in
-                        { conversations = [ first ], activeId = first.id, openTabIds = [ first.id ], settings = saved.settings }
+                        { conversations = [ first ], activeId = first.id, openTabIds = [ first.id ], settings = saved.settings, shortcuts = saved.shortcuts }
 
                     else
                         let
@@ -701,14 +748,14 @@ init rawFlags =
                                 else
                                     validOpenTabs ++ [ validActive ]
                         in
-                        { conversations = saved.conversations, activeId = validActive, openTabIds = finalOpenTabs, settings = saved.settings }
+                        { conversations = saved.conversations, activeId = validActive, openTabIds = finalOpenTabs, settings = saved.settings, shortcuts = saved.shortcuts }
 
                 Nothing ->
                     let
                         first =
                             newConversation ("chat-" ++ String.fromInt flags.nowMs)
                     in
-                    { conversations = [ first ], activeId = first.id, openTabIds = [ first.id ], settings = defaultSettings }
+                    { conversations = [ first ], activeId = first.id, openTabIds = [ first.id ], settings = defaultSettings, shortcuts = Nothing }
 
         maxMsgId =
             max
@@ -768,6 +815,10 @@ init rawFlags =
             , expandedBatchIds = Set.empty
             , batchLoading = False
             , audioState = AudioIdle
+            , customShortcuts = initState.shortcuts
+            , shortcutsEditMode = False
+            , armedShortcut = Nothing
+            , shortcutModal = Nothing
             }
 
         reattachCmds =
@@ -792,7 +843,23 @@ type Msg
     | GotSwitchModel (Result Http.Error HealthInfo)
     | UpdateDraft String
     | SendPrompt
-    | SendStarter String
+    | ClickShortcut Shortcut
+    | ClearArmedShortcut
+    | ToggleShortcutsEditMode
+    | OpenCreateShortcutModal
+    | OpenEditShortcutModal Shortcut
+    | DeleteShortcut String
+    | MoveShortcut String Int
+    | ResetDefaultShortcuts
+    | UpdateShortcutModalTitle String
+    | UpdateShortcutModalPrompt String
+    | UpdateShortcutModalReq ShortcutRequirement
+    | UpdateShortcutRefineText String
+    | SaveShortcutModal
+    | CloseShortcutModal
+    | StartCompressShortcut
+    | RefineCompressShortcut
+    | ShortcutCompressedReceived Encode.Value
     | AbortGeneration
     | RemoveQueuedPrompt Int
     | StartEditQueuedPrompt Int
@@ -1052,10 +1119,374 @@ update msg model =
             )
 
         UpdateDraft val ->
-            ( { model | draft = val }, Cmd.none )
+            let
+                nextArmed =
+                    if String.isEmpty (String.trim val) then
+                        Nothing
 
-        SendStarter promptText ->
-            sendUserMessage promptText { model | draft = "" }
+                    else
+                        model.armedShortcut
+            in
+            ( { model | draft = val, armedShortcut = nextArmed }, Cmd.none )
+
+        ClickShortcut sc ->
+            let
+                caps =
+                    serverCaps model
+
+                visionBlocked =
+                    sc.requirement == RequireImage && not caps.vision && not (isBatchesEnabled model)
+            in
+            if visionBlocked then
+                ( { model | errorBanner = Just t.shortcutNeedsVisionHint }, Cmd.none )
+
+            else if isShortcutSatisfied sc.requirement model then
+                submitComposerPrompt { model | draft = sc.prompt, armedShortcut = Nothing, errorBanner = Nothing }
+
+            else
+                let
+                    armedModel =
+                        { model
+                            | draft = sc.prompt
+                            , armedShortcut = Just sc
+                            , errorBanner = Nothing
+                            , statusNotice = Nothing
+                        }
+
+                    pickerCmd =
+                        case sc.requirement of
+                            RequireImage ->
+                                pickPhotos ()
+
+                            RequireAttachment ->
+                                pickFiles ()
+
+                            RequireNone ->
+                                Cmd.none
+                in
+                ( armedModel
+                , Cmd.batch
+                    [ pickerCmd
+                    , stagedFileAction (Encode.object [ ( "action", Encode.string "reset_composer_height" ) ])
+                    ]
+                )
+
+        ClearArmedShortcut ->
+            ( { model | armedShortcut = Nothing }, Cmd.none )
+
+        ToggleShortcutsEditMode ->
+            ( { model | shortcutsEditMode = not model.shortcutsEditMode }, Cmd.none )
+
+        OpenCreateShortcutModal ->
+            ( { model
+                | shortcutModal =
+                    Just
+                        { mode = ShortcutCreateMode
+                        , title = ""
+                        , prompt = ""
+                        , requirement = RequireNone
+                        , compressing = False
+                        , compressError = Nothing
+                        , refineInstruction = ""
+                        , sourceConvId = Nothing
+                        }
+              }
+            , Cmd.none
+            )
+
+        OpenEditShortcutModal sc ->
+            ( { model
+                | shortcutModal =
+                    Just
+                        { mode = ShortcutEditMode sc.id
+                        , title = sc.title
+                        , prompt = sc.prompt
+                        , requirement = sc.requirement
+                        , compressing = False
+                        , compressError = Nothing
+                        , refineInstruction = ""
+                        , sourceConvId = Nothing
+                        }
+              }
+            , Cmd.none
+            )
+
+        DeleteShortcut targetId ->
+            let
+                nextList =
+                    visibleOrCustomShortcutsForMutation model
+                        |> List.filter (\s -> s.id /= targetId)
+
+                nextArmed =
+                    case model.armedShortcut of
+                        Just sc ->
+                            if sc.id == targetId then
+                                Nothing
+
+                            else
+                                Just sc
+
+                        Nothing ->
+                            Nothing
+
+                updated =
+                    { model
+                        | customShortcuts = Just nextList
+                        , armedShortcut = nextArmed
+                    }
+            in
+            ( updated, persist updated )
+
+        MoveShortcut targetId delta ->
+            let
+                currentList =
+                    visibleOrCustomShortcutsForMutation model
+
+                nextList =
+                    moveShortcutById targetId delta currentList
+
+                updated =
+                    { model | customShortcuts = Just nextList }
+            in
+            ( updated, persist updated )
+
+        ResetDefaultShortcuts ->
+            let
+                updated =
+                    { model
+                        | customShortcuts = Nothing
+                        , shortcutsEditMode = False
+                        , armedShortcut = Nothing
+                    }
+            in
+            ( updated, persist updated )
+
+        UpdateShortcutModalTitle val ->
+            ( updateShortcutModal (\m -> { m | title = val }) model, Cmd.none )
+
+        UpdateShortcutModalPrompt val ->
+            ( updateShortcutModal (\m -> { m | prompt = val }) model, Cmd.none )
+
+        UpdateShortcutModalReq req ->
+            ( updateShortcutModal (\m -> { m | requirement = req }) model, Cmd.none )
+
+        UpdateShortcutRefineText val ->
+            ( updateShortcutModal (\m -> { m | refineInstruction = val }) model, Cmd.none )
+
+        CloseShortcutModal ->
+            let
+                wasCompressing =
+                    model.shortcutModal
+                        |> Maybe.map .compressing
+                        |> Maybe.withDefault False
+            in
+            ( { model | shortcutModal = Nothing }
+            , if wasCompressing then
+                abortCompressShortcut ()
+
+              else
+                Cmd.none
+            )
+
+        SaveShortcutModal ->
+            case model.shortcutModal of
+                Just modal ->
+                    let
+                        cleanTitle =
+                            String.trim modal.title
+
+                        cleanPrompt =
+                            String.trim modal.prompt
+                    in
+                    if String.isEmpty cleanTitle || String.isEmpty cleanPrompt || modal.compressing then
+                        ( model, Cmd.none )
+
+                    else
+                        let
+                            baseList =
+                                visibleOrCustomShortcutsForMutation model
+
+                            ( nextList, nextSeq ) =
+                                case modal.mode of
+                                    ShortcutEditMode targetId ->
+                                        ( List.map
+                                            (\sc ->
+                                                if sc.id == targetId then
+                                                    { sc
+                                                        | title = cleanTitle
+                                                        , prompt = cleanPrompt
+                                                        , requirement = modal.requirement
+                                                        , capability = Nothing
+                                                    }
+
+                                                else
+                                                    sc
+                                            )
+                                            baseList
+                                        , model.nextConvSeq
+                                        )
+
+                                    _ ->
+                                        let
+                                            newShortcut =
+                                                { id = "sc-" ++ String.fromInt model.nextConvSeq
+                                                , title = cleanTitle
+                                                , prompt = cleanPrompt
+                                                , requirement = modal.requirement
+                                                , capability = Nothing
+                                                }
+                                        in
+                                        ( baseList ++ [ newShortcut ], model.nextConvSeq + 1 )
+
+                            updated =
+                                { model
+                                    | customShortcuts = Just nextList
+                                    , nextConvSeq = nextSeq
+                                    , shortcutModal = Nothing
+                                    , statusNotice = Just (t.shortcutSavedNotice cleanTitle)
+                                }
+                        in
+                        ( updated, persist updated )
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        StartCompressShortcut ->
+            let
+                conv =
+                    activeConversation model
+            in
+            if not (canCompressConversation model conv) then
+                ( model, Cmd.none )
+
+            else
+                let
+                    detectedReq =
+                        inferConversationShortcutRequirement model conv
+
+                    fallbackTitle =
+                        truncateTitle (conversationTitle t conv)
+
+                    modalState =
+                        { mode = ShortcutCompressMode
+                        , title = fallbackTitle
+                        , prompt = ""
+                        , requirement = detectedReq
+                        , compressing = True
+                        , compressError = Nothing
+                        , refineInstruction = ""
+                        , sourceConvId = Just conv.id
+                        }
+
+                    payload =
+                        encodeShortcutCompressRequest model conv detectedReq "" "" ""
+                in
+                ( { model | shortcutModal = Just modalState }
+                , compressShortcut payload
+                )
+
+        RefineCompressShortcut ->
+            case model.shortcutModal of
+                Just modal ->
+                    if modal.compressing then
+                        ( model, Cmd.none )
+
+                    else
+                        let
+                            conv =
+                                modal.sourceConvId
+                                    |> Maybe.andThen (\cid -> conversationById cid model)
+                                    |> Maybe.withDefault (activeConversation model)
+
+                            payload =
+                                encodeShortcutCompressRequest
+                                    model
+                                    conv
+                                    modal.requirement
+                                    modal.title
+                                    modal.prompt
+                                    (String.trim modal.refineInstruction)
+                        in
+                        ( { model
+                            | shortcutModal =
+                                Just
+                                    { modal
+                                        | compressing = True
+                                        , compressError = Nothing
+                                    }
+                          }
+                        , compressShortcut payload
+                        )
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        ShortcutCompressedReceived rawVal ->
+            case model.shortcutModal of
+                Just modal ->
+                    case Decode.decodeValue shortcutCompressResultDecoder rawVal of
+                        Ok res ->
+                            if res.ok then
+                                let
+                                    nextTitle =
+                                        if String.isEmpty (String.trim res.title) then
+                                            modal.title
+
+                                        else
+                                            String.trim res.title
+
+                                    nextPrompt =
+                                        if String.isEmpty (String.trim res.prompt) then
+                                            modal.prompt
+
+                                        else
+                                            String.trim res.prompt
+
+                                    nextReq =
+                                        res.requirement
+                                            |> Maybe.withDefault modal.requirement
+                                in
+                                ( { model
+                                    | shortcutModal =
+                                        Just
+                                            { modal
+                                                | title = nextTitle
+                                                , prompt = nextPrompt
+                                                , requirement = nextReq
+                                                , compressing = False
+                                                , compressError = Nothing
+                                                , refineInstruction = ""
+                                            }
+                                  }
+                                , Cmd.none
+                                )
+
+                            else
+                                ( { model
+                                    | shortcutModal =
+                                        Just
+                                            { modal
+                                                | compressing = False
+                                                , compressError = Just (Maybe.withDefault t.shortcutCompressFailed res.error)
+                                            }
+                                  }
+                                , Cmd.none
+                                )
+
+                        Err _ ->
+                            ( { model
+                                | shortcutModal =
+                                    Just
+                                        { modal
+                                            | compressing = False
+                                            , compressError = Just t.shortcutCompressFailed
+                                        }
+                              }
+                            , Cmd.none
+                            )
+
+                Nothing ->
+                    ( model, Cmd.none )
 
         SendPrompt ->
             submitComposerPrompt model
@@ -1309,14 +1740,14 @@ update msg model =
                         updated =
                             appendToLastAssistant (\m -> { m | reasoning = m.reasoning ++ chunk }) model
                     in
-                    ( updated, scrollBottom () )
+                    ( updated, scrollBottom False )
 
                 Ok (ContentChunk chunk) ->
                     let
                         updated =
                             appendToLastAssistant (\m -> { m | content = m.content ++ chunk }) model
                     in
-                    ( updated, scrollBottom () )
+                    ( updated, scrollBottom False )
 
                 Ok (ToolCallChunk tc) ->
                     let
@@ -1325,7 +1756,7 @@ update msg model =
                                 (\m -> { m | toolCalls = m.toolCalls ++ [ tc ] })
                                 model
                     in
-                    ( updated, scrollBottom () )
+                    ( updated, scrollBottom False )
 
                 Ok (StreamDone stats _) ->
                     let
@@ -1350,7 +1781,7 @@ update msg model =
                                     updated
                         in
                         maybeRunNextQueued finalModel
-                            (Cmd.batch [ persist finalModel, fetchHealth, scrollBottom () ])
+                            (Cmd.batch [ persist finalModel, fetchHealth, scrollBottom False ])
 
                 Ok (StreamAborted elapsedMs) ->
                     let
@@ -1522,7 +1953,7 @@ update msg model =
                                     }
                             in
                             maybeRunNextQueued stoppedModel
-                                (Cmd.batch [ persist stoppedModel, fetchHealth, scrollBottom () ])
+                                (Cmd.batch [ persist stoppedModel, fetchHealth, scrollBottom False ])
 
                         else
                             continueAfterToolResult withResult
@@ -1905,6 +2336,7 @@ update msg model =
                             , openTabIds = model.openTabIds ++ [ newId ]
                             , nextConvSeq = model.nextConvSeq + 1
                             , draft = ""
+                            , armedShortcut = Nothing
                             , errorBanner = Nothing
                             , statusNotice = Nothing
                             , lastDeletedChat = Nothing
@@ -1931,6 +2363,7 @@ update msg model =
                         { model
                             | activeId = cid
                             , openTabIds = nextTabs
+                            , armedShortcut = Nothing
                             , errorBanner = Nothing
                             , statusNotice = Nothing
                             , lastDeletedChat = Nothing
@@ -1960,7 +2393,7 @@ update msg model =
                                         )
                         in
                         ( updated
-                        , Cmd.batch ([ persist updated, resetPythonSandbox (), attachCmd, scrollBottom () ] ++ attachActiveConversationBatchesCmd updated)
+                        , Cmd.batch ([ persist updated, resetPythonSandbox (), attachCmd, scrollBottom True ] ++ attachActiveConversationBatchesCmd updated)
                         )
 
                     Nothing ->
@@ -1977,7 +2410,7 @@ update msg model =
 
                         else
                             ( updated
-                            , Cmd.batch ([ persist updated, resetPythonSandbox (), scrollBottom () ] ++ attachActiveConversationBatchesCmd updated)
+                            , Cmd.batch ([ persist updated, resetPythonSandbox (), scrollBottom True ] ++ attachActiveConversationBatchesCmd updated)
                             )
 
         CloseChatTab cid ->
@@ -2008,6 +2441,7 @@ update msg model =
                                     { model
                                         | activeId = nextActive
                                         , openTabIds = remainingTabs
+                                        , armedShortcut = Nothing
                                         , errorBanner = Nothing
                                         , statusNotice = Nothing
                                         , toolRound = 0
@@ -2034,7 +2468,7 @@ update msg model =
                                                             ]
                                                         )
                                         in
-                                        ( updated, Cmd.batch [ persist updated, resetPythonSandbox (), attachCmd, scrollBottom () ] )
+                                        ( updated, Cmd.batch [ persist updated, resetPythonSandbox (), attachCmd, scrollBottom True ] )
 
                                     Nothing ->
                                         let
@@ -2049,7 +2483,7 @@ update msg model =
                                             ( toolModel, Cmd.batch [ resetPythonSandbox (), toolCmd ] )
 
                                         else
-                                            ( updated, Cmd.batch [ persist updated, resetPythonSandbox (), scrollBottom () ] )
+                                            ( updated, Cmd.batch [ persist updated, resetPythonSandbox (), scrollBottom True ] )
 
                         [] ->
                             let
@@ -2763,31 +3197,41 @@ submitComposerPrompt model =
     if model.batchForm.uploading || model.preparingChatFiles then
         ( model, Cmd.none )
 
-    else if isBatchModeActive model then
-        submitStagedBatch model
-
-    else if not (List.isEmpty model.stagedFiles) then
-        ( { model | preparingChatFiles = True, errorBanner = Nothing }
-        , stagedFileAction
-            (Encode.object
-                [ ( "action", Encode.string "prepare_for_chat" )
-                , ( "ids", Encode.list (Encode.string << .id) model.stagedFiles )
-                , ( "draft", Encode.string model.draft )
-                ]
-            )
-        )
-
     else
-        let
-            ( nextModel, cmd ) =
-                sendUserMessage model.draft model
-        in
-        ( nextModel
-        , Cmd.batch
-            [ cmd
-            , stagedFileAction (Encode.object [ ( "action", Encode.string "reset_composer_height" ) ])
-            ]
-        )
+        case armedShortcutBlockedReason model of
+            Just reason ->
+                ( { model | statusNotice = Just reason }, Cmd.none )
+
+            Nothing ->
+                let
+                    clearedModel =
+                        { model | armedShortcut = Nothing }
+                in
+                if isBatchModeActive clearedModel then
+                    submitStagedBatch clearedModel
+
+                else if not (List.isEmpty clearedModel.stagedFiles) then
+                    ( { clearedModel | preparingChatFiles = True, errorBanner = Nothing }
+                    , stagedFileAction
+                        (Encode.object
+                            [ ( "action", Encode.string "prepare_for_chat" )
+                            , ( "ids", Encode.list (Encode.string << .id) clearedModel.stagedFiles )
+                            , ( "draft", Encode.string clearedModel.draft )
+                            ]
+                        )
+                    )
+
+                else
+                    let
+                        ( nextModel, cmd ) =
+                            sendUserMessage clearedModel.draft clearedModel
+                    in
+                    ( nextModel
+                    , Cmd.batch
+                        [ cmd
+                        , stagedFileAction (Encode.object [ ( "action", Encode.string "reset_composer_height" ) ])
+                        ]
+                    )
 
 
 sendUserMessage : String -> Model -> ( Model, Cmd Msg )
@@ -2832,11 +3276,11 @@ sendUserMessage rawText model =
         ( updated, persist updated )
 
     else
-        sendPreparedPrompt effectiveContent photos model
+        sendPreparedPrompt True effectiveContent photos model
 
 
-sendPreparedPrompt : String -> List AttachedPhoto -> Model -> ( Model, Cmd Msg )
-sendPreparedPrompt effectiveContent photos model =
+sendPreparedPrompt : Bool -> String -> List AttachedPhoto -> Model -> ( Model, Cmd Msg )
+sendPreparedPrompt forceScroll effectiveContent photos model =
     let
         photoUrls =
             List.map .dataUrl photos
@@ -2911,7 +3355,7 @@ sendPreparedPrompt effectiveContent photos model =
                 , copiedBlockId = Nothing
             }
     in
-    launchAssistantStream assistantMsg.id updatedModel
+    launchAssistantStream forceScroll assistantMsg.id updatedModel
 
 
 updateActiveQueuedPrompts : (List QueuedPrompt -> List QueuedPrompt) -> Model -> Model
@@ -2940,15 +3384,25 @@ moveQueuedPromptToFront targetId list =
 popAndSendNextQueued : Model -> ( Model, Cmd Msg )
 popAndSendNextQueued model =
     case (activeConversation model).queuedPrompts of
-        nextPrompt :: rest ->
-            let
-                dequeuedModel =
-                    updateActiveQueuedPrompts (always rest) model
-            in
-            sendPreparedPrompt nextPrompt.text nextPrompt.photos dequeuedModel
-
         [] ->
             ( model, Cmd.none )
+
+        queued ->
+            let
+                mergedText =
+                    queued
+                        |> List.map (.text >> String.trim)
+                        |> List.filter (not << String.isEmpty)
+                        |> String.join "\n\n"
+
+                mergedPhotos =
+                    List.concatMap .photos queued
+
+                dequeuedModel =
+                    updateActiveQueuedPrompts (always []) model
+                        |> (\m -> { m | editingQueuedId = Nothing, editingQueuedText = "" })
+            in
+            sendPreparedPrompt False mergedText mergedPhotos dequeuedModel
 
 
 maybeRunNextQueued : Model -> Cmd Msg -> ( Model, Cmd Msg )
@@ -2982,8 +3436,8 @@ emptyAssistantMessage msgId =
     }
 
 
-launchAssistantStream : Int -> Model -> ( Model, Cmd Msg )
-launchAssistantStream placeholderId model =
+launchAssistantStream : Bool -> Int -> Model -> ( Model, Cmd Msg )
+launchAssistantStream forceScroll placeholderId model =
     let
         conv =
             activeConversation model
@@ -3122,7 +3576,7 @@ launchAssistantStream placeholderId model =
                     ]
         in
         ( updatedModel
-        , Cmd.batch [ persist updatedModel, submitAsyncJob jobPayload, scrollBottom () ]
+        , Cmd.batch [ persist updatedModel, submitAsyncJob jobPayload, scrollBottom forceScroll ]
         )
 
     else
@@ -3131,7 +3585,7 @@ launchAssistantStream placeholderId model =
                 { model | streaming = True, statusNotice = trimNotice }
         in
         ( updatedModel
-        , Cmd.batch [ persist updatedModel, startStream streamReq, scrollBottom () ]
+        , Cmd.batch [ persist updatedModel, startStream streamReq, scrollBottom forceScroll ]
         )
 
 
@@ -3553,7 +4007,7 @@ finishAsyncConversationTurn convId msgId stats model =
                         { updated | statusNotice = Nothing }
             in
             maybeRunNextQueued finalModel
-                (Cmd.batch [ persist finalModel, fetchHealth, scrollBottom () ])
+                (Cmd.batch [ persist finalModel, fetchHealth, scrollBottom False ])
 
     else
         let
@@ -3676,7 +4130,7 @@ handleJobEvent rawVal model =
                 , Cmd.batch
                     [ persist updated
                     , if ev.convId == updated.activeId then
-                        scrollBottom ()
+                        scrollBottom False
 
                       else
                         Cmd.none
@@ -3725,7 +4179,7 @@ handleJobEvent rawVal model =
             in
             ( updated
             , if ev.convId == updated.activeId then
-                scrollBottom ()
+                scrollBottom False
 
               else
                 Cmd.none
@@ -3886,7 +4340,7 @@ processNextToolCall model =
                         , statusNotice = Nothing
                     }
             in
-            launchAssistantStream assistantMsg.id nextModel
+            launchAssistantStream False assistantMsg.id nextModel
 
         nextCall :: rest ->
             let
@@ -3913,7 +4367,7 @@ processNextToolCall model =
                                 , statusNotice = Just t.waitingWebFetchApproval
                             }
                     in
-                    ( waiting, Cmd.batch [ persist waiting, scrollBottom () ] )
+                    ( waiting, Cmd.batch [ persist waiting, scrollBottom False ] )
 
                 else
                     let
@@ -3923,7 +4377,7 @@ processNextToolCall model =
                                 , statusNotice = Just (t.fetchingUrl targetUrl)
                             }
                     in
-                    ( running, Cmd.batch [ persist running, dispatchToolCall running nextCall, scrollBottom () ] )
+                    ( running, Cmd.batch [ persist running, dispatchToolCall running nextCall, scrollBottom False ] )
 
             else
                 let
@@ -3949,7 +4403,7 @@ processNextToolCall model =
                             , statusNotice = Just label
                         }
                 in
-                ( running, Cmd.batch [ persist running, dispatchToolCall running nextCall, scrollBottom () ] )
+                ( running, Cmd.batch [ persist running, dispatchToolCall running nextCall, scrollBottom False ] )
 
 
 continueAfterToolResult : Model -> ( Model, Cmd Msg )
@@ -4475,11 +4929,19 @@ persist : Model -> Cmd Msg
 persist model =
     saveState
         (Encode.object
-            [ ( "conversations", Encode.list encodeConversation model.conversations )
-            , ( "activeId", Encode.string model.activeId )
-            , ( "settings", encodeSettings model.settings )
-            , ( "openTabIds", Encode.list Encode.string model.openTabIds )
-            ]
+            ([ ( "conversations", Encode.list encodeConversation model.conversations )
+             , ( "activeId", Encode.string model.activeId )
+             , ( "settings", encodeSettings model.settings )
+             , ( "openTabIds", Encode.list Encode.string model.openTabIds )
+             ]
+                ++ (case model.customShortcuts of
+                        Just list ->
+                            [ ( "shortcuts", Encode.list encodeShortcut list ) ]
+
+                        Nothing ->
+                            [ ( "shortcuts", Encode.null ) ]
+                   )
+            )
         )
 
 
@@ -4504,6 +4966,7 @@ subscriptions _ =
         , onSwipeDelete DeleteChat
         , onBatchEvent BatchEventReceived
         , onAudioEvent AudioEventReceived
+        , onShortcutCompressed ShortcutCompressedReceived
         ]
 
 
@@ -4543,6 +5006,7 @@ view model =
             , viewMessages model conv
             , viewComposer model
             ]
+        , viewShortcutModal model
         ]
 
 
@@ -6029,6 +6493,16 @@ viewMessages model conv =
                 msgList =
                     conv.messages
 
+                canSaveShortcut =
+                    canCompressConversation model conv
+
+                lastCompletedAssistantId =
+                    msgList
+                        |> List.filter (\msg -> msg.role == AssistantRole && msg.batchId == Nothing && not (String.isEmpty (String.trim msg.content)))
+                        |> List.reverse
+                        |> List.head
+                        |> Maybe.map .id
+
                 prevMsgAt i =
                     if i <= 0 then
                         Nothing
@@ -6078,6 +6552,7 @@ viewMessages model conv =
                                         lang
                                         model.copiedBlockId
                                         isActiveStream
+                                        (canSaveShortcut && Just m.id == lastCompletedAssistantId)
                                         msgPendingJob
                                         prevWritablePhotos
                                         m
@@ -6189,70 +6664,182 @@ viewEmptyState model =
 
                 _ ->
                     []
-        starters =
-            let
-                sp =
-                    t.starterPrompts
-            in
-            case model.health of
-                HealthOk h ->
-                    [ if h.pyodide then
-                        Just sp.python
+        shortcuts =
+            visibleEmptyStateShortcuts model
 
-                      else
-                        Nothing
-                    , if h.quickjs then
-                        Just sp.js
+        caps =
+            serverCaps model
 
-                      else
-                        Nothing
-                    , if h.docs then
-                        Just sp.docs
+        hasCustomized =
+            model.customShortcuts /= Nothing
 
-                      else
-                        Nothing
-                    , if h.vision then
-                        Just sp.vision
-
-                      else if h.webFetch then
-                        Just sp.webFetch
-
-                      else
-                        Nothing
-                    ]
-                        |> List.filterMap identity
-                        |> (\items ->
-                                if List.length items < 4 && h.webFetch && not (List.member sp.webFetch items) then
-                                    items ++ [ sp.webFetch ]
-
-                                else
-                                    items
-                           )
-
-                _ ->
-                    [ sp.python, sp.js, sp.docs, sp.webFetch ]
+        shortcutCount =
+            List.length shortcuts
     in
     div [ Attr.class "empty-state" ]
         [ img [ Attr.src "/icon.svg", Attr.alt "RKLLM", Attr.class "empty-logo" ] []
         , h1 [] [ text modelTitle ]
         , p [] [ text t.emptySubtitle ]
         , div [ Attr.class "meta-chips" ] chips
-        , div [ Attr.class "starters" ] (List.map starterButton starters)
+        , div [ Attr.class "shortcuts-bar" ]
+            [ span [ Attr.class "shortcuts-heading" ] [ text t.shortcutsHeading ]
+            , div [ Attr.class "shortcuts-bar-actions" ]
+                [ if hasCustomized && model.shortcutsEditMode then
+                    button
+                        [ Attr.type_ "button"
+                        , Attr.class "btn btn-sm"
+                        , Events.onClick ResetDefaultShortcuts
+                        ]
+                        [ Icons.rotateCcw 12
+                        , span [] [ text t.shortcutResetDefaultsBtn ]
+                        ]
+
+                  else
+                    text ""
+                , button
+                    [ Attr.type_ "button"
+                    , Attr.class "btn btn-sm"
+                    , Events.onClick OpenCreateShortcutModal
+                    ]
+                    [ Icons.plus 13
+                    , span [] [ text t.shortcutNewBtn ]
+                    ]
+                , button
+                    [ Attr.type_ "button"
+                    , Attr.classList [ ( "btn btn-sm", True ), ( "btn-primary", model.shortcutsEditMode ) ]
+                    , Events.onClick ToggleShortcutsEditMode
+                    ]
+                    [ if model.shortcutsEditMode then
+                        Icons.check 13
+
+                      else
+                        Icons.pencil 12
+                    , span []
+                        [ text
+                            (if model.shortcutsEditMode then
+                                t.shortcutDoneEditingBtn
+
+                             else
+                                t.shortcutEditModeBtn
+                            )
+                        ]
+                    ]
+                ]
+            ]
+        , if List.isEmpty shortcuts then
+            p [ Attr.class "shortcuts-empty-hint" ] [ text t.shortcutEmptyListHint ]
+
+          else
+            div [ Attr.class "starters" ]
+                (List.indexedMap
+                    (\idx sc ->
+                        viewShortcutCard t caps (isBatchesEnabled model) model.shortcutsEditMode idx shortcutCount sc
+                    )
+                    shortcuts
+                )
         ]
 
 
-starterButton : String -> Html Msg
-starterButton promptText =
-    button
-        [ Attr.type_ "button"
-        , Attr.class "starter"
-        , Events.onClick (SendStarter promptText)
-        ]
-        [ text promptText ]
+viewShortcutCard : I18n.Translations -> ServerCaps -> Bool -> Bool -> Int -> Int -> Shortcut -> Html Msg
+viewShortcutCard t caps batchesEnabled editMode idx total sc =
+    let
+        visionMissing =
+            sc.requirement == RequireImage && not caps.vision && not batchesEnabled
+
+        reqBadge =
+            case sc.requirement of
+                RequireNone ->
+                    text ""
+
+                RequireAttachment ->
+                    span [ Attr.class "shortcut-req-badge" ]
+                        [ Icons.paperclip 11
+                        , span [] [ text t.shortcutReqAttachment ]
+                        ]
+
+                RequireImage ->
+                    span [ Attr.classList [ ( "shortcut-req-badge", True ), ( "is-warn", visionMissing ) ] ]
+                        [ Icons.camera 11
+                        , span []
+                            [ text
+                                (if visionMissing then
+                                    t.shortcutNeedsVisionHint
+
+                                 else
+                                    t.shortcutReqImage
+                                )
+                            ]
+                        ]
+    in
+    if editMode then
+        div [ Attr.class "starter starter-editing" ]
+            [ div [ Attr.class "starter-head" ]
+                [ span [ Attr.class "starter-title" ] [ text sc.title ]
+                , reqBadge
+                ]
+            , div [ Attr.class "starter-preview" ] [ text sc.prompt ]
+            , div [ Attr.class "starter-edit-actions" ]
+                [ button
+                    [ Attr.type_ "button"
+                    , Attr.class "btn-icon btn-icon-xs"
+                    , Attr.title t.shortcutMoveEarlier
+                    , Attr.attribute "aria-label" t.shortcutMoveEarlier
+                    , Attr.disabled (idx <= 0)
+                    , Events.onClick (MoveShortcut sc.id -1)
+                    ]
+                    [ Icons.chevronLeft 13 ]
+                , button
+                    [ Attr.type_ "button"
+                    , Attr.class "btn-icon btn-icon-xs"
+                    , Attr.title t.shortcutMoveLater
+                    , Attr.attribute "aria-label" t.shortcutMoveLater
+                    , Attr.disabled (idx >= total - 1)
+                    , Events.onClick (MoveShortcut sc.id 1)
+                    ]
+                    [ Icons.chevronRight 13 ]
+                , button
+                    [ Attr.type_ "button"
+                    , Attr.class "btn-icon btn-icon-xs"
+                    , Attr.title (t.shortcutEditAria sc.title)
+                    , Attr.attribute "aria-label" (t.shortcutEditAria sc.title)
+                    , Events.onClick (OpenEditShortcutModal sc)
+                    ]
+                    [ Icons.pencil 12 ]
+                , button
+                    [ Attr.type_ "button"
+                    , Attr.class "btn-icon btn-icon-xs starter-del-btn"
+                    , Attr.title (t.shortcutDeleteAria sc.title)
+                    , Attr.attribute "aria-label" (t.shortcutDeleteAria sc.title)
+                    , Events.onClick (DeleteShortcut sc.id)
+                    ]
+                    [ Icons.trash 12 ]
+                ]
+            ]
+
+    else
+        button
+            [ Attr.type_ "button"
+            , Attr.classList [ ( "starter", True ), ( "is-disabled", visionMissing ) ]
+            , Attr.disabled visionMissing
+            , Attr.title
+                (if visionMissing then
+                    t.shortcutNeedsVisionHint
+
+                 else
+                    sc.prompt
+                )
+            , Events.onClick (ClickShortcut sc)
+            ]
+            [ div [ Attr.class "starter-head" ]
+                [ span [ Attr.class "starter-title" ] [ text sc.title ]
+                , reqBadge
+                ]
+            , div [ Attr.class "starter-preview" ] [ text sc.prompt ]
+            ]
 
 
-viewMessage : I18n.Lang -> Maybe String -> Bool -> Maybe PendingJob -> List ChatPhotoRef -> ChatMessage -> Html Msg
-viewMessage lang copiedBlockId isActiveStream maybePendingJob prevWritablePhotos message =
+viewMessage : I18n.Lang -> Maybe String -> Bool -> Bool -> Maybe PendingJob -> List ChatPhotoRef -> ChatMessage -> Html Msg
+viewMessage lang copiedBlockId isActiveStream canSaveAsShortcut maybePendingJob prevWritablePhotos message =
     let
         t =
             I18n.translations lang
@@ -6595,6 +7182,21 @@ viewMessage lang copiedBlockId isActiveStream maybePendingJob prevWritablePhotos
                                 , span [] [ text t.downloadMarkdown ]
                                 ]
                              ]
+                                ++ (if canSaveAsShortcut then
+                                        [ button
+                                            [ Attr.type_ "button"
+                                            , Attr.class "output-action-btn"
+                                            , Attr.title t.saveAsShortcutTitle
+                                            , Events.onClick StartCompressShortcut
+                                            ]
+                                            [ Icons.sparkles 13
+                                            , span [] [ text t.saveAsShortcutBtn ]
+                                            ]
+                                        ]
+
+                                    else
+                                        []
+                                   )
                                 ++ List.map
                                     (\pr ->
                                         button
@@ -6780,6 +7382,7 @@ viewComposer model =
             Nothing ->
                 text ""
         , viewQueuedPromptsBar model
+        , viewArmedShortcutBar model
         , if not (List.isEmpty detectedUrls) then
             div [ Attr.class "url-batch-hint" ]
                 [ span [] [ text (t.batchUrlHint (List.length detectedUrls)) ]
@@ -7389,12 +7992,27 @@ viewComposerSendButton model =
                     ]
 
             else
+                let
+                    blockedReason =
+                        armedShortcutBlockedReason model
+
+                    isBlocked =
+                        blockedReason /= Nothing
+
+                    sendTitleText =
+                        case blockedReason of
+                            Just reason ->
+                                reason
+
+                            Nothing ->
+                                t.sendTitle ++ ctxHint
+                in
                 button
                     [ Attr.type_ "button"
                     , Attr.class "btn-icon btn-primary composer-send-btn"
-                    , Attr.title (t.sendTitle ++ ctxHint)
-                    , Attr.attribute "aria-label" t.sendAria
-                    , Attr.disabled (not hasDraftOrFiles || model.preparingChatFiles)
+                    , Attr.title sendTitleText
+                    , Attr.attribute "aria-label" sendTitleText
+                    , Attr.disabled (not hasDraftOrFiles || model.preparingChatFiles || isBlocked)
                     , Events.onClick SendPrompt
                     ]
                     [ Icons.arrowUp 17 ]
@@ -8317,11 +8935,12 @@ flagsDecoder =
 
 persistedStateDecoder : Decoder PersistedState
 persistedStateDecoder =
-    Decode.map4 PersistedState
+    Decode.map5 PersistedState
         (Decode.field "conversations" (Decode.list conversationDecoder))
         (Decode.field "activeId" Decode.string)
         (Decode.field "settings" settingsDecoder)
         (optionalField "openTabIds" (Decode.list Decode.string) [])
+        (optionalField "shortcuts" (Decode.nullable (Decode.list shortcutDecoder)) Nothing)
 
 
 optionalField : String -> Decoder a -> a -> Decoder a
@@ -9899,7 +10518,7 @@ openBatchInChat batchId model =
                         , errorBanner = Nothing
                     }
             in
-            ( updated, Cmd.batch [ persist updated, fetchCmd, scrollBottom () ] )
+            ( updated, Cmd.batch [ persist updated, fetchCmd, scrollBottom True ] )
 
         Nothing ->
             let
@@ -9948,7 +10567,7 @@ openBatchInChat batchId model =
                         , errorBanner = Nothing
                     }
             in
-            ( updated, Cmd.batch [ persist updated, fetchCmd, scrollBottom () ] )
+            ( updated, Cmd.batch [ persist updated, fetchCmd, scrollBottom True ] )
 
 
 hydrateBatchMessageForPrompt : Dict String BatchDetail -> ChatMessage -> ChatMessage
@@ -10172,7 +10791,7 @@ handleBatchEvent rawVal model =
                                 , errorBanner = Nothing
                             }
                     in
-                    ( updatedModel, Cmd.batch [ persist updatedModel, fetchHealth, scrollBottom () ] )
+                    ( updatedModel, Cmd.batch [ persist updatedModel, fetchHealth, scrollBottom True ] )
 
                 Err _ ->
                     ( { model
@@ -10849,4 +11468,645 @@ viewBatchInlineItem t copiedBlockId batchId preset apiKeyRequired it =
           else
             div [ Attr.class "batch-item-actions" ] allActions
         ]
+
+
+
+-- SHORTCUTS & CHAT COMPRESSION
+
+
+shortcutRequirementFromString : String -> ShortcutRequirement
+shortcutRequirementFromString raw =
+    case String.toLower (String.trim raw) of
+        "attachment" ->
+            RequireAttachment
+
+        "file" ->
+            RequireAttachment
+
+        "image" ->
+            RequireImage
+
+        "photo" ->
+            RequireImage
+
+        _ ->
+            RequireNone
+
+
+shortcutRequirementToString : ShortcutRequirement -> String
+shortcutRequirementToString req =
+    case req of
+        RequireNone ->
+            "none"
+
+        RequireAttachment ->
+            "attachment"
+
+        RequireImage ->
+            "image"
+
+
+shortcutFromDefaultSpec : I18n.DefaultShortcutSpec -> Shortcut
+shortcutFromDefaultSpec spec =
+    { id = spec.id
+    , title = spec.title
+    , prompt = spec.prompt
+    , requirement = shortcutRequirementFromString spec.requirement
+    , capability = spec.capability
+    }
+
+
+shortcutCapabilitySupported : ServerCaps -> Maybe String -> Bool
+shortcutCapabilitySupported caps maybeCap =
+    case maybeCap of
+        Nothing ->
+            True
+
+        Just "pyodide" ->
+            caps.pyodide
+
+        Just "quickjs" ->
+            caps.quickjs
+
+        Just "docs" ->
+            caps.docs
+
+        Just "vision" ->
+            caps.vision
+
+        Just "web_fetch" ->
+            caps.webFetch
+
+        _ ->
+            True
+
+
+visibleEmptyStateShortcuts : Model -> List Shortcut
+visibleEmptyStateShortcuts model =
+    case model.customShortcuts of
+        Just customList ->
+            customList
+
+        Nothing ->
+            let
+                defaults =
+                    (activeTranslations model).defaultShortcuts
+                        |> List.map shortcutFromDefaultSpec
+            in
+            case model.health of
+                HealthOk _ ->
+                    let
+                        caps =
+                            serverCaps model
+
+                        supported =
+                            List.filter (\sc -> shortcutCapabilitySupported caps sc.capability) defaults
+
+                        nonWebFetch =
+                            List.filter (\sc -> sc.capability /= Just "web_fetch") supported
+
+                        webFetchOnly =
+                            List.filter (\sc -> sc.capability == Just "web_fetch") supported
+                    in
+                    if List.length nonWebFetch >= 4 then
+                        List.take 4 nonWebFetch
+
+                    else
+                        List.take 4 (nonWebFetch ++ webFetchOnly)
+
+                _ ->
+                    List.take 4 defaults
+
+
+visibleOrCustomShortcutsForMutation : Model -> List Shortcut
+visibleOrCustomShortcutsForMutation model =
+    case model.customShortcuts of
+        Just customList ->
+            customList
+
+        Nothing ->
+            visibleEmptyStateShortcuts model
+
+
+moveShortcutById : String -> Int -> List Shortcut -> List Shortcut
+moveShortcutById targetId delta list =
+    let
+        indexed =
+            List.indexedMap Tuple.pair list
+
+        currentIdx =
+            indexed
+                |> List.filter (\( _, s ) -> s.id == targetId)
+                |> List.head
+                |> Maybe.map Tuple.first
+    in
+    case currentIdx of
+        Just idx ->
+            let
+                targetIdx =
+                    clamp 0 (List.length list - 1) (idx + delta)
+            in
+            if targetIdx == idx then
+                list
+
+            else
+                case List.filter (\s -> s.id == targetId) list of
+                    item :: _ ->
+                        let
+                            without =
+                                List.filter (\s -> s.id /= targetId) list
+                        in
+                        List.take targetIdx without ++ (item :: List.drop targetIdx without)
+
+                    [] ->
+                        list
+
+        Nothing ->
+            list
+
+
+hasAnyAttachment : Model -> Bool
+hasAnyAttachment model =
+    not (List.isEmpty model.stagedFiles)
+        || not (List.isEmpty model.attachedFiles)
+        || not (List.isEmpty model.pendingPhotos)
+
+
+hasAnyImageAttachment : Model -> Bool
+hasAnyImageAttachment model =
+    not (List.isEmpty model.pendingPhotos)
+        || List.any (\f -> f.category == "image") model.stagedFiles
+
+
+isShortcutSatisfied : ShortcutRequirement -> Model -> Bool
+isShortcutSatisfied req model =
+    case req of
+        RequireNone ->
+            True
+
+        RequireAttachment ->
+            hasAnyAttachment model
+
+        RequireImage ->
+            hasAnyImageAttachment model
+
+
+armedShortcutBlockedReason : Model -> Maybe String
+armedShortcutBlockedReason model =
+    case model.armedShortcut of
+        Nothing ->
+            Nothing
+
+        Just sc ->
+            if isShortcutSatisfied sc.requirement model then
+                Nothing
+
+            else
+                let
+                    t =
+                        activeTranslations model
+                in
+                case sc.requirement of
+                    RequireNone ->
+                        Nothing
+
+                    RequireAttachment ->
+                        Just t.shortcutSendBlockedFile
+
+                    RequireImage ->
+                        Just t.shortcutSendBlockedImage
+
+
+updateShortcutModal : (ShortcutModalState -> ShortcutModalState) -> Model -> Model
+updateShortcutModal fn model =
+    { model | shortcutModal = Maybe.map fn model.shortcutModal }
+
+
+canCompressConversation : Model -> Conversation -> Bool
+canCompressConversation model conv =
+    not (isBusy model)
+        && List.any (\m -> m.role == UserRole && not (String.isEmpty (String.trim m.content))) conv.messages
+        && List.any (\m -> m.role == AssistantRole && m.batchId == Nothing && not (String.isEmpty (String.trim m.content))) conv.messages
+
+
+inferConversationShortcutRequirement : Model -> Conversation -> ShortcutRequirement
+inferConversationShortcutRequirement model conv =
+    let
+        hasImages =
+            List.any (\m -> not (List.isEmpty m.images) || not (List.isEmpty m.photoRefs)) conv.messages
+
+        usedDocTools =
+            List.any
+                (\m ->
+                    List.any
+                        (\tc -> tc.name == "read_document" || tc.name == "search_document")
+                        m.toolCalls
+                )
+                conv.messages
+    in
+    if hasImages then
+        RequireImage
+
+    else if usedDocTools || not (List.isEmpty model.attachedFiles) then
+        RequireAttachment
+
+    else
+        RequireNone
+
+
+buildConversationSummaryForShortcut : Model -> Conversation -> String
+buildConversationSummaryForShortcut model conv =
+    let
+        formatMsg m =
+            case m.role of
+                UserRole ->
+                    let
+                        imgNote =
+                            if not (List.isEmpty m.images) || not (List.isEmpty m.photoRefs) then
+                                " [attached " ++ String.fromInt (max (List.length m.images) (List.length m.photoRefs)) ++ " image(s)]"
+
+                            else
+                                ""
+                    in
+                    Just ("USER" ++ imgNote ++ ": " ++ String.left 1200 (String.trim m.content))
+
+                AssistantRole ->
+                    if m.batchId /= Nothing then
+                        Nothing
+
+                    else
+                        let
+                            toolsNote =
+                                if List.isEmpty m.toolCalls then
+                                    ""
+
+                                else
+                                    " [tools: " ++ String.join ", " (List.map .name m.toolCalls) ++ "]"
+
+                            body =
+                                String.left 1400 (String.trim m.content)
+                        in
+                        if String.isEmpty body && String.isEmpty toolsNote then
+                            Nothing
+
+                        else
+                            Just ("ASSISTANT" ++ toolsNote ++ ": " ++ body)
+
+                ToolRole ->
+                    Nothing
+
+        fileHeader =
+            if List.isEmpty model.attachedFiles then
+                ""
+
+            else
+                "ATTACHED FILES: "
+                    ++ String.join ", " (List.map .name model.attachedFiles)
+                    ++ "\n\n"
+
+        transcript =
+            conv.messages
+                |> List.filterMap formatMsg
+                |> String.join "\n\n"
+    in
+    String.left 6500 (fileHeader ++ transcript)
+
+
+encodeShortcutCompressRequest :
+    Model
+    -> Conversation
+    -> ShortcutRequirement
+    -> String
+    -> String
+    -> String
+    -> Encode.Value
+encodeShortcutCompressRequest model conv detectedReq currentTitle currentPrompt refineInstruction =
+    let
+        modelName =
+            case model.health of
+                HealthOk h ->
+                    h.model
+
+                _ ->
+                    "rkllm"
+
+        targetLang =
+            if model.settings.promptLanguage == "fi" then
+                "Finnish"
+
+            else if model.settings.promptLanguage == "en" then
+                "English"
+
+            else
+                case activeLang model of
+                    I18n.Fi ->
+                        "Finnish (or match the chat language)"
+
+                    I18n.En ->
+                        "match the chat language"
+
+        summaryText =
+            buildConversationSummaryForShortcut model conv
+
+        refineSection =
+            if String.isEmpty refineInstruction then
+                ""
+
+            else
+                "\n\nCURRENT DRAFT SHORTCUT:\nTitle: "
+                    ++ currentTitle
+                    ++ "\nPrompt: "
+                    ++ currentPrompt
+                    ++ "\nRequirement: "
+                    ++ shortcutRequirementToString detectedReq
+                    ++ "\n\nUSER REFINEMENT REQUEST:\n"
+                    ++ refineInstruction
+    in
+    Encode.object
+        [ ( "model", Encode.string modelName )
+        , ( "apiKey", Encode.string (effectiveApiKey model) )
+        , ( "languageHint", Encode.string targetLang )
+        , ( "detectedRequirement", Encode.string (shortcutRequirementToString detectedReq) )
+        , ( "transcript", Encode.string (summaryText ++ refineSection) )
+        ]
+
+
+encodeShortcut : Shortcut -> Encode.Value
+encodeShortcut sc =
+    Encode.object
+        ([ ( "id", Encode.string sc.id )
+         , ( "title", Encode.string sc.title )
+         , ( "prompt", Encode.string sc.prompt )
+         , ( "requirement", Encode.string (shortcutRequirementToString sc.requirement) )
+         ]
+            ++ (case sc.capability of
+                    Just cap ->
+                        [ ( "capability", Encode.string cap ) ]
+
+                    Nothing ->
+                        []
+               )
+        )
+
+
+shortcutDecoder : Decoder Shortcut
+shortcutDecoder =
+    Decode.map5 Shortcut
+        (Decode.field "id" Decode.string)
+        (Decode.field "title" Decode.string)
+        (Decode.field "prompt" Decode.string)
+        (optionalField "requirement" (Decode.map shortcutRequirementFromString Decode.string) RequireNone)
+        (optionalField "capability" (Decode.nullable Decode.string) Nothing)
+
+
+shortcutCompressResultDecoder :
+    Decoder
+        { ok : Bool
+        , title : String
+        , prompt : String
+        , requirement : Maybe ShortcutRequirement
+        , error : Maybe String
+        }
+shortcutCompressResultDecoder =
+    Decode.map5
+        (\ok title prompt req error ->
+            { ok = ok
+            , title = title
+            , prompt = prompt
+            , requirement = req
+            , error = error
+            }
+        )
+        (optionalField "ok" Decode.bool False)
+        (optionalField "title" Decode.string "")
+        (optionalField "prompt" Decode.string "")
+        (optionalField "requirement"
+            (Decode.nullable (Decode.map shortcutRequirementFromString Decode.string))
+            Nothing
+        )
+        (optionalField "error" (Decode.nullable Decode.string) Nothing)
+
+
+viewArmedShortcutBar : Model -> Html Msg
+viewArmedShortcutBar model =
+    case model.armedShortcut of
+        Nothing ->
+            text ""
+
+        Just sc ->
+            let
+                t =
+                    activeTranslations model
+
+                satisfied =
+                    isShortcutSatisfied sc.requirement model
+
+                ( iconEl, msgText, actionBtn ) =
+                    if satisfied then
+                        ( Icons.check 14
+                        , t.shortcutArmedReadyHint sc.title
+                        , text ""
+                        )
+
+                    else
+                        case sc.requirement of
+                            RequireImage ->
+                                ( Icons.camera 14
+                                , t.shortcutArmedImageHint sc.title
+                                , button
+                                    [ Attr.type_ "button"
+                                    , Attr.class "btn btn-sm btn-primary"
+                                    , Events.onClick PickPhotos
+                                    ]
+                                    [ Icons.camera 13
+                                    , span [] [ text t.shortcutAttachImageBtn ]
+                                    ]
+                                )
+
+                            RequireAttachment ->
+                                ( Icons.paperclip 14
+                                , t.shortcutArmedFileHint sc.title
+                                , button
+                                    [ Attr.type_ "button"
+                                    , Attr.class "btn btn-sm btn-primary"
+                                    , Events.onClick PickFiles
+                                    ]
+                                    [ Icons.paperclip 13
+                                    , span [] [ text t.shortcutAttachFileBtn ]
+                                    ]
+                                )
+
+                            RequireNone ->
+                                ( Icons.check 14
+                                , t.shortcutArmedReadyHint sc.title
+                                , text ""
+                                )
+            in
+            div [ Attr.classList [ ( "armed-shortcut-bar", True ), ( "is-ready", satisfied ) ] ]
+                [ span [ Attr.class "armed-shortcut-text" ]
+                    [ iconEl
+                    , span [] [ text msgText ]
+                    ]
+                , div [ Attr.class "armed-shortcut-actions" ]
+                    [ actionBtn
+                    , button
+                        [ Attr.type_ "button"
+                        , Attr.class "btn-icon btn-icon-xs"
+                        , Attr.title t.shortcutDismissArmedAria
+                        , Attr.attribute "aria-label" t.shortcutDismissArmedAria
+                        , Events.onClick ClearArmedShortcut
+                        ]
+                        [ Icons.close 13 ]
+                    ]
+                ]
+
+
+viewShortcutModal : Model -> Html Msg
+viewShortcutModal model =
+    case model.shortcutModal of
+        Nothing ->
+            text ""
+
+        Just modal ->
+            let
+                t =
+                    activeTranslations model
+
+                heading =
+                    case modal.mode of
+                        ShortcutCreateMode ->
+                            t.shortcutCreateTitle
+
+                        ShortcutEditMode _ ->
+                            t.shortcutEditTitle
+
+                        ShortcutCompressMode ->
+                            t.shortcutCompressTitle
+
+                canSave =
+                    not modal.compressing
+                        && not (String.isEmpty (String.trim modal.title))
+                        && not (String.isEmpty (String.trim modal.prompt))
+
+                reqBtn req labelText =
+                    button
+                        [ Attr.type_ "button"
+                        , Attr.classList [ ( "theme-seg-btn", True ), ( "active", modal.requirement == req ) ]
+                        , Attr.disabled modal.compressing
+                        , Events.onClick (UpdateShortcutModalReq req)
+                        ]
+                        [ text labelText ]
+            in
+            div [ Attr.class "shortcut-modal-backdrop", Events.onClick CloseShortcutModal ]
+                [ div
+                    [ Attr.class "shortcut-modal"
+                    , Attr.attribute "role" "dialog"
+                    , Attr.attribute "aria-modal" "true"
+                    , Attr.attribute "aria-labelledby" "shortcut-modal-title"
+                    , Events.stopPropagationOn "click" (Decode.succeed ( NoOp, True ))
+                    ]
+                    [ div [ Attr.class "shortcut-modal-header" ]
+                        [ h2 [ Attr.id "shortcut-modal-title" ] [ text heading ]
+                        , button
+                            [ Attr.type_ "button"
+                            , Attr.class "btn-icon btn-icon-sm"
+                            , Attr.attribute "data-shortcut-modal-close" "true"
+                            , Attr.title t.shortcutCancelBtn
+                            , Attr.attribute "aria-label" t.shortcutCancelBtn
+                            , Events.onClick CloseShortcutModal
+                            ]
+                            [ Icons.close 16 ]
+                        ]
+                    , if modal.compressing then
+                        div [ Attr.class "shortcut-compress-banner" ]
+                            [ Icons.sparkles 14
+                            , span [] [ text t.shortcutCompressingNotice ]
+                            ]
+
+                      else
+                        text ""
+                    , case modal.compressError of
+                        Just err ->
+                            div [ Attr.class "shortcut-compress-error" ]
+                                [ Icons.alertCircle 14
+                                , span [] [ text err ]
+                                ]
+
+                        Nothing ->
+                            text ""
+                    , div [ Attr.class "shortcut-modal-body" ]
+                        [ div [ Attr.class "field" ]
+                            [ label [ Attr.for "shortcut-title-input" ] [ text t.shortcutTitleField ]
+                            , input
+                                [ Attr.id "shortcut-title-input"
+                                , Attr.type_ "text"
+                                , Attr.placeholder t.shortcutTitlePlaceholder
+                                , Attr.value modal.title
+                                , Attr.disabled modal.compressing
+                                , Events.onInput UpdateShortcutModalTitle
+                                ]
+                                []
+                            ]
+                        , div [ Attr.class "field" ]
+                            [ label [ Attr.for "shortcut-prompt-input" ] [ text t.shortcutPromptField ]
+                            , textarea
+                                [ Attr.id "shortcut-prompt-input"
+                                , Attr.rows 5
+                                , Attr.placeholder t.shortcutPromptPlaceholder
+                                , Attr.value modal.prompt
+                                , Attr.disabled modal.compressing
+                                , Events.onInput UpdateShortcutModalPrompt
+                                ]
+                                []
+                            ]
+                        , div [ Attr.class "field" ]
+                            [ label [] [ text t.shortcutRequirementField ]
+                            , div [ Attr.class "theme-seg" ]
+                                [ reqBtn RequireNone t.shortcutReqNone
+                                , reqBtn RequireAttachment t.shortcutReqAttachment
+                                , reqBtn RequireImage t.shortcutReqImage
+                                ]
+                            ]
+                        , if modal.mode == ShortcutCompressMode then
+                            div [ Attr.class "shortcut-refine-row" ]
+                                [ input
+                                    [ Attr.id "shortcut-refine-input"
+                                    , Attr.type_ "text"
+                                    , Attr.placeholder t.shortcutRefinePlaceholder
+                                    , Attr.value modal.refineInstruction
+                                    , Attr.disabled modal.compressing
+                                    , Events.onInput UpdateShortcutRefineText
+                                    ]
+                                    []
+                                , button
+                                    [ Attr.type_ "button"
+                                    , Attr.class "btn btn-sm"
+                                    , Attr.disabled modal.compressing
+                                    , Events.onClick RefineCompressShortcut
+                                    ]
+                                    [ Icons.sparkles 13
+                                    , span [] [ text t.shortcutRefineBtn ]
+                                    ]
+                                ]
+
+                          else
+                            text ""
+                        ]
+                    , div [ Attr.class "shortcut-modal-footer" ]
+                        [ button
+                            [ Attr.type_ "button"
+                            , Attr.class "btn"
+                            , Events.onClick CloseShortcutModal
+                            ]
+                            [ text t.shortcutCancelBtn ]
+                        , button
+                            [ Attr.type_ "button"
+                            , Attr.class "btn btn-primary"
+                            , Attr.disabled (not canSave)
+                            , Events.onClick SaveShortcutModal
+                            ]
+                            [ text t.shortcutSaveBtn ]
+                        ]
+                    ]
+                ]
 
