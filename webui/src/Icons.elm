@@ -4,6 +4,7 @@ module Icons exposing
     , braces
     , camera
     , check
+    , chevronDown
     , close
     , code
     , contextRing
@@ -11,6 +12,7 @@ module Icons exposing
     , download
     , fileText
     , globe
+    , helpCircle
     , info
     , menu
     , messageSquare
@@ -309,6 +311,22 @@ info size =
         [ circle "12" "12" "10"
         , path "M12 16v-4"
         , path "M12 8h.01"
+        ]
+
+
+helpCircle : Int -> Html msg
+helpCircle size =
+    icon size
+        [ circle "12" "12" "10"
+        , path "M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"
+        , path "M12 17h.01"
+        ]
+
+
+chevronDown : Int -> Html msg
+chevronDown size =
+    icon size
+        [ polyline "6 9 12 15 18 9"
         ]
 
 

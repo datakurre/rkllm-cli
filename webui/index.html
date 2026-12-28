@@ -1812,6 +1812,112 @@
       gap: 8px;
     }
 
+    .settings-group {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .settings-group-title {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+    }
+
+    .settings-advanced {
+      border-top: 1px solid var(--border);
+      padding-top: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .settings-advanced-toggle {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      width: 100%;
+      padding: 6px 8px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text);
+      font: inherit;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+
+    .settings-advanced-toggle:hover {
+      border-color: var(--accent);
+    }
+
+    .settings-advanced-toggle .chevron-icon {
+      display: inline-flex;
+      color: var(--text-muted);
+      transition: transform 0.15s ease;
+    }
+
+    .settings-advanced-toggle[aria-expanded="true"] .chevron-icon {
+      transform: rotate(180deg);
+    }
+
+    .settings-advanced-body {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      padding-top: 2px;
+    }
+
+    .field-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .field-header > label,
+    .field-header > .field-label {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .setting-help-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 22px;
+      height: 22px;
+      padding: 0;
+      border-radius: 999px;
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: color 0.15s ease, background 0.15s ease;
+    }
+
+    .setting-help-btn:hover,
+    .setting-help-btn.active {
+      color: var(--toggle-active-text);
+      background: var(--bg-card);
+    }
+
+    .setting-help-box {
+      font-size: 12px;
+      line-height: 1.45;
+      color: var(--text-muted);
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      margin-top: 2px;
+    }
+
     button:focus-visible,
     input:focus-visible,
     select:focus-visible,
@@ -2678,6 +2784,7 @@
       let currentApiKey = (saved && saved.settings && typeof saved.settings.apiKey === "string")
         ? saved.settings.apiKey
         : "";
+      let serverApiKeyRequired = null;
 
       const DATA_PNG_RE = /^data:image\/png;base64,[A-Za-z0-9+/=]+$/;
       const MAX_IMAGES = 4;
@@ -2719,6 +2826,9 @@
       }
 
       function authHeaders(apiKeyOverride) {
+        if (serverApiKeyRequired === false) {
+          return {};
+        }
         const key = (typeof apiKeyOverride === "string" ? apiKeyOverride : currentApiKey || "").trim();
         return key ? { "Authorization": "Bearer " + key } : {};
       }
@@ -2767,7 +2877,9 @@
       async function fetchWithHarnessAuth(url, init, apiKeyOverride) {
         const opts = init ? { ...init } : {};
         const baseHeaders = opts.headers ? { ...opts.headers } : {};
-        const key = (typeof apiKeyOverride === "string" ? apiKeyOverride : currentApiKey || "").trim();
+        const key = serverApiKeyRequired === false
+          ? ""
+          : (typeof apiKeyOverride === "string" ? apiKeyOverride : currentApiKey || "").trim();
         let resp = await fetch(url, {
           ...opts,
           headers: { ...baseHeaders, ...harnessHeaders(apiKeyOverride) }
@@ -3936,10 +4048,10 @@
           activeController = controller;
           const startedAt = performance.now();
 
-          const headers = { "Content-Type": "application/json" };
-          if (req.apiKey && req.apiKey.trim()) {
-            headers["Authorization"] = "Bearer " + req.apiKey.trim();
-          }
+          const headers = {
+            "Content-Type": "application/json",
+            ...authHeaders(req && req.apiKey)
+          };
 
           const body = {
             model: req.model || "rkllm",
@@ -4534,6 +4646,9 @@
           const resp = await fetch("/health", { cache: "no-store" });
           if (!resp.ok) throw new Error("HTTP " + resp.status);
           const data = await resp.json();
+          if (typeof data.api_key_required === "boolean") {
+            serverApiKeyRequired = data.api_key_required;
+          }
           healthBackoffMs = 2000;
           const isFast = Boolean(
             data.busy ||

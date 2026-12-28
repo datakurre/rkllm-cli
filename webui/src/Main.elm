@@ -437,6 +437,7 @@ type alias HealthInfo =
     , audio : Bool
     , asr : Bool
     , asrBackend : String
+    , apiKeyRequired : Bool
     , webuiTitle : String
     }
 
@@ -502,6 +503,8 @@ type alias Model =
     , sidebarOpen : Bool
     , queuePanelOpen : Bool
     , drawerTab : DrawerTab
+    , advancedSettingsOpen : Bool
+    , openSettingHelp : Maybe String
     , copiedBlockId : Maybe String
     , appView : AppView
     , batchForm : BatchForm
@@ -528,6 +531,30 @@ defaultSettings =
     , language = "auto"
     , promptLanguage = "auto"
     }
+
+
+isApiKeyRequired : Model -> Bool
+isApiKeyRequired model =
+    case model.health of
+        HealthOk h ->
+            h.apiKeyRequired
+
+        _ ->
+            False
+
+
+effectiveApiKey : Model -> String
+effectiveApiKey model =
+    case model.health of
+        HealthOk h ->
+            if h.apiKeyRequired then
+                model.settings.apiKey
+
+            else
+                ""
+
+        _ ->
+            model.settings.apiKey
 
 
 activeLang : Model -> I18n.Lang
@@ -676,6 +703,8 @@ init rawFlags =
             , sidebarOpen = False
             , queuePanelOpen = False
             , drawerTab = ChatsTab
+            , advancedSettingsOpen = False
+            , openSettingHelp = Nothing
             , copiedBlockId = Nothing
             , appView = ChatView
             , batchForm = defaultBatchForm (defaultBatchLanguageFor flags.browserLanguages initState.settings)
@@ -737,6 +766,8 @@ type Msg
     | ToggleSidebar
     | CloseSidebar
     | SelectDrawerTab DrawerTab
+    | ToggleAdvancedSettings
+    | ToggleSettingHelp String
     | ToggleThinking
     | ToggleWebFetch
     | ToggleJsSandbox
@@ -852,14 +883,17 @@ update msg model =
     case msg of
         GotHealth (Ok info) ->
             let
+                nextModel =
+                    { model | health = HealthOk info }
+
                 pyCmd =
                     if info.pyodide && model.pyodidePackages == Nothing then
-                        fetchPyodideAvailable model.settings.apiKey
+                        fetchPyodideAvailable (effectiveApiKey nextModel)
 
                     else
                         Cmd.none
             in
-            ( { model | health = HealthOk info }, pyCmd )
+            ( nextModel, pyCmd )
 
         GotHealth (Err _) ->
             ( { model | health = HealthError HealthDisconnected }, Cmd.none )
@@ -876,14 +910,17 @@ update msg model =
             case Decode.decodeValue healthPollDecoder rawVal of
                 Ok (Just info) ->
                     let
+                        nextModel =
+                            { model | health = HealthOk info }
+
                         pyCmd =
                             if info.pyodide && model.pyodidePackages == Nothing then
-                                fetchPyodideAvailable model.settings.apiKey
+                                fetchPyodideAvailable (effectiveApiKey nextModel)
 
                             else
                                 Cmd.none
                     in
-                    ( { model | health = HealthOk info }, pyCmd )
+                    ( nextModel, pyCmd )
 
                 Ok Nothing ->
                     ( { model | health = HealthError HealthOffline }, Cmd.none )
@@ -922,7 +959,7 @@ update msg model =
                     , errorBanner = Nothing
                     , statusNotice = Just (t.loadingModelOnNpu targetModel)
                   }
-                , postSelectModel model.settings.apiKey targetModel
+                , postSelectModel (effectiveApiKey model) targetModel
                 )
 
         GotSwitchModel (Ok info) ->
@@ -1865,13 +1902,32 @@ update msg model =
             ( { model | lastDeletedChat = Nothing }, Cmd.none )
 
         ToggleSidebar ->
-            ( { model | sidebarOpen = not model.sidebarOpen }, Cmd.none )
+            ( { model
+                | sidebarOpen = not model.sidebarOpen
+                , openSettingHelp = Nothing
+              }
+            , Cmd.none
+            )
 
         CloseSidebar ->
-            ( { model | sidebarOpen = False }, Cmd.none )
+            ( { model | sidebarOpen = False, openSettingHelp = Nothing }, Cmd.none )
 
         SelectDrawerTab tab ->
-            ( { model | drawerTab = tab }, Cmd.none )
+            ( { model | drawerTab = tab, openSettingHelp = Nothing }, Cmd.none )
+
+        ToggleAdvancedSettings ->
+            ( { model | advancedSettingsOpen = not model.advancedSettingsOpen }, Cmd.none )
+
+        ToggleSettingHelp key ->
+            let
+                nextHelp =
+                    if model.openSettingHelp == Just key then
+                        Nothing
+
+                    else
+                        Just key
+            in
+            ( { model | openSettingHelp = nextHelp }, Cmd.none )
 
         ToggleThinking ->
             updateSettings (\s -> { s | enableThinking = not s.enableThinking }) model
@@ -2037,7 +2093,7 @@ update msg model =
 
         ClearKvCache ->
             ( { model | statusNotice = Just t.clearingKvCache }
-            , postClearKvCache model.settings.apiKey
+            , postClearKvCache (effectiveApiKey model)
             )
 
         GotClearKvCache (Ok ()) ->
@@ -2818,6 +2874,7 @@ launchAssistantStream placeholderId model =
             encodeStreamRequest
                 { model = modelName
                 , promptCacheKey = conv.id
+                , apiKey = effectiveApiKey model
                 , settings = model.settings
                 , messages = activeMessages
                 , tools = enabledTools
@@ -4651,6 +4708,48 @@ viewToggleChip cfg =
         ]
 
 
+viewSettingHelpButton : Model -> String -> String -> Html Msg
+viewSettingHelpButton model key labelText =
+    let
+        t =
+            activeTranslations model
+
+        isOpen =
+            model.openSettingHelp == Just key
+
+        ariaText =
+            t.settingHelpAria labelText
+    in
+    button
+        [ Attr.type_ "button"
+        , Attr.classList [ ( "setting-help-btn", True ), ( "active", isOpen ) ]
+        , Attr.title ariaText
+        , Attr.attribute "aria-label" ariaText
+        , Attr.attribute "aria-expanded"
+            (if isOpen then
+                "true"
+
+             else
+                "false"
+            )
+        , Events.onClick (ToggleSettingHelp key)
+        ]
+        [ Icons.helpCircle 14 ]
+
+
+viewSettingHelpBox : Model -> String -> String -> Html Msg
+viewSettingHelpBox model key bodyText =
+    if model.openSettingHelp == Just key then
+        div
+            [ Attr.class "setting-help-box"
+            , Attr.attribute "role" "note"
+            ]
+            [ text bodyText ]
+
+    else
+        text ""
+
+
 viewDrawerSettings : Model -> ServerCaps -> Html Msg
 viewDrawerSettings model caps =
     let
@@ -4666,176 +4765,245 @@ viewDrawerSettings model caps =
         , Attr.attribute "role" "tabpanel"
         , Attr.attribute "aria-labelledby" "drawer-tab-settings"
         ]
-        [ viewModelSettingField model
-        , if hasAnyTool then
-            div [ Attr.class "field" ]
-                [ label
-                    [ Attr.class "toggle-pill"
-                    , Attr.title t.allowAllToolsTooltip
+        [ div [ Attr.class "settings-group" ]
+            [ span [ Attr.class "settings-group-title" ] [ text t.settingsBasic ]
+            , viewModelSettingField model
+            , div [ Attr.class "field" ]
+                [ div [ Attr.class "field-header" ]
+                    [ label [ Attr.for "setting-system-prompt" ] [ text t.systemPrompt ]
+                    , viewSettingHelpButton model "systemPrompt" t.systemPrompt
                     ]
-                    [ input
-                        [ Attr.type_ "checkbox"
-                        , Attr.checked (isAllowAllTools model)
-                        , Events.onClick ToggleAllowAllTools
-                        ]
-                        []
-                    , span [] [ text t.allowAllTools ]
-                    ]
-                ]
-
-          else
-            text ""
-        , if caps.webFetch then
-            div [ Attr.class "field" ]
-                [ label [ Attr.class "toggle-pill" ]
-                    [ input
-                        [ Attr.type_ "checkbox"
-                        , Attr.checked model.settings.confirmWebFetch
-                        , Events.onClick ToggleConfirmWebFetch
-                        ]
-                        []
-                    , span [] [ text t.confirmWebFetch ]
-                    ]
-                ]
-
-          else
-            text ""
-        , div [ Attr.class "field" ]
-            [ label
-                [ Attr.class "toggle-pill"
-                , Attr.title t.autoTrimContextTooltip
-                ]
-                [ input
-                    [ Attr.type_ "checkbox"
-                    , Attr.checked model.settings.autoTrimContext
-                    , Events.onClick ToggleAutoTrimContext
-                    ]
-                    []
-                , span [] [ text t.autoTrimContext ]
-                ]
-            ]
-        , div [ Attr.class "field" ]
-            [ label [ Attr.for "setting-system-prompt" ] [ text t.systemPrompt ]
-            , textarea
-                [ Attr.id "setting-system-prompt"
-                , Attr.rows 3
-                , Attr.value model.settings.systemPrompt
-                , Events.onInput UpdateSystemPrompt
-                ]
-                []
-            ]
-        , div [ Attr.class "field-row" ]
-            [ div [ Attr.class "field" ]
-                [ label [ Attr.for "setting-temperature" ] [ text t.temperature ]
-                , input
-                    [ Attr.id "setting-temperature"
-                    , Attr.type_ "number"
-                    , Attr.step "0.1"
-                    , Attr.min "0"
-                    , Attr.max "2"
-                    , Attr.placeholder t.autoPlaceholder
-                    , Attr.value model.settings.temperature
-                    , Events.onInput UpdateTemperature
+                , viewSettingHelpBox model "systemPrompt" t.helpSystemPrompt
+                , textarea
+                    [ Attr.id "setting-system-prompt"
+                    , Attr.rows 3
+                    , Attr.value model.settings.systemPrompt
+                    , Events.onInput UpdateSystemPrompt
                     ]
                     []
                 ]
             , div [ Attr.class "field" ]
-                [ label [ Attr.for "setting-max-tokens" ] [ text t.maxTokens ]
-                , input
-                    [ Attr.id "setting-max-tokens"
-                    , Attr.type_ "number"
-                    , Attr.min "1"
-                    , Attr.placeholder t.autoPlaceholder
-                    , Attr.value model.settings.maxTokens
-                    , Events.onInput UpdateMaxTokens
+                [ div [ Attr.class "field-header" ]
+                    [ span [ Attr.class "field-label", Attr.id "setting-language-label" ] [ text t.languageLabel ]
+                    , viewSettingHelpButton model "language" t.languageLabel
                     ]
-                    []
-                ]
-            ]
-        , div [ Attr.class "field" ]
-            [ span [ Attr.class "field-label", Attr.id "setting-language-label" ] [ text t.languageLabel ]
-            , div
-                [ Attr.class "theme-seg"
-                , Attr.attribute "role" "radiogroup"
-                , Attr.attribute "aria-labelledby" "setting-language-label"
-                ]
-                (List.map
-                    (\( val, lbl ) ->
-                        button
-                            [ Attr.type_ "button"
-                            , Attr.classList
-                                [ ( "theme-seg-btn", True )
-                                , ( "active", model.settings.language == val )
+                , viewSettingHelpBox model "language" t.helpLanguage
+                , div
+                    [ Attr.class "theme-seg"
+                    , Attr.attribute "role" "radiogroup"
+                    , Attr.attribute "aria-labelledby" "setting-language-label"
+                    ]
+                    (List.map
+                        (\( val, lbl ) ->
+                            button
+                                [ Attr.type_ "button"
+                                , Attr.classList
+                                    [ ( "theme-seg-btn", True )
+                                    , ( "active", model.settings.language == val )
+                                    ]
+                                , Attr.attribute "role" "radio"
+                                , Attr.tabindex
+                                    (if model.settings.language == val then
+                                        0
+
+                                     else
+                                        -1
+                                    )
+                                , Attr.attribute "aria-checked"
+                                    (if model.settings.language == val then
+                                        "true"
+
+                                     else
+                                        "false"
+                                    )
+                                , Events.onClick (UpdateLanguage val)
                                 ]
-                            , Attr.attribute "role" "radio"
-                            , Attr.tabindex
-                                (if model.settings.language == val then
-                                    0
-
-                                 else
-                                    -1
-                                )
-                            , Attr.attribute "aria-checked"
-                                (if model.settings.language == val then
-                                    "true"
-
-                                 else
-                                    "false"
-                                )
-                            , Events.onClick (UpdateLanguage val)
-                            ]
-                            [ text lbl ]
+                                [ text lbl ]
+                        )
+                        [ ( "auto", t.languageAuto ), ( "en", t.languageEn ), ( "fi", t.languageFi ) ]
                     )
-                    [ ( "auto", t.languageAuto ), ( "en", t.languageEn ), ( "fi", t.languageFi ) ]
-                )
-            ]
-        , div [ Attr.class "field" ]
-            [ span [ Attr.class "field-label", Attr.id "setting-theme-label" ] [ text t.themeLabel ]
-            , div
-                [ Attr.class "theme-seg"
-                , Attr.attribute "role" "radiogroup"
-                , Attr.attribute "aria-labelledby" "setting-theme-label"
                 ]
-                (List.map
-                    (\( val, lbl ) ->
-                        button
-                            [ Attr.type_ "button"
-                            , Attr.classList
-                                [ ( "theme-seg-btn", True )
-                                , ( "active", model.settings.theme == val )
+            , div [ Attr.class "field" ]
+                [ div [ Attr.class "field-header" ]
+                    [ span [ Attr.class "field-label", Attr.id "setting-theme-label" ] [ text t.themeLabel ]
+                    , viewSettingHelpButton model "theme" t.themeLabel
+                    ]
+                , viewSettingHelpBox model "theme" t.helpTheme
+                , div
+                    [ Attr.class "theme-seg"
+                    , Attr.attribute "role" "radiogroup"
+                    , Attr.attribute "aria-labelledby" "setting-theme-label"
+                    ]
+                    (List.map
+                        (\( val, lbl ) ->
+                            button
+                                [ Attr.type_ "button"
+                                , Attr.classList
+                                    [ ( "theme-seg-btn", True )
+                                    , ( "active", model.settings.theme == val )
+                                    ]
+                                , Attr.attribute "role" "radio"
+                                , Attr.tabindex
+                                    (if model.settings.theme == val then
+                                        0
+
+                                     else
+                                        -1
+                                    )
+                                , Attr.attribute "aria-checked"
+                                    (if model.settings.theme == val then
+                                        "true"
+
+                                     else
+                                        "false"
+                                    )
+                                , Events.onClick (UpdateTheme val)
                                 ]
-                            , Attr.attribute "role" "radio"
-                            , Attr.tabindex
-                                (if model.settings.theme == val then
-                                    0
-
-                                 else
-                                    -1
-                                )
-                            , Attr.attribute "aria-checked"
-                                (if model.settings.theme == val then
-                                    "true"
-
-                                 else
-                                    "false"
-                                )
-                            , Events.onClick (UpdateTheme val)
-                            ]
-                            [ text lbl ]
+                                [ text lbl ]
+                        )
+                        [ ( "auto", t.themeAuto ), ( "light", t.themeLight ), ( "dark", t.themeDark ) ]
                     )
-                    [ ( "auto", t.themeAuto ), ( "light", t.themeLight ), ( "dark", t.themeDark ) ]
-                )
-            ]
-        , div [ Attr.class "field" ]
-            [ label [ Attr.for "setting-api-key" ] [ text t.apiKey ]
-            , input
-                [ Attr.id "setting-api-key"
-                , Attr.type_ "password"
-                , Attr.placeholder t.apiKeyPlaceholder
-                , Attr.value model.settings.apiKey
-                , Events.onInput UpdateApiKey
                 ]
-                []
+            ]
+        , div [ Attr.class "settings-advanced" ]
+            [ button
+                [ Attr.type_ "button"
+                , Attr.class "settings-advanced-toggle"
+                , Attr.attribute "aria-expanded"
+                    (if model.advancedSettingsOpen then
+                        "true"
+
+                     else
+                        "false"
+                    )
+                , Attr.attribute "aria-controls" "settings-advanced-body"
+                , Events.onClick ToggleAdvancedSettings
+                ]
+                [ span [] [ text t.settingsAdvanced ]
+                , span [ Attr.class "chevron-icon" ] [ Icons.chevronDown 15 ]
+                ]
+            , if model.advancedSettingsOpen then
+                div [ Attr.id "settings-advanced-body", Attr.class "settings-advanced-body" ]
+                    [ if hasAnyTool then
+                        div [ Attr.class "field" ]
+                            [ div [ Attr.class "field-header" ]
+                                [ label
+                                    [ Attr.class "toggle-pill"
+                                    , Attr.title t.allowAllToolsTooltip
+                                    ]
+                                    [ input
+                                        [ Attr.type_ "checkbox"
+                                        , Attr.checked (isAllowAllTools model)
+                                        , Events.onClick ToggleAllowAllTools
+                                        ]
+                                        []
+                                    , span [] [ text t.allowAllTools ]
+                                    ]
+                                , viewSettingHelpButton model "allowAllTools" t.allowAllTools
+                                ]
+                            , viewSettingHelpBox model "allowAllTools" t.helpAllowAllTools
+                            ]
+
+                      else
+                        text ""
+                    , if caps.webFetch then
+                        div [ Attr.class "field" ]
+                            [ div [ Attr.class "field-header" ]
+                                [ label [ Attr.class "toggle-pill" ]
+                                    [ input
+                                        [ Attr.type_ "checkbox"
+                                        , Attr.checked model.settings.confirmWebFetch
+                                        , Events.onClick ToggleConfirmWebFetch
+                                        ]
+                                        []
+                                    , span [] [ text t.confirmWebFetch ]
+                                    ]
+                                , viewSettingHelpButton model "confirmWebFetch" t.confirmWebFetch
+                                ]
+                            , viewSettingHelpBox model "confirmWebFetch" t.helpConfirmWebFetch
+                            ]
+
+                      else
+                        text ""
+                    , div [ Attr.class "field" ]
+                        [ div [ Attr.class "field-header" ]
+                            [ label
+                                [ Attr.class "toggle-pill"
+                                , Attr.title t.autoTrimContextTooltip
+                                ]
+                                [ input
+                                    [ Attr.type_ "checkbox"
+                                    , Attr.checked model.settings.autoTrimContext
+                                    , Events.onClick ToggleAutoTrimContext
+                                    ]
+                                    []
+                                , span [] [ text t.autoTrimContext ]
+                                ]
+                            , viewSettingHelpButton model "autoTrimContext" t.autoTrimContext
+                            ]
+                        , viewSettingHelpBox model "autoTrimContext" t.helpAutoTrimContext
+                        ]
+                    , div [ Attr.class "field" ]
+                        [ div [ Attr.class "field-row" ]
+                            [ div [ Attr.class "field" ]
+                                [ div [ Attr.class "field-header" ]
+                                    [ label [ Attr.for "setting-temperature" ] [ text t.temperature ]
+                                    , viewSettingHelpButton model "temperature" t.temperature
+                                    ]
+                                , input
+                                    [ Attr.id "setting-temperature"
+                                    , Attr.type_ "number"
+                                    , Attr.step "0.1"
+                                    , Attr.min "0"
+                                    , Attr.max "2"
+                                    , Attr.placeholder t.autoPlaceholder
+                                    , Attr.value model.settings.temperature
+                                    , Events.onInput UpdateTemperature
+                                    ]
+                                    []
+                                ]
+                            , div [ Attr.class "field" ]
+                                [ div [ Attr.class "field-header" ]
+                                    [ label [ Attr.for "setting-max-tokens" ] [ text t.maxTokens ]
+                                    , viewSettingHelpButton model "maxTokens" t.maxTokens
+                                    ]
+                                , input
+                                    [ Attr.id "setting-max-tokens"
+                                    , Attr.type_ "number"
+                                    , Attr.min "1"
+                                    , Attr.placeholder t.autoPlaceholder
+                                    , Attr.value model.settings.maxTokens
+                                    , Events.onInput UpdateMaxTokens
+                                    ]
+                                    []
+                                ]
+                            ]
+                        , viewSettingHelpBox model "temperature" t.helpTemperature
+                        , viewSettingHelpBox model "maxTokens" t.helpMaxTokens
+                        ]
+                    , if isApiKeyRequired model then
+                        div [ Attr.class "field" ]
+                            [ div [ Attr.class "field-header" ]
+                                [ label [ Attr.for "setting-api-key" ] [ text t.apiKey ]
+                                , viewSettingHelpButton model "apiKey" t.apiKey
+                                ]
+                            , viewSettingHelpBox model "apiKey" t.helpApiKey
+                            , input
+                                [ Attr.id "setting-api-key"
+                                , Attr.type_ "password"
+                                , Attr.placeholder t.apiKeyPlaceholder
+                                , Attr.value model.settings.apiKey
+                                , Events.onInput UpdateApiKey
+                                ]
+                                []
+                            ]
+
+                      else
+                        text ""
+                    ]
+
+              else
+                text ""
             ]
         ]
 
@@ -4883,11 +5051,15 @@ viewModelSettingField model =
                             (h.switchingTo |> Maybe.withDefault h.model)
             in
             div [ Attr.class "field" ]
-                [ if List.length availableModels > 1 then
-                    label [ Attr.for "setting-active-model" ] [ text t.activeChatModel ]
+                [ div [ Attr.class "field-header" ]
+                    [ if List.length availableModels > 1 then
+                        label [ Attr.for "setting-active-model" ] [ text t.activeChatModel ]
 
-                  else
-                    span [ Attr.class "field-label" ] [ text t.activeChatModel ]
+                      else
+                        span [ Attr.class "field-label" ] [ text t.activeChatModel ]
+                    , viewSettingHelpButton model "model" t.activeChatModel
+                    ]
+                , viewSettingHelpBox model "model" t.helpModel
                 , if List.length availableModels > 1 then
                     select
                         [ Attr.id "setting-active-model"
@@ -4951,13 +5123,21 @@ viewModelSettingField model =
 
         HealthLoading ->
             div [ Attr.class "field" ]
-                [ span [ Attr.class "field-label" ] [ text t.activeModel ]
+                [ div [ Attr.class "field-header" ]
+                    [ span [ Attr.class "field-label" ] [ text t.activeModel ]
+                    , viewSettingHelpButton model "model" t.activeModel
+                    ]
+                , viewSettingHelpBox model "model" t.helpModel
                 , span [ Attr.style "font-size" "12.5px", Attr.style "color" "var(--text-muted)" ] [ text t.connecting ]
                 ]
 
         HealthError _ ->
             div [ Attr.class "field" ]
-                [ span [ Attr.class "field-label" ] [ text t.activeModel ]
+                [ div [ Attr.class "field-header" ]
+                    [ span [ Attr.class "field-label" ] [ text t.activeModel ]
+                    , viewSettingHelpButton model "model" t.activeModel
+                    ]
+                , viewSettingHelpBox model "model" t.helpModel
                 , span [ Attr.style "font-size" "12.5px", Attr.style "color" "var(--danger)" ] [ text t.healthOffline ]
                 ]
 
@@ -6960,6 +7140,7 @@ healthDecoder =
         |> andMap (optionalField "audio" Decode.bool False)
         |> andMap (optionalField "asr" Decode.bool False)
         |> andMap (optionalField "asr_backend" Decode.string "none")
+        |> andMap (optionalField "api_key_required" Decode.bool False)
         |> andMap (optionalField "webui_title" Decode.string "RKLLM Chat")
 
 
@@ -7642,6 +7823,7 @@ attachedFilesSummary hasSandbox files =
 encodeStreamRequest :
     { model : String
     , promptCacheKey : String
+    , apiKey : String
     , settings : Settings
     , messages : List ChatMessage
     , tools : List Encode.Value
@@ -7790,7 +7972,7 @@ encodeStreamRequest req =
     Encode.object
         [ ( "model", Encode.string req.model )
         , ( "promptCacheKey", Encode.string req.promptCacheKey )
-        , ( "apiKey", Encode.string req.settings.apiKey )
+        , ( "apiKey", Encode.string req.apiKey )
         , ( "temperature", Maybe.map Encode.float maybeTemp |> Maybe.withDefault Encode.null )
         , ( "maxTokens", Encode.int maxToks )
         , ( "enableThinking", Encode.bool req.settings.enableThinking )

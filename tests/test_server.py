@@ -752,6 +752,7 @@ def test_models_health_and_auth():
         assert h["model"] == "Qwen/Qwen3.5-9B"
         assert h["chat_template"] == "chatml"
         assert h["max_context_len"] == 16384
+        assert h["api_key_required"] is True
 
         s1, _, _ = await asgi_request(app, "GET", "/v1/models")
         assert s1 == 401
@@ -1198,7 +1199,9 @@ def test_webui_static_serving(tmp_path):
     async def scenario(app):
         s_h, _, b_h = await asgi_request(app, "GET", "/health")
         assert s_h == 200
-        assert json.loads(b_h)["webui"] is True
+        h = json.loads(b_h)
+        assert h["webui"] is True
+        assert h["api_key_required"] is False
 
         for path, expected_ct, snippet in [
             ("/", "text/html", b"RKLLM PWA"),

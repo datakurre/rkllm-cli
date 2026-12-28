@@ -111,6 +111,19 @@ type alias Translations =
     , temperature : String
     , maxTokens : String
     , autoPlaceholder : String
+    , settingsBasic : String
+    , settingsAdvanced : String
+    , settingHelpAria : String -> String
+    , helpModel : String
+    , helpSystemPrompt : String
+    , helpLanguage : String
+    , helpTheme : String
+    , helpAllowAllTools : String
+    , helpConfirmWebFetch : String
+    , helpAutoTrimContext : String
+    , helpTemperature : String
+    , helpMaxTokens : String
+    , helpApiKey : String
     , themeLabel : String
     , themeAuto : String
     , themeLight : String

@@ -3542,6 +3542,7 @@ def create_app(
             "prompt_cache": cache_summary,
             "webui": webui_root is not None,
             "webui_title": ((engine.config.webui_title or "").strip() or "RKLLM Chat"),
+            "api_key_required": bool(engine.config.api_key),
             "offline": engine.config.offline,
             "web_fetch": engine.config.enable_web_fetch,
             "pdf_extract": engine.config.enable_pdf_extract,
