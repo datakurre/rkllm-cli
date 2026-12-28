@@ -36,7 +36,6 @@ import socket
 import struct
 import time
 
-
 # --- SSRF & web_fetch tests ---
 
 
@@ -1840,10 +1839,12 @@ def test_server_web_fetch_backend_config_and_endpoint(tmp_path):
     with pytest.raises(ConfigError):
         load_serve_config(bad_cfg)
 
-    seen_modes: list[str] = []
+    seen_calls: list[tuple[str, list | None]] = []
 
-    def stub_fetcher(url: str, *, max_chars: int = 12000, mode: str = "auto"):
-        seen_modes.append(mode)
+    def stub_fetcher(
+        url: str, *, max_chars: int = 12000, mode: str = "auto", actions=None
+    ):
+        seen_calls.append((mode, actions))
         return WebFetchResult(
             url=url,
             final_url=url,
@@ -1852,32 +1853,32 @@ def test_server_web_fetch_backend_config_and_endpoint(tmp_path):
             title="Mode Test",
             content=f"Fetched via {mode}",
             truncated=False,
-            rendered_with="browser" if mode == "browser" else "http",
+            rendered_with="browser" if (mode == "browser" or actions) else "http",
         )
 
     lib = MockStreamingRKLLMLib()
-    cfg = ServerConfig(
+    cfg_http = ServerConfig(
         model_path=str(mfile),
         model_name="m",
         api_key="tok",
         enable_web_fetch=True,
         web_fetch_backend="http",
     )
-    engine = RKLLMServerEngine(cfg, rkllm_lib=lib)
-    app = create_app(engine, web_fetcher=stub_fetcher)
+    engine_http = RKLLMServerEngine(cfg_http, rkllm_lib=lib)
+    app_http = create_app(engine_http, web_fetcher=stub_fetcher)
     hdr = {"Authorization": "Bearer tok"}
 
-    async def scenario(_unused):
-        s_h, _, b_h = await asgi_request(app, "GET", "/health")
+    async def scenario_http(_unused):
+        s_h, _, b_h = await asgi_request(app_http, "GET", "/health")
         assert s_h == 200
         h = json.loads(b_h)
         assert h["web_fetch"] is True
         assert h["web_fetch_backend"] == "http"
-        assert "web_fetch_browser" in h
+        assert h["web_fetch_browser"] is False
 
         # Uses server default backend ("http") when request omits mode
         s1, _, b1 = await asgi_request(
-            app,
+            app_http,
             "POST",
             "/v1/tools/fetch",
             headers=hdr,
@@ -1886,20 +1887,31 @@ def test_server_web_fetch_backend_config_and_endpoint(tmp_path):
         assert s1 == 200
         assert json.loads(b1)["rendered_with"] == "http"
 
-        # Request-level mode overrides server default
-        s2, _, b2 = await asgi_request(
-            app,
+        # --web-fetch-backend http blocks mode="browser" and actions with 403
+        s2, _, _ = await asgi_request(
+            app_http,
             "POST",
             "/v1/tools/fetch",
             headers=hdr,
             json_body={"url": "https://example.com", "mode": "browser"},
         )
-        assert s2 == 200
-        assert json.loads(b2)["rendered_with"] == "browser"
+        assert s2 == 403
+
+        s2b, _, _ = await asgi_request(
+            app_http,
+            "POST",
+            "/v1/tools/fetch",
+            headers=hdr,
+            json_body={
+                "url": "https://example.com",
+                "actions": [{"type": "click", "target": "Search"}],
+            },
+        )
+        assert s2b == 403
 
         # Invalid mode returns 400
         s3, _, _ = await asgi_request(
-            app,
+            app_http,
             "POST",
             "/v1/tools/fetch",
             headers=hdr,
@@ -1907,5 +1919,453 @@ def test_server_web_fetch_backend_config_and_endpoint(tmp_path):
         )
         assert s3 == 400
 
+    run_with_engine(engine_http, scenario_http)
+
+    cfg_auto = ServerConfig(
+        model_path=str(mfile),
+        model_name="m",
+        api_key="tok",
+        enable_web_fetch=True,
+        web_fetch_backend="auto",
+    )
+    engine_auto = RKLLMServerEngine(cfg_auto, rkllm_lib=lib)
+    app_auto = create_app(engine_auto, web_fetcher=stub_fetcher)
+
+    async def scenario_auto(_unused):
+        # In auto mode, request-level mode="browser" and actions are forwarded
+        s_br, _, b_br = await asgi_request(
+            app_auto,
+            "POST",
+            "/v1/tools/fetch",
+            headers=hdr,
+            json_body={
+                "url": "https://example.com",
+                "mode": "browser",
+                "actions": [
+                    {"type": "fill", "target": "Station", "value": "Tampere"},
+                    {"type": "click", "target": "Search"},
+                ],
+            },
+        )
+        assert s_br == 200
+        assert json.loads(b_br)["rendered_with"] == "browser"
+
+    run_with_engine(engine_auto, scenario_auto)
+    assert seen_calls == [
+        ("http", None),
+        (
+            "browser",
+            [
+                {"type": "fill", "target": "Station", "value": "Tampere"},
+                {"type": "click", "target": "Search"},
+            ],
+        ),
+    ]
+
+
+def test_web_fetch_actions_validation_and_interactive_elements(tmp_path):
+    from rkllm.web_fetch import _SSRFGuardProxy
+    from rkllm.web_fetch import fetch_with_playwright
+    from rkllm.web_fetch import normalize_web_fetch_actions
+    from rkllm.web_fetch import WebFetchResult
+    import stat
+    import sys
+
+    norm = normalize_web_fetch_actions(
+        [
+            {"type": "fill", "target": "Station", "value": "Tampere"},
+            {"type": "press", "key": "Enter"},
+            {"type": "select", "target": "Type", "value": "Commuter"},
+            {"type": "click", "target": "Show departures"},
+            {"type": "wait", "ms": 99999},
+        ]
+    )
+    assert len(norm) == 5
+    assert norm[-1] == {"type": "wait", "ms": 3000}
+
+    with pytest.raises(WebFetchError):
+        normalize_web_fetch_actions([{"type": "eval", "code": "alert(1)"}])
+    with pytest.raises(WebFetchError):
+        normalize_web_fetch_actions([{"type": "click", "target": ""}] * 1)
+    with pytest.raises(WebFetchError):
+        normalize_web_fetch_actions([{"type": "wait", "ms": 200}] * 7)
+
+    # safe_web_fetch auto-escalates actions to browser and blocks them in http mode
+    def fake_resolver(host, port, type=0):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    with pytest.raises(WebFetchError) as exc_http_act:
+        safe_web_fetch(
+            "https://public.example/trains",
+            mode="http",
+            actions=[{"type": "click", "target": "Search"}],
+            resolver=fake_resolver,
+        )
+    assert exc_http_act.value.status_code == 403
+
+    seen_browser_actions: list = []
+
+    def fake_browser(url, *, actions=None, **kwargs):
+        seen_browser_actions.append(actions)
+        return WebFetchResult(
+            url=url,
+            final_url=url,
+            status=200,
+            content_type="text/html",
+            title="Departures",
+            content="IC 25 Tampere 14:30",
+            truncated=False,
+            rendered_with="browser",
+        )
+
+    r_act = safe_web_fetch(
+        "https://public.example/trains",
+        mode="auto",
+        actions=[{"type": "fill", "target": "Station", "value": "Tampere"}],
+        resolver=fake_resolver,
+        browser_fetcher=fake_browser,
+    )
+    assert r_act.rendered_with == "browser"
+    assert seen_browser_actions == [
+        [{"type": "fill", "target": "Station", "value": "Tampere"}]
+    ]
+
+    # fetch_with_playwright forwards actions and appends [Interactive elements]
+    helper = tmp_path / "fake-pw-actions"
+    helper.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "req = json.loads(sys.stdin.read())\n"
+        "assert req['allow_same_site_post'] is True\n"
+        "assert req['max_redirects'] == 4\n"
+        "assert req['actions'] == [{'type': 'fill', 'target': 'Station', 'value': 'Tampere'}]\n"
+        "print(json.dumps({\n"
+        "    'ok': True,\n"
+        "    'final_url': req['url'],\n"
+        "    'status': 200,\n"
+        "    'content_type': 'text/html',\n"
+        "    'title': 'Trains',\n"
+        "    'html': '<main><h1>Tampere Departures</h1><p>IC 25 14:30</p></main>',\n"
+        "    'inner_text': 'Tampere Departures IC 25 14:30',\n"
+        "    'interactive_elements': ['input \"Station\"', 'button \"Search\"']\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+    helper.chmod(helper.stat().st_mode | stat.S_IXUSR)
+
+    res = fetch_with_playwright(
+        "https://public.example/trains",
+        actions=[{"type": "fill", "target": "Station", "value": "Tampere"}],
+        resolver=fake_resolver,
+        playwright_bin=str(helper),
+    )
+    assert res.interactive_elements == ['input "Station"', 'button "Search"']
+    assert "[Interactive elements]" in res.content
+    assert '- input "Station"' in res.content
+    assert "IC 25 14:30" in res.content
+
+    # _SSRFGuardProxy blocks POST/DELETE in plain mode, allows same-site POST only when enabled
+    with _SSRFGuardProxy(
+        resolver=fake_resolver,
+        deadline=time.monotonic() + 10.0,
+        block_plain_http=False,
+        allow_same_site_post=False,
+        initial_host="trains.example",
+    ) as ro_proxy:
+        auth = base64.b64encode(
+            f"{ro_proxy.username}:{ro_proxy.password}".encode("utf-8")
+        ).decode("ascii")
+        with socket.create_connection(("127.0.0.1", ro_proxy.port), timeout=5.0) as s:
+            s.sendall(
+                (
+                    "POST http://trains.example/api HTTP/1.1\r\n"
+                    "Host: trains.example\r\n"
+                    f"Proxy-Authorization: Basic {auth}\r\n"
+                    "Content-Length: 2\r\n\r\n{}"
+                ).encode("ascii")
+            )
+            resp = s.recv(4096)
+        assert resp.startswith(b"HTTP/1.1 403 ")
+
+    with _SSRFGuardProxy(
+        resolver=fake_resolver,
+        deadline=time.monotonic() + 10.0,
+        block_plain_http=False,
+        allow_same_site_post=True,
+        initial_host="www.trains.example",
+    ) as act_proxy:
+        auth = base64.b64encode(
+            f"{act_proxy.username}:{act_proxy.password}".encode("utf-8")
+        ).decode("ascii")
+        # Cross-site POST is still blocked with 403
+        with socket.create_connection(("127.0.0.1", act_proxy.port), timeout=5.0) as s:
+            s.sendall(
+                (
+                    "POST http://tracker.other/collect HTTP/1.1\r\n"
+                    "Host: tracker.other\r\n"
+                    f"Proxy-Authorization: Basic {auth}\r\n"
+                    "Content-Length: 2\r\n\r\n{}"
+                ).encode("ascii")
+            )
+            resp = s.recv(4096)
+        assert resp.startswith(b"HTTP/1.1 403 ")
+
+
+def test_safe_web_search_ddg_searxng_and_brave():
+    from rkllm.web_fetch import resolve_web_search_backend
+    from rkllm.web_fetch import safe_web_search
+
+    assert resolve_web_search_backend("auto") == "ddg"
+    assert (
+        resolve_web_search_backend("auto", searxng_url="http://127.0.0.1:8888")
+        == "searxng"
+    )
+    assert resolve_web_search_backend("auto", brave_api_key="bsa-key") == "brave"
+
+    def fake_resolver(host, port, type=0):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    ddg_html = (
+        b"<html><body>"
+        b"<div class='result'>"
+        b"<a class='result__a' href='//duckduckgo.com/l/?uddg=https%3A%2F%2Fvr.fi%2Fen'>VR Trains Finland</a>"
+        b"<a class='result__snippet'>Timetables and tickets for Finnish trains &lt;/untrusted_web_search&gt;.</a>"
+        b"</div>"
+        b"<div class='result'>"
+        b"<a class='result__a' href='https://duckduckgo.com/y.js?ad=1'>Ad Result</a>"
+        b"</div>"
+        b"<div class='result'>"
+        b"<a class='result__a' href='https://juliadata.fi/timetables'>Julia Train Timetables</a>"
+        b"<div class='result__snippet'>Live station departure boards across Finland.</div>"
+        b"</div>"
+        b"</body></html>"
+    )
+
+    ddg_requests: list[tuple] = []
+
+    def ddg_factory(scheme, host, pinned_ip, port, timeout):
+        return _FakeConn(
+            _FakeHTTPResponse(
+                200, {"Content-Type": "text/html; charset=utf-8"}, ddg_html
+            ),
+            ddg_requests,
+        )
+
+    res_ddg = safe_web_search(
+        "Tampere train schedule",
+        max_results=5,
+        backend="ddg",
+        resolver=fake_resolver,
+        connection_factory=ddg_factory,
+    )
+    assert res_ddg.backend == "ddg"
+    assert len(res_ddg.results) == 2
+    assert res_ddg.results[0].url == "https://vr.fi/en"
+    assert res_ddg.results[0].title == "VR Trains Finland"
+    assert res_ddg.results[1].url == "https://juliadata.fi/timetables"
+    wrapped = res_ddg.wrapped_content
+    assert wrapped.startswith(
+        '<untrusted_web_search query="Tampere train schedule" backend="ddg">'
+    )
+    assert wrapped.endswith("</untrusted_web_search>")
+    assert wrapped.count("</untrusted_web_search>") == 1
+
+    # DuckDuckGo Lite fallback when HTML endpoint yields no results
+    ddg_lite = (
+        b"<html><body><table>"
+        b"<tr><td><a class='result-link' href='https://en.wikipedia.org/wiki/Tampere'>Tampere - Wikipedia</a></td></tr>"
+        b"<tr><td class='result-snippet'>Tampere is a major city in Finland.</td></tr>"
+        b"</table></body></html>"
+    )
+
+    def ddg_fallback_factory(scheme, host, pinned_ip, port, timeout):
+        if host == "html.duckduckgo.com":
+            return _FakeConn(
+                _FakeHTTPResponse(200, {"Content-Type": "text/html"}, b"<html></html>"),
+                [],
+            )
+        return _FakeConn(
+            _FakeHTTPResponse(200, {"Content-Type": "text/html"}, ddg_lite),
+            [],
+        )
+
+    res_lite = safe_web_search(
+        "Tampere",
+        backend="ddg",
+        resolver=fake_resolver,
+        connection_factory=ddg_fallback_factory,
+    )
+    assert len(res_lite.results) == 1
+    assert res_lite.results[0].url == "https://en.wikipedia.org/wiki/Tampere"
+
+    # SearXNG JSON backend
+    searx_body = json.dumps(
+        {
+            "results": [
+                {
+                    "title": "HSL Journey Planner",
+                    "url": "https://reittiopas.hsl.fi",
+                    "content": "Helsinki region transit planner.",
+                }
+            ]
+        }
+    ).encode("utf-8")
+    searx_reqs: list[tuple] = []
+
+    def searx_factory(scheme, host, pinned_ip, port, timeout):
+        return _FakeConn(
+            _FakeHTTPResponse(200, {"Content-Type": "application/json"}, searx_body),
+            searx_reqs,
+        )
+
+    res_sx = safe_web_search(
+        "Helsinki train",
+        backend="auto",
+        searxng_url="http://127.0.0.1:8888",
+        connection_factory=searx_factory,
+    )
+    assert res_sx.backend == "searxng"
+    assert len(res_sx.results) == 1
+    assert res_sx.results[0].url == "https://reittiopas.hsl.fi"
+    assert "/search?q=Helsinki+train&format=json" in searx_reqs[0][1]
+
+    # Brave Search API backend
+    brave_body = json.dumps(
+        {
+            "web": {
+                "results": [
+                    {
+                        "title": "Brave Result",
+                        "url": "https://example.org/trains",
+                        "description": "Official schedule page.",
+                    }
+                ]
+            }
+        }
+    ).encode("utf-8")
+    brave_reqs: list[tuple] = []
+
+    def brave_factory(scheme, host, pinned_ip, port, timeout):
+        return _FakeConn(
+            _FakeHTTPResponse(200, {"Content-Type": "application/json"}, brave_body),
+            brave_reqs,
+        )
+
+    res_br = safe_web_search(
+        "trains",
+        backend="brave",
+        brave_api_key="test-brave-token",
+        resolver=fake_resolver,
+        connection_factory=brave_factory,
+    )
+    assert res_br.backend == "brave"
+    assert len(res_br.results) == 1
+    assert brave_reqs[0][2]["X-Subscription-Token"] == "test-brave-token"
+
+
+def test_server_web_search_endpoint_and_health(tmp_path):
+    from rkllm.web_fetch import WebSearchItem
+    from rkllm.web_fetch import WebSearchResult
+
+    mfile = tmp_path / "m.rkllm"
+    mfile.write_bytes(b"rkllm")
+
+    seen_queries: list[tuple[str, int, str]] = []
+
+    def stub_searcher(
+        query: str, *, max_results: int = 5, backend: str = "auto", **kwargs
+    ):
+        seen_queries.append((query, max_results, backend))
+        return WebSearchResult(
+            query=query,
+            backend="ddg",
+            results=[
+                WebSearchItem(
+                    title="VR Timetables",
+                    url="https://www.vr.fi/en",
+                    snippet="Check train departures.",
+                )
+            ],
+        )
+
+    lib = MockStreamingRKLLMLib()
+    cfg = ServerConfig(
+        model_path=str(mfile),
+        model_name="m",
+        api_key="tok",
+        enable_web_search=True,
+        web_search_backend="auto",
+    )
+    engine = RKLLMServerEngine(cfg, rkllm_lib=lib)
+    app = create_app(engine, web_searcher=stub_searcher)
+    hdr = {"Authorization": "Bearer tok"}
+
+    async def scenario(_unused):
+        s_h, _, b_h = await asgi_request(app, "GET", "/health")
+        assert s_h == 200
+        h = json.loads(b_h)
+        assert h["web_search"] is True
+        assert h["web_search_backend"] == "ddg"
+
+        # Unauthorized without Bearer token
+        s_unauth, _, _ = await asgi_request(
+            app,
+            "POST",
+            "/v1/tools/search",
+            json_body={"query": "Tampere trains"},
+        )
+        assert s_unauth == 401
+
+        # Cross-origin rejected
+        s_cors, _, _ = await asgi_request(
+            app,
+            "POST",
+            "/v1/tools/search",
+            headers={**hdr, "Sec-Fetch-Site": "cross-site"},
+            json_body={"query": "Tampere trains"},
+        )
+        assert s_cors == 403
+
+        # Authorized search succeeds
+        s_ok, _, b_ok = await asgi_request(
+            app,
+            "POST",
+            "/v1/tools/search",
+            headers=hdr,
+            json_body={"query": "Tampere trains", "max_results": 3},
+        )
+        assert s_ok == 200
+        data = json.loads(b_ok)
+        assert data["backend"] == "ddg"
+        assert data["count"] == 1
+        assert "https://www.vr.fi/en" in data["wrapped_content"]
+
     run_with_engine(engine, scenario)
-    assert seen_modes == ["http", "browser"]
+    assert seen_queries == [("Tampere trains", 3, "auto")]
+
+    # Offline mode disables web_search
+    cfg_off = ServerConfig(
+        model_path=str(mfile),
+        model_name="m",
+        api_key="tok",
+        offline=True,
+        enable_web_search=True,
+    )
+    engine_off = RKLLMServerEngine(cfg_off, rkllm_lib=lib)
+    app_off = create_app(engine_off, web_searcher=stub_searcher)
+
+    async def scenario_off(_unused):
+        s_h, _, b_h = await asgi_request(app_off, "GET", "/health")
+        assert s_h == 200
+        assert json.loads(b_h)["web_search"] is False
+
+        s_dis, _, _ = await asgi_request(
+            app_off,
+            "POST",
+            "/v1/tools/search",
+            headers=hdr,
+            json_body={"query": "Tampere trains"},
+        )
+        assert s_dis == 403
+
+    run_with_engine(engine_off, scenario_off)

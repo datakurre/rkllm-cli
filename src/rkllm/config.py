@@ -4,6 +4,7 @@ from pathlib import Path
 from rkllm.chat import is_qwen3_5_model
 from rkllm.chat import resolve_chat_template
 from rkllm.web_fetch import ALLOWED_WEB_FETCH_BACKENDS
+from rkllm.web_fetch import ALLOWED_WEB_SEARCH_BACKENDS
 from typing import Any
 import json
 import os
@@ -197,6 +198,10 @@ class ServeFileConfig:
     webui_title: str | None = None
     web_fetch: bool | None = None
     web_fetch_backend: str | None = None
+    web_search: bool | None = None
+    web_search_backend: str | None = None
+    web_search_searxng_url: str | None = None
+    web_search_brave_api_key: str | None = None
     pdf_extract: bool | None = None
     pyodide_cache: bool | None = None
     pyodide_cache_dir: str | None = None
@@ -461,6 +466,29 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
                 f"expected one of: {', '.join(ALLOWED_WEB_FETCH_BACKENDS)}."
             )
 
+    raw_web_search_backend = server_sec.get("web_search_backend")
+    eff_web_search_backend: str | None = None
+    if raw_web_search_backend is not None and str(raw_web_search_backend).strip():
+        eff_web_search_backend = str(raw_web_search_backend).strip().lower()
+        if eff_web_search_backend not in ALLOWED_WEB_SEARCH_BACKENDS:
+            raise ConfigError(
+                f"Invalid server.web_search_backend '{raw_web_search_backend}'; "
+                f"expected one of: {', '.join(ALLOWED_WEB_SEARCH_BACKENDS)}."
+            )
+
+    raw_searxng_url = server_sec.get("web_search_searxng_url")
+    eff_searxng_url = (
+        str(raw_searxng_url).strip()
+        if raw_searxng_url is not None and str(raw_searxng_url).strip()
+        else None
+    )
+    raw_brave_key = server_sec.get("web_search_brave_api_key")
+    eff_brave_key = (
+        str(raw_brave_key).strip()
+        if raw_brave_key is not None and str(raw_brave_key).strip()
+        else None
+    )
+
     return ServeFileConfig(
         config_path=cfg_path,
         models=models,
@@ -478,6 +506,12 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
         ),
         web_fetch=bool(server_sec["web_fetch"]) if "web_fetch" in server_sec else None,
         web_fetch_backend=eff_web_fetch_backend,
+        web_search=(
+            bool(server_sec["web_search"]) if "web_search" in server_sec else None
+        ),
+        web_search_backend=eff_web_search_backend,
+        web_search_searxng_url=eff_searxng_url,
+        web_search_brave_api_key=eff_brave_key,
         pdf_extract=(
             bool(server_sec["pdf_extract"]) if "pdf_extract" in server_sec else None
         ),

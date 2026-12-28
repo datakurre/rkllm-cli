@@ -397,6 +397,45 @@ def test_serve_cli_has_config_option():
     assert "--thinking-presence-penalty" in res.output
     assert "--thinking-temperature" in res.output
     assert "--webui-title" in res.output
+    assert "--web-search" in res.output
+    assert "--web-search-backend" in res.output
+    assert "--web-search-searxng-url" in res.output
+
+
+def test_serve_config_web_search_options(tmp_path):
+    cfg_file = tmp_path / "rkllm.toml"
+    cfg_file.write_text(
+        """
+[server]
+web_search = true
+web_search_backend = "searxng"
+web_search_searxng_url = "http://127.0.0.1:8888"
+web_search_brave_api_key = "brave-tok"
+
+[models.demo]
+model = "./demo.rkllm"
+""",
+        encoding="utf-8",
+    )
+    cfg = load_serve_config(cfg_file)
+    assert cfg.web_search is True
+    assert cfg.web_search_backend == "searxng"
+    assert cfg.web_search_searxng_url == "http://127.0.0.1:8888"
+    assert cfg.web_search_brave_api_key == "brave-tok"
+
+    bad_cfg = tmp_path / "bad-search.toml"
+    bad_cfg.write_text(
+        """
+[server]
+web_search_backend = "invalid"
+
+[models.demo]
+model = "./demo.rkllm"
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError):
+        load_serve_config(bad_cfg)
 
 
 def test_serve_config_webui_title(tmp_path):

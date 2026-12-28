@@ -9,7 +9,6 @@ import os
 import sys
 import typer
 
-
 cli = typer.Typer(help="RKLLM Runtime v2.0.0 CLI")
 
 
@@ -650,6 +649,34 @@ def serve(
             help="web_fetch backend mode: auto (fast HTTP + headless Chromium fallback), http, or browser.",
         ),
     ] = "auto",
+    web_search: Annotated[
+        bool,
+        typer.Option(
+            "--web-search/--no-web-search",
+            help="Enable POST /v1/tools/search endpoint for WebUI web_search tool.",
+        ),
+    ] = True,
+    web_search_backend: Annotated[
+        str,
+        typer.Option(
+            envvar="RKLLM_WEB_SEARCH_BACKEND",
+            help="web_search backend: auto (searxng/brave if configured, else ddg), ddg, searxng, or brave.",
+        ),
+    ] = "auto",
+    web_search_searxng_url: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_WEB_SEARCH_SEARXNG_URL",
+            help="Optional operator-configured SearXNG base URL (e.g. http://127.0.0.1:8888) for web_search.",
+        ),
+    ] = None,
+    web_search_brave_api_key: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_BRAVE_API_KEY",
+            help="Optional Brave Search API subscription key for web_search.",
+        ),
+    ] = None,
     pdf_extract: Annotated[
         bool,
         typer.Option(
@@ -970,11 +997,41 @@ def serve(
             if (_from_cli("web_fetch_backend") or file_cfg.web_fetch_backend is None)
             else file_cfg.web_fetch_backend
         )
+        eff_web_search = (
+            web_search
+            if (_from_cli("web_search") or file_cfg.web_search is None)
+            else file_cfg.web_search
+        )
+        eff_web_search_backend = (
+            web_search_backend
+            if (_from_cli("web_search_backend") or file_cfg.web_search_backend is None)
+            else file_cfg.web_search_backend
+        )
+        eff_web_search_searxng_url = (
+            web_search_searxng_url
+            if (
+                _from_cli("web_search_searxng_url")
+                or file_cfg.web_search_searxng_url is None
+            )
+            else file_cfg.web_search_searxng_url
+        )
+        eff_web_search_brave_api_key = (
+            web_search_brave_api_key
+            if (
+                _from_cli("web_search_brave_api_key")
+                or file_cfg.web_search_brave_api_key is None
+            )
+            else file_cfg.web_search_brave_api_key
+        )
         from rkllm.web_fetch import normalize_web_fetch_backend
+        from rkllm.web_fetch import normalize_web_search_backend
         from rkllm.web_fetch import WebFetchError
 
         try:
             eff_web_fetch_backend = normalize_web_fetch_backend(eff_web_fetch_backend)
+            eff_web_search_backend = normalize_web_search_backend(
+                eff_web_search_backend
+            )
         except WebFetchError as exc:
             raise typer.BadParameter(exc.message) from exc
         eff_pdf_extract = (
@@ -1131,6 +1188,7 @@ def serve(
         if eff_offline:
             enable_hf_offline_env()
             eff_web_fetch = False
+            eff_web_search = False
         eff_tls_cert = (
             tls_cert
             if (_from_cli("tls_cert") or file_cfg.tls_cert is None)
@@ -1227,6 +1285,10 @@ def serve(
             webui_title=eff_webui_title,
             enable_web_fetch=eff_web_fetch,
             web_fetch_backend=eff_web_fetch_backend,
+            enable_web_search=eff_web_search,
+            web_search_backend=eff_web_search_backend,
+            web_search_searxng_url=eff_web_search_searxng_url,
+            web_search_brave_api_key=eff_web_search_brave_api_key,
             enable_pdf_extract=eff_pdf_extract,
             enable_pyodide_cache=eff_pyodide_cache,
             pyodide_cache_dir=eff_pyodide_cache_dir,
@@ -1260,10 +1322,12 @@ def serve(
         enable_hf_offline_env()
 
     from rkllm.web_fetch import normalize_web_fetch_backend
+    from rkllm.web_fetch import normalize_web_search_backend
     from rkllm.web_fetch import WebFetchError
 
     try:
         eff_cli_web_fetch_backend = normalize_web_fetch_backend(web_fetch_backend)
+        eff_cli_web_search_backend = normalize_web_search_backend(web_search_backend)
     except WebFetchError as exc:
         raise typer.BadParameter(exc.message) from exc
 
@@ -1337,6 +1401,10 @@ def serve(
             webui_title=webui_title,
             enable_web_fetch=False if offline else web_fetch,
             web_fetch_backend=eff_cli_web_fetch_backend,
+            enable_web_search=False if offline else web_search,
+            web_search_backend=eff_cli_web_search_backend,
+            web_search_searxng_url=web_search_searxng_url,
+            web_search_brave_api_key=web_search_brave_api_key,
             enable_pdf_extract=pdf_extract,
             enable_pyodide_cache=pyodide_cache,
             pyodide_cache_dir=pyodide_cache_dir,
@@ -1445,6 +1513,10 @@ def serve(
         webui_title=webui_title,
         enable_web_fetch=False if offline else web_fetch,
         web_fetch_backend=eff_cli_web_fetch_backend,
+        enable_web_search=False if offline else web_search,
+        web_search_backend=eff_cli_web_search_backend,
+        web_search_searxng_url=web_search_searxng_url,
+        web_search_brave_api_key=web_search_brave_api_key,
         enable_pdf_extract=pdf_extract,
         enable_pyodide_cache=pyodide_cache,
         pyodide_cache_dir=pyodide_cache_dir,
@@ -1882,14 +1954,6 @@ def cache_save(
 
     if offline:
         enable_hf_offline_env()
-
-    from rkllm.web_fetch import normalize_web_fetch_backend
-    from rkllm.web_fetch import WebFetchError
-
-    try:
-        eff_cli_web_fetch_backend = normalize_web_fetch_backend(web_fetch_backend)
-    except WebFetchError as exc:
-        raise typer.BadParameter(exc.message) from exc
 
     raw_prompt = prompt
     if prompt_file:

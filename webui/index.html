@@ -1758,8 +1758,36 @@
       font-weight: 600;
     }
 
+    .approval-mode-badge {
+      display: inline-flex;
+      align-items: center;
+      margin-left: auto;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: rgba(251, 191, 36, 0.16);
+      border: 1px solid rgba(251, 191, 36, 0.4);
+      color: var(--warn);
+    }
+
+    .approval-steps {
+      margin: 0;
+      padding: 6px 10px 6px 26px;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
     .approval-actions {
       display: flex;
+      flex-wrap: wrap;
       gap: 8px;
       justify-content: flex-end;
     }
@@ -4672,7 +4700,8 @@
             (h.checkpoint ? " · checkpoint" : "")
           );
           const caps = [];
-          if (h.webFetch) caps.push("web_fetch");
+          if (h.webFetch) caps.push(h.webFetchBrowser ? "web_fetch(browser)" : "web_fetch");
+          if (h.webSearch) caps.push("web_search(" + (h.webSearchBackend || "ddg") + ")");
           if (h.quickjs) caps.push("quickjs");
           if (h.pyodide) caps.push("pyodide");
           if (h.docs) caps.push("docs");
@@ -5227,7 +5256,17 @@
       // --- Tool execution port ---
       if (app.ports.executeTool) {
         app.ports.executeTool.subscribe(async (req) => {
-          const { callId, name, arguments: rawArgs, apiKey, files, availableTools, maxOutputChars } = req;
+          const {
+            callId,
+            name,
+            arguments: rawArgs,
+            apiKey,
+            files,
+            availableTools,
+            maxOutputChars,
+            webFetchMode,
+            promptLanguage
+          } = req;
           const outLimit = (typeof maxOutputChars === "number" && maxOutputChars >= 500) ? Math.floor(maxOutputChars) : 12000;
           const sandboxMaxChars = outLimit >= 12000 ? 24 * 1024 : outLimit;
           if (typeof apiKey === "string") {
@@ -5244,21 +5283,31 @@
             callId,
             name,
             filesCount: files ? Object.keys(files).length : 0,
-            url: name === "web_fetch" ? (parsedArgs.url || "") : undefined
+            url: name === "web_fetch" ? (parsedArgs.url || "") : undefined,
+            query: name === "web_search" ? (parsedArgs.query || "") : undefined
           });
-          const sendToolResult = (ok, output, images, filesOut) => {
+          const sendToolResult = (ok, output, images, filesOut, renderedWith) => {
             const safeImages = sanitizeToolImages(images);
             const safeFiles = sanitizeGeneratedFiles(filesOut);
+            const backendTag = typeof renderedWith === "string" ? renderedWith : "";
             log("tool done", {
               callId,
               name,
               ok,
+              renderedWith: backendTag || undefined,
               ms: Math.round(performance.now() - t0),
               outputChars: output ? output.length : 0,
               images: safeImages.length,
               files: safeFiles.length
             });
-            app.ports.onToolResult.send({ callId, ok, output, images: safeImages, files: safeFiles });
+            app.ports.onToolResult.send({
+              callId,
+              ok,
+              output,
+              images: safeImages,
+              files: safeFiles,
+              renderedWith: backendTag
+            });
           };
           const coerceCode = (val) => {
             if (typeof val === "string") return val;
@@ -5267,8 +5316,60 @@
           };
 
           try {
+            if (name === "web_search") {
+              const query = typeof parsedArgs.query === "string" ? parsedArgs.query : String(parsedArgs.query || "");
+              const maxResults = Math.min(Math.max(1, Number(parsedArgs.max_results) || 5), 10);
+              const searchBody = { query, max_results: maxResults };
+              const reqLang = typeof parsedArgs.language === "string" && parsedArgs.language.trim()
+                ? parsedArgs.language.trim()
+                : (typeof promptLanguage === "string" && promptLanguage !== "auto" ? promptLanguage : "");
+              if (reqLang) searchBody.language = reqLang;
+              const fetchCtrl = new AbortController();
+              activeToolFetchController = fetchCtrl;
+              let resp;
+              try {
+                resp = await fetchWithHarnessAuth(
+                  "/v1/tools/search",
+                  {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    signal: fetchCtrl.signal,
+                    body: JSON.stringify(searchBody)
+                  },
+                  apiKey
+                );
+              } finally {
+                if (activeToolFetchController === fetchCtrl) {
+                  activeToolFetchController = null;
+                }
+              }
+              const data = await resp.json().catch(() => ({}));
+              if (!resp.ok) {
+                const errMsg = (data && data.error && data.error.message) || ("HTTP " + resp.status);
+                warn("web_search rejected/failed", { status: resp.status, errMsg });
+                sendToolResult(false, "web_search error: " + errMsg, [], [], "");
+                return;
+              }
+              sendToolResult(true, data.wrapped_content || "(no results)", [], [], data.backend || "");
+              return;
+            }
+
             if (name === "web_fetch") {
               const url = typeof parsedArgs.url === "string" ? parsedArgs.url : String(parsedArgs.url || "");
+              const reqBody = {
+                url,
+                max_chars: Math.min(Math.max(500, Number(parsedArgs.max_chars) || outLimit), outLimit)
+              };
+              const argMode = typeof parsedArgs.mode === "string" ? parsedArgs.mode.trim().toLowerCase() : "";
+              const uiMode = typeof webFetchMode === "string" ? webFetchMode.trim().toLowerCase() : "auto";
+              if (uiMode === "http" || uiMode === "browser") {
+                reqBody.mode = uiMode;
+              } else if (argMode === "auto" || argMode === "http" || argMode === "browser") {
+                reqBody.mode = argMode;
+              }
+              if (Array.isArray(parsedArgs.actions) && parsedArgs.actions.length > 0) {
+                reqBody.actions = parsedArgs.actions;
+              }
               const fetchCtrl = new AbortController();
               activeToolFetchController = fetchCtrl;
               let resp;
@@ -5279,10 +5380,7 @@
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
                     signal: fetchCtrl.signal,
-                    body: JSON.stringify({
-                      url,
-                      max_chars: Math.min(Math.max(500, Number(parsedArgs.max_chars) || outLimit), outLimit)
-                    })
+                    body: JSON.stringify(reqBody)
                   },
                   apiKey
                 );
@@ -5295,10 +5393,16 @@
               if (!resp.ok) {
                 const errMsg = (data && data.error && data.error.message) || ("HTTP " + resp.status);
                 warn("web_fetch rejected/failed", { status: resp.status, errMsg });
-                sendToolResult(false, "web_fetch error: " + errMsg, []);
+                sendToolResult(false, "web_fetch error: " + errMsg, [], [], "");
                 return;
               }
-              sendToolResult(true, data.wrapped_content || data.content || "(empty response)", []);
+              sendToolResult(
+                true,
+                data.wrapped_content || data.content || "(empty response)",
+                [],
+                [],
+                data.rendered_with || ""
+              );
               return;
             }
 

@@ -94,9 +94,13 @@ from rkllm.vision import MultiModalImageBatch
 from rkllm.vision import RKNNImageEncoder
 from rkllm.vision import VisionError
 from rkllm.web_fetch import DEFAULT_MAX_CHARS
+from rkllm.web_fetch import DEFAULT_SEARCH_MAX_RESULTS
 from rkllm.web_fetch import find_playwright_fetch_binary
+from rkllm.web_fetch import normalize_web_fetch_actions
 from rkllm.web_fetch import normalize_web_fetch_backend
+from rkllm.web_fetch import resolve_web_search_backend
 from rkllm.web_fetch import safe_web_fetch
+from rkllm.web_fetch import safe_web_search
 from rkllm.web_fetch import WebFetchError
 from starlette.background import BackgroundTask
 from typing import Any
@@ -116,7 +120,6 @@ import sys
 import threading
 import time
 import uuid
-
 
 logger = logging.getLogger("rkllm.server")
 
@@ -187,6 +190,10 @@ class ServerConfig:
     webui_title: str | None = None
     enable_web_fetch: bool = True
     web_fetch_backend: str = "auto"
+    enable_web_search: bool = True
+    web_search_backend: str = "auto"
+    web_search_searxng_url: str | None = None
+    web_search_brave_api_key: str | None = None
     enable_pdf_extract: bool = True
     enable_pyodide_cache: bool = True
     pyodide_cache_dir: str | None = None
@@ -357,6 +364,15 @@ class WebFetchRequest(BaseModel):
     url: str = Field(..., min_length=1, max_length=4096)
     max_chars: int = DEFAULT_MAX_CHARS
     mode: str | None = None
+    actions: list[dict[str, Any]] | None = None
+
+
+class WebSearchRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    query: str = Field(..., min_length=1, max_length=400)
+    max_results: int = Field(default=DEFAULT_SEARCH_MAX_RESULTS, ge=1, le=10)
+    language: str | None = None
 
 
 class PdfExtractRequest(BaseModel):
@@ -579,6 +595,7 @@ class RKLLMServerEngine:
         if self.config.offline:
             enable_hf_offline_env()
             self.config.enable_web_fetch = False
+            self.config.enable_web_search = False
         self._external_model = model is not None
         self._external_vision = vision_encoder is not None
         self._external_audio = audio_encoder is not None
@@ -3382,6 +3399,7 @@ def create_app(
     engine: RKLLMServerEngine,
     *,
     web_fetcher=safe_web_fetch,
+    web_searcher=safe_web_search,
     pdf_extractor=safe_pdf_extract,
     pyodide_cache: PyodideAssetCache | None = None,
 ) -> FastAPI:
@@ -3448,7 +3466,9 @@ def create_app(
             return "Cross-origin browser requests are not allowed for this endpoint."
 
         raw_host = (headers.get("host") or "").strip().split(",", 1)[0].strip()
-        raw_xfh = (headers.get("x-forwarded-host") or "").strip().split(",", 1)[0].strip()
+        raw_xfh = (
+            (headers.get("x-forwarded-host") or "").strip().split(",", 1)[0].strip()
+        )
         bind_host = (getattr(engine.config, "bind_host", "") or "").strip().lower()
         if (
             bind_host in _LOOPBACK_HOSTS
@@ -3466,7 +3486,13 @@ def create_app(
         parsed_origin = urlparse(origin)
         if parsed_origin.scheme not in ("http", "https"):
             return "Cross-origin browser requests are not allowed for this endpoint."
-        xfp = (headers.get("x-forwarded-proto") or "").strip().split(",", 1)[0].strip().lower()
+        xfp = (
+            (headers.get("x-forwarded-proto") or "")
+            .strip()
+            .split(",", 1)[0]
+            .strip()
+            .lower()
+        )
         if xfp in ("http", "https") and parsed_origin.scheme != xfp:
             return "Origin scheme does not match forwarded request scheme."
         origin_host = _normalize_netloc(parsed_origin.netloc, parsed_origin.scheme)
@@ -3480,9 +3506,7 @@ def create_app(
         return None
 
     async def verify_same_origin(request: Request):
-        err = _check_origin_and_host(
-            request.headers, request_scheme=request.url.scheme
-        )
+        err = _check_origin_and_host(request.headers, request_scheme=request.url.scheme)
         if err:
             raise HTTPException(status_code=403, detail=err)
 
@@ -3576,7 +3600,16 @@ def create_app(
             "web_fetch_backend": engine.config.web_fetch_backend,
             "web_fetch_browser": bool(
                 engine.config.enable_web_fetch
+                and engine.config.web_fetch_backend != "http"
                 and find_playwright_fetch_binary() is not None
+            ),
+            "web_search": bool(
+                engine.config.enable_web_search and not engine.config.offline
+            ),
+            "web_search_backend": resolve_web_search_backend(
+                engine.config.web_search_backend,
+                searxng_url=engine.config.web_search_searxng_url,
+                brave_api_key=engine.config.web_search_brave_api_key,
             ),
             "pdf_extract": engine.config.enable_pdf_extract,
             "quickjs": quickjs_available,
@@ -3678,7 +3711,9 @@ def create_app(
     async def audio_transcriptions(request: Request):
         ctype = (request.headers.get("content-type") or "").strip()
         max_upload_bytes = max(1, int(engine.config.asr_max_upload_mb)) * 1024 * 1024
-        body = await _read_bounded_request_body(request, max_upload_bytes + (1024 * 1024))
+        body = await _read_bounded_request_body(
+            request, max_upload_bytes + (1024 * 1024)
+        )
         filename: str | None = None
         raw_audio: bytes | None = None
         model_id: str | None = None
@@ -4181,9 +4216,12 @@ def create_app(
             media_type = safe_inline_mimes[sniffed.format]
         else:
             media_type = "application/octet-stream"
-            safe_dl_name = re.sub(
-                r'[^A-Za-z0-9._-]+', "_", str(meta.get("filename") or item_id)
-            )[:120] or item_id
+            safe_dl_name = (
+                re.sub(r"[^A-Za-z0-9._-]+", "_", str(meta.get("filename") or item_id))[
+                    :120
+                ]
+                or item_id
+            )
             headers["Content-Disposition"] = f'attachment; filename="{safe_dl_name}"'
         return FileResponse(
             in_path,
@@ -4199,7 +4237,7 @@ def create_app(
         raw = raw[:180]
         ascii_name = re.sub(r"[^A-Za-z0-9._ -]+", "_", raw).strip(" .") or fallback
         utf8_quoted = quote(raw, safe="")
-        return f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{utf8_quoted}'
+        return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{utf8_quoted}"
 
     def _unlink_quietly(path: Path) -> None:
         try:
@@ -4457,20 +4495,63 @@ def create_app(
         if not engine.config.enable_web_fetch:
             return _openai_error(403, "web_fetch tool is disabled on this server.")
         try:
+            norm_actions = normalize_web_fetch_actions(req.actions)
             eff_mode = normalize_web_fetch_backend(
                 req.mode if req.mode is not None else engine.config.web_fetch_backend
             )
+            if engine.config.web_fetch_backend == "http" and (
+                eff_mode == "browser" or norm_actions
+            ):
+                return _openai_error(
+                    403,
+                    "Headless browser mode is disabled by server configuration (--web-fetch-backend http).",
+                )
             fetch_kwargs: dict[str, Any] = {"max_chars": req.max_chars}
             try:
                 sig = inspect.signature(web_fetcher)
-                if "mode" in sig.parameters or any(
+                has_var_kw = any(
                     p.kind == inspect.Parameter.VAR_KEYWORD
                     for p in sig.parameters.values()
-                ):
+                )
+                if has_var_kw or "mode" in sig.parameters:
                     fetch_kwargs["mode"] = eff_mode
+                if norm_actions and (has_var_kw or "actions" in sig.parameters):
+                    fetch_kwargs["actions"] = norm_actions
             except (TypeError, ValueError):
                 pass
             result = await asyncio.to_thread(web_fetcher, req.url, **fetch_kwargs)
+        except WebFetchError as exc:
+            return _openai_error(exc.status_code, exc.message)
+        return result.to_dict()
+
+    @app.post(
+        "/v1/tools/search",
+        dependencies=[Depends(verify_harness_auth)],
+    )
+    async def tools_web_search(req: WebSearchRequest):
+        if engine.config.offline or not engine.config.enable_web_search:
+            return _openai_error(403, "web_search tool is disabled on this server.")
+        try:
+            search_kwargs: dict[str, Any] = {
+                "max_results": req.max_results,
+                "backend": engine.config.web_search_backend,
+                "language": req.language,
+                "searxng_url": engine.config.web_search_searxng_url,
+                "brave_api_key": engine.config.web_search_brave_api_key,
+            }
+            try:
+                sig = inspect.signature(web_searcher)
+                has_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+                if not has_var_kw:
+                    search_kwargs = {
+                        k: v for k, v in search_kwargs.items() if k in sig.parameters
+                    }
+            except (TypeError, ValueError):
+                pass
+            result = await asyncio.to_thread(web_searcher, req.query, **search_kwargs)
         except WebFetchError as exc:
             return _openai_error(exc.status_code, exc.message)
         return result.to_dict()
@@ -4509,7 +4590,9 @@ def create_app(
                 400, "Expected multipart/form-data with 'file' and 'description'."
             )
         max_image_bytes = 25 * 1024 * 1024
-        body = await _read_bounded_request_body(request, max_image_bytes + (2 * 1024 * 1024))
+        body = await _read_bounded_request_body(
+            request, max_image_bytes + (2 * 1024 * 1024)
+        )
         try:
             fields, files, _multi = _parse_multipart_form(body, ctype)
         except Exception as exc:
@@ -4524,9 +4607,7 @@ def create_app(
         if fields.get("filename"):
             orig_name = fields["filename"]
         if len(raw_bytes) > max_image_bytes:
-            return _openai_error(
-                413, "Image exceeds maximum allowed size (25 MiB)."
-            )
+            return _openai_error(413, "Image exceeds maximum allowed size (25 MiB).")
 
         raw_desc = (fields.get("description") or "").strip()
         raw_title = (fields.get("title") or "").strip() or None
@@ -4939,9 +5020,7 @@ def create_app(
                     )
                     return
 
-                tail = parser.finish(
-                    truncated=_hit_length_limit(stats, max_new_tokens)
-                )
+                tail = parser.finish(truncated=_hit_length_limit(stats, max_new_tokens))
                 tail_tools: list[dict[str, Any]] = []
                 for tc in tail.tool_calls:
                     if not req.parallel_tool_calls and tool_index >= 1:
@@ -5956,9 +6035,7 @@ def create_app(
                         err_status, err_msg, error_type=err_type, code=err_code
                     )
 
-                tail = parser.finish(
-                    truncated=_hit_length_limit(stats, max_new_tokens)
-                )
+                tail = parser.finish(truncated=_hit_length_limit(stats, max_new_tokens))
                 if tail.stopped:
                     stats.stopped_by_seq = True
 

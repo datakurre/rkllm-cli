@@ -1,13 +1,19 @@
 from dataclasses import dataclass
+from dataclasses import field
 from html.parser import HTMLParser
 from rkllm.file_convert import FileConvertError
 from rkllm.file_convert import run_isolated_subprocess
+from typing import Any
+from urllib.parse import parse_qs
 from urllib.parse import quote
+from urllib.parse import quote_plus
+from urllib.parse import unquote
 from urllib.parse import urljoin
 from urllib.parse import urlparse
 import base64
 import hmac
 import http.client
+import inspect
 import ipaddress
 import json
 import logging
@@ -23,12 +29,15 @@ import threading
 import time
 import zlib
 
-
 logger = logging.getLogger("rkllm.web_fetch")
 
 ALLOWED_SCHEMES = ("http", "https")
 ALLOWED_PORTS = {80, 443}
 ALLOWED_WEB_FETCH_BACKENDS = ("auto", "http", "browser")
+ALLOWED_WEB_SEARCH_BACKENDS = ("auto", "ddg", "searxng", "brave")
+ALLOWED_WEB_FETCH_ACTIONS = ("fill", "click", "press", "select", "wait")
+MAX_WEB_FETCH_ACTIONS = 6
+DEFAULT_SEARCH_MAX_RESULTS = 5
 ALLOWED_CONTENT_TYPES = (
     "text/html",
     "application/xhtml+xml",
@@ -73,6 +82,9 @@ _MAX_GZIP_MEMBERS = 64
 _UNTRUSTED_WEB_TAG_RE = re.compile(
     r"<(/?)untrusted_web_content\b([^>]*)>", flags=re.IGNORECASE
 )
+_UNTRUSTED_SEARCH_TAG_RE = re.compile(
+    r"<(/?)untrusted_web_search\b([^>]*)>", flags=re.IGNORECASE
+)
 _SCRIPT_TAG_RE = re.compile(r"<script\b", flags=re.IGNORECASE)
 _NOSCRIPT_JS_RE = re.compile(
     r"<noscript\b[^>]*>.*?(?:javascript|enable\s+js|browser\s+does\s+not\s+support).*?</noscript>",
@@ -109,6 +121,139 @@ def normalize_web_fetch_backend(backend: str | None) -> str:
     return val
 
 
+def normalize_web_search_backend(backend: str | None) -> str:
+    val = (backend or "auto").strip().lower()
+    if val not in ALLOWED_WEB_SEARCH_BACKENDS:
+        raise WebFetchError(
+            f"Unsupported web_search backend '{backend}'; expected one of: {', '.join(ALLOWED_WEB_SEARCH_BACKENDS)}.",
+            status_code=400,
+        )
+    return val
+
+
+def resolve_web_search_backend(
+    backend: str | None,
+    *,
+    searxng_url: str | None = None,
+    brave_api_key: str | None = None,
+) -> str:
+    norm = normalize_web_search_backend(backend)
+    if norm != "auto":
+        return norm
+    if (searxng_url or "").strip():
+        return "searxng"
+    if (brave_api_key or "").strip():
+        return "brave"
+    return "ddg"
+
+
+def normalize_web_fetch_actions(
+    actions: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Validate and normalize declarative Playwright UI actions."""
+    if not actions:
+        return []
+    if not isinstance(actions, list):
+        raise WebFetchError("actions must be a JSON array.", status_code=400)
+    if len(actions) > MAX_WEB_FETCH_ACTIONS:
+        raise WebFetchError(
+            f"Too many actions ({len(actions)}); maximum allowed is {MAX_WEB_FETCH_ACTIONS}.",
+            status_code=400,
+        )
+    normalized: list[dict[str, Any]] = []
+    for idx, raw in enumerate(actions):
+        if not isinstance(raw, dict):
+            raise WebFetchError(
+                f"Action #{idx + 1} must be an object.", status_code=400
+            )
+        atype = str(raw.get("type") or "").strip().lower()
+        if atype not in ALLOWED_WEB_FETCH_ACTIONS:
+            raise WebFetchError(
+                f"Unsupported action type '{atype}' at step #{idx + 1}; expected one of: {', '.join(ALLOWED_WEB_FETCH_ACTIONS)}.",
+                status_code=400,
+            )
+        if atype in ("fill", "select"):
+            target = str(raw.get("target") or "").strip()
+            if not target:
+                raise WebFetchError(
+                    f"Action #{idx + 1} ('{atype}') requires a non-empty 'target'.",
+                    status_code=400,
+                )
+            if len(target) > 200:
+                raise WebFetchError(
+                    f"Action #{idx + 1} 'target' exceeds 200 characters.",
+                    status_code=400,
+                )
+            if raw.get("value") is None:
+                raise WebFetchError(
+                    f"Action #{idx + 1} ('{atype}') requires a 'value'.",
+                    status_code=400,
+                )
+            value = str(raw.get("value"))
+            if len(value) > 500:
+                raise WebFetchError(
+                    f"Action #{idx + 1} 'value' exceeds 500 characters.",
+                    status_code=400,
+                )
+            normalized.append({"type": atype, "target": target, "value": value})
+        elif atype == "click":
+            target = str(raw.get("target") or "").strip()
+            if not target:
+                raise WebFetchError(
+                    f"Action #{idx + 1} ('click') requires a non-empty 'target'.",
+                    status_code=400,
+                )
+            if len(target) > 200:
+                raise WebFetchError(
+                    f"Action #{idx + 1} 'target' exceeds 200 characters.",
+                    status_code=400,
+                )
+            normalized.append({"type": "click", "target": target})
+        elif atype == "press":
+            key = str(raw.get("key") or raw.get("value") or "").strip()
+            if not key or len(key) > 40:
+                raise WebFetchError(
+                    f"Action #{idx + 1} ('press') requires a valid 'key' (1..40 chars).",
+                    status_code=400,
+                )
+            entry: dict[str, Any] = {"type": "press", "key": key}
+            target = str(raw.get("target") or "").strip()
+            if target:
+                if len(target) > 200:
+                    raise WebFetchError(
+                        f"Action #{idx + 1} 'target' exceeds 200 characters.",
+                        status_code=400,
+                    )
+                entry["target"] = target
+            normalized.append(entry)
+        elif atype == "wait":
+            raw_ms = raw.get("ms", 1000)
+            try:
+                ms = int(raw_ms)
+            except (TypeError, ValueError) as exc:
+                raise WebFetchError(
+                    f"Action #{idx + 1} ('wait') has invalid 'ms': {raw_ms!r}.",
+                    status_code=400,
+                ) from exc
+            ms = max(100, min(3000, ms))
+            normalized.append({"type": "wait", "ms": ms})
+    return normalized
+
+
+def _hosts_share_site(host_a: str, host_b: str) -> bool:
+    a = (host_a or "").strip().lower().rstrip(".")
+    b = (host_b or "").strip().lower().rstrip(".")
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    parts_a = a.split(".")
+    parts_b = b.split(".")
+    if len(parts_a) < 2 or len(parts_b) < 2:
+        return False
+    return parts_a[-2:] == parts_b[-2:]
+
+
 def find_playwright_fetch_binary() -> str | None:
     override = (os.environ.get("RKLLM_PLAYWRIGHT_FETCH_BIN") or "").strip()
     if override:
@@ -135,6 +280,7 @@ class WebFetchResult:
     content: str
     truncated: bool
     rendered_with: str = "http"
+    interactive_elements: list[str] = field(default_factory=list)
 
     @property
     def wrapped_content(self) -> str:
@@ -169,7 +315,74 @@ class WebFetchResult:
             "title": self.title,
             "truncated": self.truncated,
             "rendered_with": self.rendered_with,
+            "interactive_elements": list(self.interactive_elements),
             "content": self.content,
+            "wrapped_content": self.wrapped_content,
+        }
+
+
+@dataclass
+class WebSearchItem:
+    title: str
+    url: str
+    snippet: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "title": self.title,
+            "url": self.url,
+            "snippet": self.snippet,
+        }
+
+
+@dataclass
+class WebSearchResult:
+    query: str
+    backend: str
+    results: list[WebSearchItem]
+
+    @property
+    def wrapped_content(self) -> str:
+        safe_query = (
+            self.query.replace("&", "&amp;")
+            .replace('"', "&quot;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\r", "")
+            .replace("\n", " ")
+        )
+        safe_backend = re.sub(r"[^a-z0-9_-]+", "", self.backend.lower()) or "ddg"
+        if not self.results:
+            body = "No web search results found."
+        else:
+            lines: list[str] = []
+            for idx, item in enumerate(self.results, start=1):
+                title = _UNTRUSTED_SEARCH_TAG_RE.sub(
+                    r"&lt;\1untrusted_web_search\2&gt;", item.title.strip() or item.url
+                )
+                url = _UNTRUSTED_SEARCH_TAG_RE.sub(
+                    r"&lt;\1untrusted_web_search\2&gt;", item.url.strip()
+                )
+                snippet = _UNTRUSTED_SEARCH_TAG_RE.sub(
+                    r"&lt;\1untrusted_web_search\2&gt;", item.snippet.strip()
+                )
+                block = f"{idx}. {title}\n   URL: {url}"
+                if snippet:
+                    block += f"\n   {snippet}"
+                lines.append(block)
+            body = "\n\n".join(lines)
+        return (
+            f'<untrusted_web_search query="{safe_query}" backend="{safe_backend}">\n'
+            f"{body}\n"
+            "</untrusted_web_search>"
+        )
+
+    def to_dict(self) -> dict:
+        return {
+            "query": self.query,
+            "backend": self.backend,
+            "count": len(self.results),
+            "results": [r.to_dict() for r in self.results],
             "wrapped_content": self.wrapped_content,
         }
 
@@ -596,6 +809,8 @@ def fetch_public_bytes(
     *,
     allowed_content_types: tuple[str, ...] | frozenset[str] = ALLOWED_CONTENT_TYPES,
     accept_header: str = "text/html, text/markdown, text/plain, application/json;q=0.9, */*;q=0.1",
+    user_agent: str = USER_AGENT,
+    extra_headers: dict[str, str] | None = None,
     max_bytes: int = DEFAULT_MAX_BYTES,
     timeout: float = DEFAULT_TIMEOUT_S,
     max_redirects: int = DEFAULT_MAX_REDIRECTS,
@@ -629,16 +844,21 @@ def fetch_public_bytes(
                 conn = _PinnedHTTPConnection(hostname, pinned_ip, port, remaining)
 
             try:
+                req_headers = {
+                    "Host": host_header,
+                    "User-Agent": user_agent,
+                    "Accept": accept_header,
+                    "Accept-Encoding": "gzip, identity",
+                    "Connection": "close",
+                }
+                if extra_headers:
+                    for hk, hv in extra_headers.items():
+                        if hk.lower() not in ("host", "connection", "accept-encoding"):
+                            req_headers[hk] = hv
                 conn.request(
                     "GET",
                     path_and_query,
-                    headers={
-                        "Host": host_header,
-                        "User-Agent": USER_AGENT,
-                        "Accept": accept_header,
-                        "Accept-Encoding": "gzip, identity",
-                        "Connection": "close",
-                    },
+                    headers=req_headers,
                 )
                 resp = conn.getresponse()
                 status = resp.status
@@ -746,6 +966,8 @@ class _SSRFGuardProxy:
         deadline: float | None = None,
         max_total_bytes: int = DEFAULT_BROWSER_MAX_TOTAL_BYTES,
         block_plain_http: bool = False,
+        allow_same_site_post: bool = False,
+        initial_host: str = "",
         connect_fn=None,
     ) -> None:
         self._resolver = resolver
@@ -756,6 +978,8 @@ class _SSRFGuardProxy:
         )
         self._max_total_bytes = max(65_536, int(max_total_bytes))
         self._block_plain_http = bool(block_plain_http)
+        self._allow_same_site_post = bool(allow_same_site_post)
+        self._initial_host = (initial_host or "").strip().lower().rstrip(".")
         self._connect_fn = connect_fn or (
             lambda ip, port, timeout: socket.create_connection((ip, port), timeout)
         )
@@ -1129,6 +1353,16 @@ class _SSRFGuardProxy:
                     f"Blocked non-HTTP proxy forward scheme '{scheme}'.",
                     status_code=403,
                 )
+            if method not in ("GET", "HEAD"):
+                if not (
+                    self._allow_same_site_post
+                    and method == "POST"
+                    and _hosts_share_site(hostname, self._initial_host)
+                ):
+                    raise WebFetchError(
+                        f"Blocked HTTP method '{method}' in browser fetch.",
+                        status_code=403,
+                    )
             upstream_sock = self._connect_pinned(resolved_ips, port)
         except WebFetchError as exc:
             if exc.status_code in (400, 403, 413):
@@ -1179,14 +1413,17 @@ def fetch_with_playwright(
     max_chars: int = DEFAULT_MAX_CHARS,
     max_bytes: int = DEFAULT_MAX_BYTES,
     timeout: float = DEFAULT_BROWSER_TIMEOUT_S,
+    max_redirects: int = DEFAULT_MAX_REDIRECTS,
+    actions: list[dict[str, Any]] | None = None,
     resolver=socket.getaddrinfo,
     playwright_bin: str | None = None,
     proxy_connect_fn=None,
 ) -> WebFetchResult:
     """Render a public HTTP/HTTPS URL via headless Chromium routed through _SSRFGuardProxy."""
     clamped_chars = max(500, min(32_000, int(max_chars)))
+    norm_actions = normalize_web_fetch_actions(actions)
     clean_url = url.strip()
-    initial_scheme, _host, _port, _pq, _ips = validate_url_and_resolve_all(
+    initial_scheme, initial_host, _port, _pq, _ips = validate_url_and_resolve_all(
         clean_url, resolver=resolver
     )
 
@@ -1198,6 +1435,8 @@ def fetch_with_playwright(
         )
 
     eff_timeout = max(2.0, float(timeout))
+    if norm_actions:
+        eff_timeout = max(eff_timeout, DEFAULT_BROWSER_TIMEOUT_S + 5.0)
     deadline = time.monotonic() + eff_timeout
     acquired = _BROWSER_FETCH_SEMAPHORE.acquire(timeout=eff_timeout)
     if not acquired:
@@ -1217,6 +1456,8 @@ def fetch_with_playwright(
                 deadline=deadline,
                 max_total_bytes=max_total_bytes,
                 block_plain_http=(initial_scheme == "https"),
+                allow_same_site_post=bool(norm_actions),
+                initial_host=initial_host,
                 connect_fn=proxy_connect_fn,
             ) as proxy,
             tempfile.TemporaryDirectory(prefix="rkllm-pw-") as work_dir,
@@ -1244,8 +1485,20 @@ def fetch_with_playwright(
                 "proxy_password": proxy.password,
                 "timeout_ms": int(max(2000.0, remaining * 1000.0)),
                 "max_html_bytes": max(65_536, min(3_000_000, int(max_bytes) * 2)),
+                "max_redirects": max(0, int(max_redirects)),
                 "user_agent": BROWSER_USER_AGENT,
-                "block_resource_types": ["image", "media", "font", "stylesheet"],
+                "allow_same_site_post": bool(norm_actions),
+                "actions": norm_actions,
+                "block_resource_types": [
+                    "image",
+                    "media",
+                    "font",
+                    "stylesheet",
+                    "websocket",
+                    "eventsource",
+                    "ping",
+                    "manifest",
+                ],
             }
             try:
                 proc = run_isolated_subprocess(
@@ -1325,6 +1578,13 @@ def fetch_with_playwright(
             title = str(parsed.get("title") or "").strip()
             html_str = str(parsed.get("html") or "")
             inner_text = str(parsed.get("inner_text") or "").strip()
+            raw_interactive = parsed.get("interactive_elements")
+            interactive_elements: list[str] = []
+            if isinstance(raw_interactive, list):
+                for item in raw_interactive[:25]:
+                    cleaned_item = re.sub(r"\s+", " ", str(item or "")).strip()
+                    if cleaned_item:
+                        interactive_elements.append(cleaned_item[:160])
 
             if mime in ("text/html", "application/xhtml+xml"):
                 parsed_title = ""
@@ -1340,9 +1600,27 @@ def fetch_with_playwright(
             else:
                 text = inner_text
 
-            truncated = len(text) > clamped_chars
-            if truncated:
-                text = text[:clamped_chars]
+            interactive_block = ""
+            if interactive_elements:
+                interactive_block = "\n\n[Interactive elements]\n" + "\n".join(
+                    f"- {el}" for el in interactive_elements
+                )
+
+            truncated = False
+            if interactive_block:
+                budget = max(250, clamped_chars - len(interactive_block))
+                if len(text) > budget:
+                    text = text[:budget]
+                    truncated = True
+                text = (text + interactive_block).strip()
+                if len(text) > clamped_chars:
+                    text = text[:clamped_chars]
+                    truncated = True
+            else:
+                truncated = len(text) > clamped_chars
+                if truncated:
+                    text = text[:clamped_chars]
+
             return WebFetchResult(
                 url=url,
                 final_url=final_url,
@@ -1352,9 +1630,42 @@ def fetch_with_playwright(
                 content=text,
                 truncated=truncated,
                 rendered_with="browser",
+                interactive_elements=interactive_elements,
             )
     finally:
         _BROWSER_FETCH_SEMAPHORE.release()
+
+
+def _invoke_browser_fetcher(
+    browser_fetcher,
+    url: str,
+    *,
+    max_chars: int,
+    max_bytes: int,
+    timeout: float,
+    max_redirects: int,
+    actions: list[dict[str, Any]],
+    resolver,
+) -> WebFetchResult:
+    kwargs: dict[str, Any] = {
+        "max_chars": max_chars,
+        "max_bytes": max_bytes,
+        "timeout": timeout,
+        "resolver": resolver,
+    }
+    try:
+        sig = inspect.signature(browser_fetcher)
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        if has_var_kw or "max_redirects" in sig.parameters:
+            kwargs["max_redirects"] = max_redirects
+        if actions and (has_var_kw or "actions" in sig.parameters):
+            kwargs["actions"] = actions
+    except (TypeError, ValueError):
+        if actions:
+            kwargs["actions"] = actions
+    return browser_fetcher(url, **kwargs)
 
 
 def safe_web_fetch(
@@ -1365,6 +1676,7 @@ def safe_web_fetch(
     timeout: float = DEFAULT_TIMEOUT_S,
     max_redirects: int = DEFAULT_MAX_REDIRECTS,
     mode: str = "auto",
+    actions: list[dict[str, Any]] | None = None,
     resolver=socket.getaddrinfo,
     connection_factory=None,
     browser_fetcher=None,
@@ -1375,18 +1687,31 @@ def safe_web_fetch(
       - 'http': fast DNS-pinned stdlib HTTP(S) client only.
       - 'browser': headless Chromium via Playwright routed through _SSRFGuardProxy.
       - 'auto': fast HTTP(S) first; escalates to headless Chromium only when an HTML
-        response looks like an unrendered JS/SPA shell and the browser helper is available.
+        response looks like an unrendered JS/SPA shell (or interactive actions are requested)
+        and the browser helper is available.
     """
     eff_mode = normalize_web_fetch_backend(mode)
+    norm_actions = normalize_web_fetch_actions(actions)
     clamped_chars = max(500, min(32_000, int(max_chars)))
+
+    if norm_actions:
+        if eff_mode == "http":
+            raise WebFetchError(
+                "Interactive actions require headless browser mode, which is disabled ('http').",
+                status_code=403,
+            )
+        eff_mode = "browser"
 
     if eff_mode == "browser":
         if browser_fetcher is not None:
-            return browser_fetcher(
+            return _invoke_browser_fetcher(
+                browser_fetcher,
                 url,
                 max_chars=clamped_chars,
                 max_bytes=max_bytes,
                 timeout=max(timeout, DEFAULT_BROWSER_TIMEOUT_S),
+                max_redirects=max_redirects,
+                actions=norm_actions,
                 resolver=resolver,
             )
         return fetch_with_playwright(
@@ -1394,6 +1719,8 @@ def safe_web_fetch(
             max_chars=clamped_chars,
             max_bytes=max_bytes,
             timeout=max(timeout, DEFAULT_BROWSER_TIMEOUT_S),
+            max_redirects=max_redirects,
+            actions=norm_actions,
             resolver=resolver,
         )
 
@@ -1427,11 +1754,14 @@ def safe_web_fetch(
         if can_use_browser:
             try:
                 if browser_fetcher is not None:
-                    browser_res = browser_fetcher(
+                    browser_res = _invoke_browser_fetcher(
+                        browser_fetcher,
                         final_url,
                         max_chars=clamped_chars,
                         max_bytes=max_bytes,
                         timeout=max(timeout, DEFAULT_BROWSER_TIMEOUT_S),
+                        max_redirects=max_redirects,
+                        actions=[],
                         resolver=resolver,
                     )
                 else:
@@ -1440,6 +1770,8 @@ def safe_web_fetch(
                         max_chars=clamped_chars,
                         max_bytes=max_bytes,
                         timeout=max(timeout, DEFAULT_BROWSER_TIMEOUT_S),
+                        max_redirects=max_redirects,
+                        actions=[],
                         resolver=resolver,
                     )
                 if len(browser_res.content.strip()) > len(text.strip()):
@@ -1452,6 +1784,7 @@ def safe_web_fetch(
                         content=browser_res.content,
                         truncated=browser_res.truncated,
                         rendered_with=browser_res.rendered_with or "browser",
+                        interactive_elements=list(browser_res.interactive_elements),
                     )
             except WebFetchError as exc:
                 if exc.status_code == 403:
@@ -1476,4 +1809,407 @@ def safe_web_fetch(
         content=text,
         truncated=truncated,
         rendered_with="http",
+    )
+
+
+def _unwrap_ddg_url(href: str) -> str:
+    raw = (href or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("//"):
+        raw = "https:" + raw
+    elif raw.startswith("/"):
+        raw = "https://duckduckgo.com" + raw
+    parsed = urlparse(raw)
+    host = (parsed.hostname or "").lower()
+    if host.endswith("duckduckgo.com") and parsed.path.startswith("/l/"):
+        qs = parse_qs(parsed.query)
+        uddg = qs.get("uddg")
+        if uddg and uddg[0]:
+            raw = unquote(uddg[0]).strip()
+            parsed = urlparse(raw)
+            host = (parsed.hostname or "").lower()
+    if host.endswith("duckduckgo.com") and parsed.path.startswith("/y.js"):
+        return ""
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return ""
+    return raw
+
+
+class _DDGHtmlParser(HTMLParser):
+    """Parse DuckDuckGo HTML endpoint (`https://html.duckduckgo.com/html/`)."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.items: list[WebSearchItem] = []
+        self._in_title_link = False
+        self._in_snippet = False
+        self._current_href = ""
+        self._title_parts: list[str] = []
+        self._snippet_parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        classes = set(attr_map.get("class", "").split())
+        if t == "a" and "result__a" in classes:
+            self._in_title_link = True
+            self._current_href = attr_map.get("href", "")
+            self._title_parts = []
+        elif t in ("a", "div", "span") and "result__snippet" in classes:
+            self._in_snippet = True
+            self._snippet_parts = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "a" and self._in_title_link:
+            self._in_title_link = False
+            url = _unwrap_ddg_url(self._current_href)
+            title = re.sub(r"\s+", " ", "".join(self._title_parts)).strip()
+            if url:
+                self.items.append(
+                    WebSearchItem(title=title or url, url=url, snippet="")
+                )
+            self._current_href = ""
+            self._title_parts = []
+        elif t in ("a", "div", "span") and self._in_snippet:
+            self._in_snippet = False
+            snippet = re.sub(r"\s+", " ", "".join(self._snippet_parts)).strip()
+            if snippet and self.items and not self.items[-1].snippet:
+                self.items[-1].snippet = snippet[:320]
+            self._snippet_parts = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title_link:
+            self._title_parts.append(data)
+        elif self._in_snippet:
+            self._snippet_parts.append(data)
+
+
+class _DDGLiteParser(HTMLParser):
+    """Parse DuckDuckGo Lite endpoint (`https://lite.duckduckgo.com/lite/`)."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.items: list[WebSearchItem] = []
+        self._in_link = False
+        self._in_snippet = False
+        self._current_href = ""
+        self._title_parts: list[str] = []
+        self._snippet_parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        classes = set(attr_map.get("class", "").split())
+        if t == "a" and "result-link" in classes:
+            self._in_link = True
+            self._current_href = attr_map.get("href", "")
+            self._title_parts = []
+        elif t == "td" and "result-snippet" in classes:
+            self._in_snippet = True
+            self._snippet_parts = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "a" and self._in_link:
+            self._in_link = False
+            url = _unwrap_ddg_url(self._current_href)
+            title = re.sub(r"\s+", " ", "".join(self._title_parts)).strip()
+            if url:
+                self.items.append(
+                    WebSearchItem(title=title or url, url=url, snippet="")
+                )
+            self._current_href = ""
+            self._title_parts = []
+        elif t == "td" and self._in_snippet:
+            self._in_snippet = False
+            snippet = re.sub(r"\s+", " ", "".join(self._snippet_parts)).strip()
+            if snippet and self.items and not self.items[-1].snippet:
+                self.items[-1].snippet = snippet[:320]
+            self._snippet_parts = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_link:
+            self._title_parts.append(data)
+        elif self._in_snippet:
+            self._snippet_parts.append(data)
+
+
+def _dedupe_search_items(
+    items: list[WebSearchItem], max_results: int
+) -> list[WebSearchItem]:
+    seen: set[str] = set()
+    out: list[WebSearchItem] = []
+    for item in items:
+        clean_url = (item.url or "").strip()
+        if not clean_url:
+            continue
+        parsed = urlparse(clean_url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            continue
+        key = clean_url.rstrip("/")
+        if key in seen:
+            continue
+        seen.add(key)
+        title = re.sub(r"\s+", " ", (item.title or "").strip()) or clean_url
+        snippet = re.sub(r"\s+", " ", (item.snippet or "").strip())[:320]
+        out.append(WebSearchItem(title=title[:180], url=clean_url, snippet=snippet))
+        if len(out) >= max_results:
+            break
+    return out
+
+
+def _fetch_operator_searxng_json(
+    searxng_url: str,
+    query: str,
+    *,
+    language: str | None = None,
+    timeout: float = DEFAULT_TIMEOUT_S,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    resolver=socket.getaddrinfo,
+    connection_factory=None,
+) -> dict:
+    """Fetch JSON results from an operator-configured SearXNG base URL.
+
+    Allows operator-configured local/LAN SearXNG instances (never client-supplied URLs)
+    while still enforcing HTTP(S) scheme, bounded read size, and wall-clock timeout.
+    """
+    base = (searxng_url or "").strip().rstrip("/")
+    parsed = urlparse(base)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        raise WebFetchError(
+            "Invalid server SearXNG URL configuration; expected http:// or https://.",
+            status_code=500,
+        )
+    if parsed.username or parsed.password:
+        raise WebFetchError(
+            "SearXNG URL must not contain embedded credentials.", status_code=500
+        )
+    hostname = parsed.hostname
+    port = parsed.port or (443 if scheme == "https" else 80)
+    base_path = parsed.path.rstrip("/")
+    search_path = base_path if base_path.endswith("/search") else f"{base_path}/search"
+    qs = f"q={quote_plus(query)}&format=json"
+    if language and language.strip():
+        qs += f"&language={quote_plus(language.strip())}"
+    path_and_query = f"{search_path}?{qs}"
+    deadline = time.monotonic() + max(0.5, float(timeout))
+    remaining = max(0.1, deadline - time.monotonic())
+
+    if connection_factory is not None:
+        conn = connection_factory(scheme, hostname, hostname, port, remaining)
+    elif scheme == "https":
+        conn = http.client.HTTPSConnection(
+            hostname, port=port, timeout=remaining, context=ssl.create_default_context()
+        )
+    else:
+        conn = http.client.HTTPConnection(hostname, port=port, timeout=remaining)
+
+    try:
+        conn.request(
+            "GET",
+            path_and_query,
+            headers={
+                "Host": _format_host_header(scheme, hostname, port),
+                "User-Agent": USER_AGENT,
+                "Accept": "application/json",
+                "Accept-Encoding": "gzip, identity",
+                "Connection": "close",
+            },
+        )
+        resp = conn.getresponse()
+        if resp.status >= 400:
+            raise WebFetchError(
+                f"SearXNG returned HTTP {resp.status}.", status_code=502
+            )
+        body = _read_bounded_body(
+            resp,
+            max_bytes=max_bytes,
+            deadline=deadline,
+            sock=getattr(conn, "sock", None),
+        )
+    except WebFetchError:
+        raise
+    except (TimeoutError, socket.timeout) as exc:
+        raise WebFetchError(
+            f"SearXNG search timed out: {exc}", status_code=504
+        ) from exc
+    except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
+        raise WebFetchError(f"SearXNG search failed: {exc}", status_code=502) from exc
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    try:
+        data = json.loads(body.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError as exc:
+        raise WebFetchError(
+            f"SearXNG returned invalid JSON: {exc}", status_code=502
+        ) from exc
+    if not isinstance(data, dict):
+        raise WebFetchError(
+            "SearXNG returned unexpected response format.", status_code=502
+        )
+    return data
+
+
+def safe_web_search(
+    query: str,
+    *,
+    max_results: int = DEFAULT_SEARCH_MAX_RESULTS,
+    backend: str = "auto",
+    language: str | None = None,
+    searxng_url: str | None = None,
+    brave_api_key: str | None = None,
+    timeout: float = DEFAULT_TIMEOUT_S,
+    resolver=socket.getaddrinfo,
+    connection_factory=None,
+) -> WebSearchResult:
+    """Search the public web using DuckDuckGo HTML/Lite, SearXNG, or Brave Search API."""
+    clean_query = re.sub(r"\s+", " ", (query or "")).strip()
+    if not clean_query:
+        raise WebFetchError("Search query must not be empty.", status_code=400)
+    if len(clean_query) > 400:
+        raise WebFetchError(
+            "Search query exceeds maximum length (400 characters).", status_code=400
+        )
+    clamped_max = max(1, min(10, int(max_results)))
+    eff_backend = resolve_web_search_backend(
+        backend, searxng_url=searxng_url, brave_api_key=brave_api_key
+    )
+
+    if eff_backend == "searxng":
+        if not (searxng_url or "").strip():
+            raise WebFetchError(
+                "SearXNG backend selected but no SearXNG URL is configured on this server.",
+                status_code=503,
+            )
+        data = _fetch_operator_searxng_json(
+            searxng_url or "",
+            clean_query,
+            language=language,
+            timeout=timeout,
+            resolver=resolver,
+            connection_factory=connection_factory,
+        )
+        raw_results = (
+            data.get("results") if isinstance(data.get("results"), list) else []
+        )
+        items = [
+            WebSearchItem(
+                title=str(entry.get("title") or ""),
+                url=str(entry.get("url") or ""),
+                snippet=str(entry.get("content") or entry.get("snippet") or ""),
+            )
+            for entry in raw_results
+            if isinstance(entry, dict)
+        ]
+        return WebSearchResult(
+            query=clean_query,
+            backend="searxng",
+            results=_dedupe_search_items(items, clamped_max),
+        )
+
+    if eff_backend == "brave":
+        token = (brave_api_key or "").strip()
+        if not token:
+            raise WebFetchError(
+                "Brave Search backend selected but no Brave API key is configured on this server.",
+                status_code=503,
+            )
+        search_url = (
+            f"https://api.search.brave.com/res/v1/web/search"
+            f"?q={quote_plus(clean_query)}&count={clamped_max}"
+        )
+        if language and language.strip():
+            search_url += f"&search_lang={quote_plus(language.strip()[:10])}"
+        _final, _status, _ctype, body = fetch_public_bytes(
+            search_url,
+            allowed_content_types=("application/json",),
+            accept_header="application/json",
+            extra_headers={"X-Subscription-Token": token},
+            timeout=timeout,
+            resolver=resolver,
+            connection_factory=connection_factory,
+        )
+        try:
+            data = json.loads(body.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError as exc:
+            raise WebFetchError(
+                f"Brave Search returned invalid JSON: {exc}", status_code=502
+            ) from exc
+        web_sec = data.get("web") if isinstance(data, dict) else None
+        raw_results = (
+            web_sec.get("results")
+            if isinstance(web_sec, dict) and isinstance(web_sec.get("results"), list)
+            else []
+        )
+        items = [
+            WebSearchItem(
+                title=str(entry.get("title") or ""),
+                url=str(entry.get("url") or ""),
+                snippet=str(entry.get("description") or ""),
+            )
+            for entry in raw_results
+            if isinstance(entry, dict)
+        ]
+        return WebSearchResult(
+            query=clean_query,
+            backend="brave",
+            results=_dedupe_search_items(items, clamped_max),
+        )
+
+    # Default: DuckDuckGo HTML endpoint with DuckDuckGo Lite fallback
+    ddg_headers = {"Accept-Language": "en-US,en;q=0.9"}
+    if language and language.strip():
+        ddg_headers["Accept-Language"] = f"{language.strip()[:16]},en;q=0.8"
+
+    items: list[WebSearchItem] = []
+    last_err: WebFetchError | None = None
+    ddg_endpoints = (
+        (
+            f"https://html.duckduckgo.com/html/?q={quote_plus(clean_query)}",
+            _DDGHtmlParser,
+        ),
+        (
+            f"https://lite.duckduckgo.com/lite/?q={quote_plus(clean_query)}",
+            _DDGLiteParser,
+        ),
+    )
+    for endpoint_url, parser_cls in ddg_endpoints:
+        try:
+            _final, _status, ctype, body = fetch_public_bytes(
+                endpoint_url,
+                allowed_content_types=("text/html", "application/xhtml+xml"),
+                accept_header="text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+                user_agent=BROWSER_USER_AGENT,
+                extra_headers=ddg_headers,
+                timeout=timeout,
+                resolver=resolver,
+                connection_factory=connection_factory,
+            )
+            html_text = _decode_body_text(body, ctype)
+            parser = parser_cls()
+            parser.feed(html_text)
+            parser.close()
+            items = _dedupe_search_items(parser.items, clamped_max)
+            if items:
+                break
+        except WebFetchError as exc:
+            last_err = exc
+            if exc.status_code == 403:
+                raise
+            continue
+
+    if not items and last_err is not None:
+        raise last_err
+
+    return WebSearchResult(
+        query=clean_query,
+        backend="ddg",
+        results=items,
     )
