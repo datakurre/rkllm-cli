@@ -156,7 +156,7 @@
       display: flex;
       flex-direction: column;
       padding-top: env(safe-area-inset-top);
-      padding-bottom: env(safe-area-inset-bottom);
+      padding-bottom: calc(env(safe-area-inset-bottom) * 0.5);
       transform: translateX(-100%);
       visibility: hidden;
       transition: transform 0.2s ease, visibility 0s linear 0.2s;
@@ -761,8 +761,8 @@
     }
 
     .status-dot-btn {
-      width: var(--topbar-control-height);
-      height: var(--topbar-control-height);
+      width: 28px;
+      height: 28px;
       border: none;
       padding: 0;
       border-radius: 50%;
@@ -1123,10 +1123,10 @@
     .messages {
       flex: 1;
       overflow-y: auto;
-      padding: 18px 18px 20px;
+      padding: 16px 16px 20px;
       display: flex;
       flex-direction: column;
-      gap: 16px;
+      gap: 14px;
     }
 
     .messages-inner {
@@ -1135,7 +1135,7 @@
       margin: 0 auto;
       display: flex;
       flex-direction: column;
-      gap: 18px;
+      gap: 14px;
     }
 
     .empty-state {
@@ -1231,35 +1231,46 @@
     }
 
     .msg.assistant .bubble {
-      background: transparent;
-      border: none;
-      border-radius: 0;
-      padding: 2px 2px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 13px 16px;
       width: 100%;
     }
 
     .msg.assistant .bubble.bubble-tool {
-      background: transparent;
-      border: none;
-      padding: 0;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 14px;
+      width: 100%;
     }
 
     .thinking-box, .tool-card {
-      margin-bottom: 8px;
+      margin: 0;
       border: none;
       border-radius: 0;
       background: transparent;
       overflow: visible;
     }
 
+    .thinking-box:not(:last-child),
+    .tool-card:not(:last-child) {
+      padding-bottom: 8px;
+      margin-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+
     .bubble-tool .tool-card {
+      padding-bottom: 0;
       margin-bottom: 0;
+      border-bottom: none;
     }
 
     .thinking-box summary, .tool-card summary {
-      padding: 5px 8px;
-      margin: 0 -8px;
-      border-radius: 8px;
+      padding: 4px 6px;
+      margin: 0 -6px;
+      border-radius: 7px;
       font-size: 12.5px;
       color: var(--text-muted);
       cursor: pointer;
@@ -1304,7 +1315,7 @@
     }
 
     .thinking-content, .tool-body {
-      margin: 4px 0 6px 6px;
+      margin: 6px 0 4px 4px;
       padding: 4px 0 4px 12px;
       border-top: none;
       border-left: 2px solid var(--border);
@@ -1316,16 +1327,68 @@
       overflow: auto;
     }
 
+    .output-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      margin-top: 10px;
+      padding-top: 8px;
+      border-top: 1px solid var(--border);
+    }
+
+    .output-action-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 8px;
+      border-radius: 7px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-muted);
+      font: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      text-decoration: none;
+      cursor: pointer;
+      transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+    }
+
+    .output-action-btn:hover {
+      background: var(--bg-card);
+      border-color: var(--border);
+      color: var(--text);
+    }
+
+    .output-action-btn.copied {
+      color: var(--ok);
+      border-color: rgba(52, 211, 153, 0.4);
+    }
+
+    .code-header-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
     .tool-images {
       display: flex;
       flex-direction: column;
       gap: 10px;
-      margin-top: 8px;
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+    }
+
+    .tool-image-item {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
     }
 
     .tool-images img {
       max-width: 100%;
-      border-radius: 10px;
+      border-radius: 8px;
       border: 1px solid var(--border);
       background: #ffffff;
     }
@@ -1334,7 +1397,9 @@
       display: flex;
       flex-wrap: wrap;
       gap: 8px;
-      margin-top: 8px;
+      margin-top: 10px;
+      padding-top: 8px;
+      border-top: 1px solid var(--border);
     }
 
     .tool-file-link {
@@ -1597,9 +1662,9 @@
     }
 
     .composer-wrap {
-      padding: 8px 16px calc(12px + env(safe-area-inset-bottom));
+      padding: 8px 16px calc(10px + env(safe-area-inset-bottom) * 0.5);
       background: var(--bg);
-      border-top: none;
+      border-top: 1px solid var(--border);
       flex-shrink: 0;
     }
 
@@ -1674,26 +1739,26 @@
       gap: 6px;
       background: var(--bg-elev);
       border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 10px 12px 8px;
-      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.06);
+      border-radius: 20px;
+      padding: 6px 8px;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.05);
     }
 
     .composer:focus-within { border-color: var(--accent); }
+
+    .composer-main {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      align-items: end;
+      gap: 6px;
+      width: 100%;
+      min-width: 0;
+    }
 
     .composer-input-row {
       display: flex;
       width: 100%;
       min-width: 0;
-    }
-
-    .composer-toolbar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 6px;
-      min-height: 36px;
-      padding-top: 2px;
     }
 
     .composer-toolbar-left,
@@ -1702,6 +1767,7 @@
       align-items: center;
       gap: 4px;
       min-width: 0;
+      min-height: 36px;
     }
 
     .composer-staged-area {
@@ -2087,13 +2153,14 @@
       border: none;
       color: var(--text);
       font: inherit;
-      line-height: 1.4;
+      line-height: 1.42;
       resize: none;
       outline: none;
-      min-height: 26px;
-      max-height: 144px;
-      padding: 3px 2px;
+      min-height: 34px;
+      max-height: 200px;
+      padding: 6px 4px;
       overflow-x: hidden;
+      overflow-y: auto;
     }
 
     .composer textarea::placeholder {
@@ -2317,15 +2384,19 @@
         gap: 6px;
       }
       .messages {
-        padding: 12px 14px 16px;
+        padding: 12px 10px 16px;
         gap: 12px;
       }
       .messages-inner {
-        gap: 14px;
+        gap: 12px;
       }
       .msg.user .bubble {
         padding: 9px 12px;
         border-radius: 14px;
+      }
+      .msg.assistant .bubble,
+      .msg.assistant .bubble.bubble-tool {
+        padding: 11px 13px;
       }
       .empty-state {
         margin: 2vh auto 0;
@@ -2351,11 +2422,34 @@
         font-size: 12.5px;
       }
       .composer-wrap {
-        padding: 6px 10px calc(10px + env(safe-area-inset-bottom));
+        padding: 6px 10px calc(5px + env(safe-area-inset-bottom) * 0.5);
       }
       .composer {
         padding: 8px 10px 6px;
-        border-radius: 14px;
+        border-radius: 16px;
+      }
+      .composer-main {
+        grid-template-columns: minmax(0, 1fr) auto;
+        grid-template-rows: auto auto;
+        row-gap: 4px;
+      }
+      .composer-input-row {
+        grid-column: 1 / -1;
+        grid-row: 1;
+      }
+      .composer-toolbar-left {
+        grid-column: 1;
+        grid-row: 2;
+      }
+      .composer-toolbar-right {
+        grid-column: 2;
+        grid-row: 2;
+        justify-self: end;
+      }
+      .composer textarea {
+        min-height: 28px;
+        max-height: 38dvh;
+        padding: 4px 2px;
       }
       .batch-inline-card {
         padding: 12px 13px;
@@ -2831,6 +2925,12 @@
     }
 
     /* --- Chat Voice / ASR Input Button --- */
+    .composer-mic-btn[data-ptt="true"] {
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+    }
     .composer-mic-btn.recording {
       color: var(--danger);
       border-color: var(--danger);
@@ -2839,6 +2939,10 @@
     .composer-mic-btn.transcribing {
       color: var(--accent);
       opacity: 0.7;
+    }
+    .composer-send-btn.composer-mic-btn.transcribing {
+      color: #ffffff;
+      opacity: 0.72;
     }
     @keyframes rkllm-mic-pulse {
       0%, 100% { box-shadow: 0 0 0 0 rgba(248, 113, 113, 0.45); }
@@ -2999,14 +3103,23 @@
           ta.style.height = "";
           return;
         }
-        ta.style.height = "auto";
-        ta.style.height = Math.min(ta.scrollHeight, 144) + "px";
+        const isMobile = window.innerWidth <= 640;
+        const maxH = isMobile ? Math.max(140, Math.round(window.innerHeight * 0.38)) : 200;
+        ta.style.height = "0px";
+        ta.style.height = Math.min(ta.scrollHeight, maxH) + "px";
       }
-      document.addEventListener("input", (ev) => {
-        if (ev.target && ev.target.id === "composer-input") {
-          autoResizeComposer();
-        }
-      });
+      function scheduleAutoResizeComposer() {
+        requestAnimationFrame(() => autoResizeComposer());
+      }
+      for (const evName of ["input", "change", "keyup", "compositionend"]) {
+        document.addEventListener(evName, (ev) => {
+          if (ev.target && ev.target.id === "composer-input") {
+            autoResizeComposer();
+            scheduleAutoResizeComposer();
+          }
+        }, true);
+      }
+      window.addEventListener("resize", scheduleAutoResizeComposer);
 
       // --- Swipe-left-to-delete for sidebar chat rows (touch + pointer) ---
       const SWIPE_REVEAL_WIDTH = 84;
@@ -4255,6 +4368,16 @@
           if (navigator.clipboard && navigator.clipboard.writeText) {
             navigator.clipboard.writeText(text).catch(() => {});
           }
+        });
+      }
+
+      if (app.ports.downloadContent) {
+        app.ports.downloadContent.subscribe((req) => {
+          if (!req || typeof req.content !== "string") return;
+          const filename = (typeof req.filename === "string" && req.filename.trim()) ? req.filename.trim() : "output.txt";
+          const mime = (typeof req.mime === "string" && req.mime.trim()) ? req.mime.trim() : "text/plain;charset=utf-8";
+          const blob = new Blob([req.content], { type: mime });
+          triggerBlobDownload(blob, filename);
         });
       }
 
@@ -5739,6 +5862,26 @@
               emitBatchEvent({ type: "export_done", filename: dlName });
               return;
             }
+            if (req.action === "download_item_input") {
+              const resp = await fetchWithHarnessAuth(
+                "/v1/batches/" + encodeURIComponent(req.batchId) + "/items/" + encodeURIComponent(req.itemId) + "/input",
+                { cache: "no-store" },
+                apiKey
+              );
+              if (!resp.ok) {
+                const errData = await resp.json().catch(() => null);
+                const msg = (errData && errData.error && errData.error.message) || ("HTTP " + resp.status);
+                throw new Error(msg);
+              }
+              const blob = await resp.blob();
+              const dlName = parseContentDispositionFilename(
+                resp.headers.get("content-disposition"),
+                req.filename || (req.itemId + ".bin")
+              );
+              triggerBlobDownload(blob, dlName);
+              emitBatchEvent({ type: "export_done", filename: dlName });
+              return;
+            }
             if (req.action === "export") {
               const fmt = req.format || "json";
               const resp = await fetchWithHarnessAuth(
@@ -5780,12 +5923,16 @@
         });
       }
 
-      // --- Chat Voice / Audio ASR Input Bridge ---
+      // --- Chat Voice / Audio ASR Input Bridge (click-toggle + press-and-hold Push-to-Talk) ---
       const chatAudioInput = document.getElementById("chat-audio-input");
       let activeMediaRecorder = null;
       let activeMediaStream = null;
       let recordedAudioChunks = [];
       let activeAudioApiKey = "";
+      let activeAudioAutoSubmit = false;
+      let audioStartPending = false;
+      let audioStopRequested = false;
+      let pttHolding = false;
 
       function emitAudioEvent(payload) {
         if (app.ports.onAudioEvent) {
@@ -5849,7 +5996,7 @@
         }
       }
 
-      async function transcribeAudioBlob(blob, filename, apiKey) {
+      async function transcribeAudioBlob(blob, filename, apiKey, autoSubmit) {
         emitAudioEvent({ type: "transcribing" });
         try {
           let uploadBlob = blob;
@@ -5874,8 +6021,8 @@
           }
           const data = await resp.json();
           const text = typeof data.text === "string" ? data.text : "";
-          emitAudioEvent({ type: "transcript", text });
-          setTimeout(autoResizeComposer, 0);
+          emitAudioEvent({ type: "transcript", text, autoSubmit: Boolean(autoSubmit) });
+          scheduleAutoResizeComposer();
         } catch (err) {
           logErr("chat audio transcription failed", err);
           emitAudioEvent({
@@ -5885,6 +6032,136 @@
         }
       }
 
+      async function startMicRecording(apiKey, autoSubmit) {
+        if (audioStartPending || (activeMediaRecorder && activeMediaRecorder.state !== "inactive")) {
+          return;
+        }
+        activeAudioApiKey = typeof apiKey === "string" ? apiKey : "";
+        activeAudioAutoSubmit = Boolean(autoSubmit);
+        audioStopRequested = false;
+
+        const canRecord = Boolean(
+          navigator.mediaDevices &&
+          typeof navigator.mediaDevices.getUserMedia === "function" &&
+          typeof MediaRecorder !== "undefined"
+        );
+        if (!canRecord) {
+          pttHolding = false;
+          if (chatAudioInput) chatAudioInput.click();
+          else emitAudioEvent({ type: "error", code: "mic_requires_https", message: "Microphone recording requires HTTPS (Secure Context)." });
+          return;
+        }
+        audioStartPending = true;
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          audioStartPending = false;
+          if (audioStopRequested) {
+            for (const track of stream.getTracks()) {
+              try { track.stop(); } catch (_) {}
+            }
+            audioStopRequested = false;
+            emitAudioEvent({ type: "cancelled" });
+            return;
+          }
+          activeMediaStream = stream;
+          recordedAudioChunks = [];
+          const rec = new MediaRecorder(stream);
+          activeMediaRecorder = rec;
+          const submitOnStop = activeAudioAutoSubmit;
+          const keyOnStop = activeAudioApiKey;
+          rec.ondataavailable = (ev) => {
+            if (ev.data && ev.data.size > 0) recordedAudioChunks.push(ev.data);
+          };
+          rec.onstop = async () => {
+            const mime = rec.mimeType || "audio/webm";
+            const chunks = recordedAudioChunks;
+            recordedAudioChunks = [];
+            activeMediaRecorder = null;
+            stopActiveMicStream();
+            if (!chunks.length) {
+              emitAudioEvent({ type: "cancelled" });
+              return;
+            }
+            const blob = new Blob(chunks, { type: mime });
+            await transcribeAudioBlob(blob, "voice.webm", keyOnStop, submitOnStop);
+          };
+          rec.start();
+          emitAudioEvent({ type: "recording", autoSubmit: submitOnStop });
+        } catch (err) {
+          audioStartPending = false;
+          audioStopRequested = false;
+          pttHolding = false;
+          stopActiveMicStream();
+          warn("microphone unavailable, falling back to audio file picker", err);
+          if (chatAudioInput) {
+            chatAudioInput.click();
+          } else {
+            emitAudioEvent({
+              type: "error",
+              code: (err && err.message) ? "" : "mic_permission_denied",
+              message: (err && err.message) ? err.message : "Microphone permission denied."
+            });
+          }
+        }
+      }
+
+      function stopMicRecording() {
+        if (audioStartPending) {
+          audioStopRequested = true;
+          return;
+        }
+        if (activeMediaRecorder && activeMediaRecorder.state !== "inactive") {
+          try { activeMediaRecorder.stop(); } catch (_) {}
+        } else {
+          stopActiveMicStream();
+          emitAudioEvent({ type: "cancelled" });
+        }
+      }
+
+      function releasePttHold() {
+        if (!pttHolding) return;
+        pttHolding = false;
+        window.removeEventListener("pointerup", releasePttHold);
+        window.removeEventListener("pointercancel", releasePttHold);
+        stopMicRecording();
+      }
+
+      document.addEventListener("pointerdown", (ev) => {
+        const btn = ev.target && ev.target.closest ? ev.target.closest('[data-ptt="true"]') : null;
+        if (!btn || btn.disabled) return;
+        if (ev.pointerType === "mouse" && ev.button !== 0) return;
+        ev.preventDefault();
+        pttHolding = true;
+        window.addEventListener("pointerup", releasePttHold);
+        window.addEventListener("pointercancel", releasePttHold);
+        startMicRecording(currentApiKey, true);
+      });
+
+      document.addEventListener("contextmenu", (ev) => {
+        const btn = ev.target && ev.target.closest ? ev.target.closest('[data-ptt="true"]') : null;
+        if (btn) ev.preventDefault();
+      });
+
+      document.addEventListener("keydown", (ev) => {
+        if (ev.repeat || (ev.key !== " " && ev.key !== "Enter")) return;
+        const btn = ev.target && ev.target.closest ? ev.target.closest('[data-ptt="true"]') : null;
+        if (!btn || btn.disabled) return;
+        ev.preventDefault();
+        if (!pttHolding) {
+          pttHolding = true;
+          startMicRecording(currentApiKey, true);
+        }
+      });
+
+      document.addEventListener("keyup", (ev) => {
+        if (ev.key !== " " && ev.key !== "Enter") return;
+        const btn = ev.target && ev.target.closest ? ev.target.closest('[data-ptt="true"]') : null;
+        if (btn && pttHolding) {
+          ev.preventDefault();
+          releasePttHold();
+        }
+      });
+
       if (chatAudioInput) {
         chatAudioInput.addEventListener("change", async () => {
           const files = Array.from(chatAudioInput.files || []);
@@ -5893,71 +6170,19 @@
             emitAudioEvent({ type: "cancelled" });
             return;
           }
-          await transcribeAudioBlob(files[0], files[0].name, activeAudioApiKey);
+          await transcribeAudioBlob(files[0], files[0].name, activeAudioApiKey, activeAudioAutoSubmit);
         });
       }
 
       if (app.ports.audioAction) {
         app.ports.audioAction.subscribe(async (req) => {
           if (!req || !req.action) return;
-          activeAudioApiKey = typeof req.apiKey === "string" ? req.apiKey : "";
           if (req.action === "stop") {
-            if (activeMediaRecorder && activeMediaRecorder.state !== "inactive") {
-              try { activeMediaRecorder.stop(); } catch (_) {}
-            } else {
-              stopActiveMicStream();
-              emitAudioEvent({ type: "cancelled" });
-            }
+            stopMicRecording();
             return;
           }
           if (req.action === "start") {
-            const canRecord = Boolean(
-              navigator.mediaDevices &&
-              typeof navigator.mediaDevices.getUserMedia === "function" &&
-              typeof MediaRecorder !== "undefined"
-            );
-            if (!canRecord) {
-              if (chatAudioInput) chatAudioInput.click();
-              else emitAudioEvent({ type: "error", code: "mic_requires_https", message: "Microphone recording requires HTTPS (Secure Context)." });
-              return;
-            }
-            try {
-              const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-              activeMediaStream = stream;
-              recordedAudioChunks = [];
-              const rec = new MediaRecorder(stream);
-              activeMediaRecorder = rec;
-              rec.ondataavailable = (ev) => {
-                if (ev.data && ev.data.size > 0) recordedAudioChunks.push(ev.data);
-              };
-              rec.onstop = async () => {
-                const mime = rec.mimeType || "audio/webm";
-                const chunks = recordedAudioChunks;
-                recordedAudioChunks = [];
-                activeMediaRecorder = null;
-                stopActiveMicStream();
-                if (!chunks.length) {
-                  emitAudioEvent({ type: "cancelled" });
-                  return;
-                }
-                const blob = new Blob(chunks, { type: mime });
-                await transcribeAudioBlob(blob, "voice.webm", activeAudioApiKey);
-              };
-              rec.start();
-              emitAudioEvent({ type: "recording" });
-            } catch (err) {
-              stopActiveMicStream();
-              warn("microphone unavailable, falling back to audio file picker", err);
-              if (chatAudioInput) {
-                chatAudioInput.click();
-              } else {
-                emitAudioEvent({
-                  type: "error",
-                  code: (err && err.message) ? "" : "mic_permission_denied",
-                  message: (err && err.message) ? err.message : "Microphone permission denied."
-                });
-              }
-            }
+            await startMicRecording(req.apiKey || currentApiKey, false);
           }
         });
       }

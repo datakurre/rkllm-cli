@@ -367,6 +367,16 @@ type alias Translations =
     , batchLoadingCard : String
     , batchItemsHeading : Int -> String
     , batchSubmittedSummary : String -> Int -> String
+    , copyMarkdown : String
+    , copyRaw : String
+    , downloadMarkdown : String
+    , downloadRaw : String
+    , downloadImage : String
+    , downloadOriginal : String
+    , downloadCode : String
+    , voicePttIdleTitle : String
+    , voicePttIdleAria : String
+    , voicePttRecordingNotice : String
 
     -- Transcript Markdown export labels
     , exportMdTitlePrefix : String

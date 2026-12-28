@@ -61,6 +61,9 @@ port removeBinaryFile : String -> Cmd msg
 port copyText : String -> Cmd msg
 
 
+port downloadContent : Encode.Value -> Cmd msg
+
+
 port downloadTranscript : Encode.Value -> Cmd msg
 
 
@@ -454,7 +457,7 @@ defaultImageMetadataCaps =
 
 type AudioInputState
     = AudioIdle
-    | AudioRecording
+    | AudioRecording Bool
     | AudioTranscribing
 
 
@@ -820,7 +823,9 @@ type Msg
     | OpenBatchInChat String
     | ToggleBatchItemsExpanded String
     | DownloadBatchItemMetadata String String String
+    | DownloadBatchItemInput String String String
     | DownloadChatPhotoMetadata String String
+    | DownloadRawOutput String String String
     | NewChat
     | SelectChat String
     | CloseChatTab String
@@ -1053,34 +1058,7 @@ update msg model =
             sendUserMessage promptText { model | draft = "" }
 
         SendPrompt ->
-            if model.batchForm.uploading || model.preparingChatFiles then
-                ( model, Cmd.none )
-
-            else if isBatchModeActive model then
-                submitStagedBatch model
-
-            else if not (List.isEmpty model.stagedFiles) then
-                ( { model | preparingChatFiles = True, errorBanner = Nothing }
-                , stagedFileAction
-                    (Encode.object
-                        [ ( "action", Encode.string "prepare_for_chat" )
-                        , ( "ids", Encode.list (Encode.string << .id) model.stagedFiles )
-                        , ( "draft", Encode.string model.draft )
-                        ]
-                    )
-                )
-
-            else
-                let
-                    ( nextModel, cmd ) =
-                        sendUserMessage model.draft model
-                in
-                ( nextModel
-                , Cmd.batch
-                    [ cmd
-                    , stagedFileAction (Encode.object [ ( "action", Encode.string "reset_composer_height" ) ])
-                    ]
-                )
+            submitComposerPrompt model
 
         AbortGeneration ->
             let
@@ -1872,6 +1850,19 @@ update msg model =
                 )
             )
 
+        DownloadBatchItemInput batchId itemId filename ->
+            ( { model | statusNotice = Just (t.batchDownloadingExport filename) }
+            , batchAction
+                (Encode.object
+                    [ ( "action", Encode.string "download_item_input" )
+                    , ( "batchId", Encode.string batchId )
+                    , ( "itemId", Encode.string itemId )
+                    , ( "filename", Encode.string filename )
+                    , ( "apiKey", Encode.string model.settings.apiKey )
+                    ]
+                )
+            )
+
         DownloadChatPhotoMetadata storageKey description ->
             ( { model | statusNotice = Just (t.batchDownloadingExport "image") }
             , stagedFileAction
@@ -1880,6 +1871,17 @@ update msg model =
                     , ( "storageKey", Encode.string storageKey )
                     , ( "description", Encode.string description )
                     , ( "apiKey", Encode.string model.settings.apiKey )
+                    ]
+                )
+            )
+
+        DownloadRawOutput filename mime content ->
+            ( { model | statusNotice = Just (t.batchExportedNotice filename) }
+            , downloadContent
+                (Encode.object
+                    [ ( "filename", Encode.string filename )
+                    , ( "mime", Encode.string mime )
+                    , ( "content", Encode.string content )
                     ]
                 )
             )
@@ -2584,7 +2586,7 @@ update msg model =
                         )
                     )
 
-                AudioRecording ->
+                AudioRecording _ ->
                     ( { model | audioState = AudioTranscribing, statusNotice = Just t.voiceTranscribingStart }
                     , audioAction
                         (Encode.object
@@ -2600,9 +2602,21 @@ update msg model =
         AudioEventReceived rawVal ->
             case Decode.decodeValue (Decode.field "type" Decode.string) rawVal of
                 Ok "recording" ->
+                    let
+                        isPtt =
+                            Decode.decodeValue (Decode.field "autoSubmit" Decode.bool) rawVal
+                                |> Result.withDefault False
+                    in
                     ( { model
-                        | audioState = AudioRecording
-                        , statusNotice = Just t.voiceRecordingNotice
+                        | audioState = AudioRecording isPtt
+                        , statusNotice =
+                            Just
+                                (if isPtt then
+                                    t.voicePttRecordingNotice
+
+                                 else
+                                    t.voiceRecordingNotice
+                                )
                         , errorBanner = Nothing
                       }
                     , Cmd.none
@@ -2624,6 +2638,10 @@ update msg model =
                                 |> Result.withDefault ""
                                 |> String.trim
 
+                        autoSubmitFlag =
+                            Decode.decodeValue (Decode.field "autoSubmit" Decode.bool) rawVal
+                                |> Result.withDefault False
+
                         nextDraft =
                             if String.isEmpty txt then
                                 model.draft
@@ -2633,19 +2651,24 @@ update msg model =
 
                             else
                                 model.draft ++ " " ++ txt
-                    in
-                    ( { model
-                        | audioState = AudioIdle
-                        , draft = nextDraft
-                        , statusNotice =
-                            if String.isEmpty txt then
-                                Just t.voiceNoSpeech
 
-                            else
-                                Just t.voiceTranscribedNotice
-                      }
-                    , Cmd.none
-                    )
+                        readyModel =
+                            { model
+                                | audioState = AudioIdle
+                                , draft = nextDraft
+                                , statusNotice =
+                                    if String.isEmpty txt then
+                                        Just t.voiceNoSpeech
+
+                                    else
+                                        Just t.voiceTranscribedNotice
+                            }
+                    in
+                    if autoSubmitFlag && not (String.isEmpty (String.trim nextDraft)) then
+                        submitComposerPrompt readyModel
+
+                    else
+                        ( readyModel, Cmd.none )
 
                 Ok "cancelled" ->
                     ( { model | audioState = AudioIdle, statusNotice = Nothing }, Cmd.none )
@@ -2733,6 +2756,38 @@ defaultPhotoPromptFor model =
 
         _ ->
             (activeTranslations model).defaultPhotoPrompt
+
+
+submitComposerPrompt : Model -> ( Model, Cmd Msg )
+submitComposerPrompt model =
+    if model.batchForm.uploading || model.preparingChatFiles then
+        ( model, Cmd.none )
+
+    else if isBatchModeActive model then
+        submitStagedBatch model
+
+    else if not (List.isEmpty model.stagedFiles) then
+        ( { model | preparingChatFiles = True, errorBanner = Nothing }
+        , stagedFileAction
+            (Encode.object
+                [ ( "action", Encode.string "prepare_for_chat" )
+                , ( "ids", Encode.list (Encode.string << .id) model.stagedFiles )
+                , ( "draft", Encode.string model.draft )
+                ]
+            )
+        )
+
+    else
+        let
+            ( nextModel, cmd ) =
+                sendUserMessage model.draft model
+        in
+        ( nextModel
+        , Cmd.batch
+            [ cmd
+            , stagedFileAction (Encode.object [ ( "action", Encode.string "reset_composer_height" ) ])
+            ]
+        )
 
 
 sendUserMessage : String -> Model -> ( Model, Cmd Msg )
@@ -4574,6 +4629,44 @@ sidebarBrandTitle model =
             "RKLLM"
 
 
+viewStatusDotButton : Model -> Html Msg
+viewStatusDotButton model =
+    let
+        t =
+            activeTranslations model
+
+        ( dotClass, dotTitle ) =
+            case model.health of
+                HealthLoading ->
+                    ( "status-dot", t.connecting )
+
+                HealthError _ ->
+                    ( "status-dot err", t.serverUnreachableOffline )
+
+                HealthOk h ->
+                    let
+                        isSwitching =
+                            model.switchingModel /= Nothing || h.switchingTo /= Nothing
+                    in
+                    if isSwitching then
+                        ( "status-dot busy", t.switchingModelDot h.model h.offline )
+
+                    else if h.busy || isBusy model then
+                        ( "status-dot busy", t.busyDot h.model h.offline )
+
+                    else
+                        ( "status-dot ok", t.readyDot h.model h.offline )
+    in
+    button
+        [ Attr.type_ "button"
+        , Attr.class "status-dot-btn"
+        , Attr.title dotTitle
+        , Attr.attribute "aria-label" dotTitle
+        , Events.onClick RefreshHealth
+        ]
+        [ span [ Attr.class dotClass, Attr.attribute "aria-hidden" "true" ] [] ]
+
+
 viewSidebar : Model -> Html Msg
 viewSidebar model =
     let
@@ -4609,6 +4702,7 @@ viewSidebar model =
             [ div [ Attr.class "brand" ]
                 [ img [ Attr.src "/icon.svg", Attr.alt (sidebarBrandTitle model) ] []
                 , span [] [ text (sidebarBrandTitle model) ]
+                , viewStatusDotButton model
                 ]
             , div [ Attr.class "sidebar-header-actions" ]
                 [ button
@@ -5423,28 +5517,6 @@ viewTopbar model =
         t =
             I18n.translations lang
 
-        ( dotClass, dotTitle ) =
-            case model.health of
-                HealthLoading ->
-                    ( "status-dot", t.connecting )
-
-                HealthError _ ->
-                    ( "status-dot err", t.serverUnreachableOffline )
-
-                HealthOk h ->
-                    let
-                        isSwitching =
-                            model.switchingModel /= Nothing || h.switchingTo /= Nothing
-                    in
-                    if isSwitching then
-                        ( "status-dot busy", t.switchingModelDot h.model h.offline )
-
-                    else if h.busy || isBusy model then
-                        ( "status-dot busy", t.busyDot h.model h.offline )
-
-                    else
-                        ( "status-dot ok", t.readyDot h.model h.offline )
-
         openTabs =
             model.openTabIds
                 |> List.filterMap (\tid -> conversationById tid model)
@@ -5549,14 +5621,6 @@ viewTopbar model =
                   else
                     text ""
                 ]
-            , button
-                [ Attr.type_ "button"
-                , Attr.class "status-dot-btn"
-                , Attr.title dotTitle
-                , Attr.attribute "aria-label" dotTitle
-                , Events.onClick RefreshHealth
-                ]
-                [ span [ Attr.class dotClass, Attr.attribute "aria-hidden" "true" ] [] ]
             , tabBar
             , queueBadge
             ]
@@ -6232,6 +6296,25 @@ viewMessage lang copiedBlockId isActiveStream maybePendingJob prevWritablePhotos
 
                     else
                         t.toolErrorBadge
+
+                toolCopyId =
+                    "tool-" ++ String.fromInt message.id
+
+                toolCopied =
+                    copiedBlockId == Just toolCopyId
+
+                trimmedOut =
+                    String.trim message.content
+
+                ( toolDlExt, toolDlMime ) =
+                    if String.startsWith "{" trimmedOut || String.startsWith "[" trimmedOut then
+                        ( ".json", "application/json;charset=utf-8" )
+
+                    else
+                        ( ".txt", "text/plain;charset=utf-8" )
+
+                toolDlName =
+                    tName ++ "-" ++ String.fromInt message.id ++ toolDlExt
             in
             div [ Attr.class "msg assistant" ]
                 [ div [ Attr.class "bubble bubble-tool" ]
@@ -6244,6 +6327,40 @@ viewMessage lang copiedBlockId isActiveStream maybePendingJob prevWritablePhotos
                             , span [ Attr.class badgeClass ] [ text badgeText ]
                             ]
                         , div [ Attr.class "tool-body" ] [ text message.content ]
+                        , if not (String.isEmpty trimmedOut) then
+                            div [ Attr.class "output-actions" ]
+                                [ button
+                                    [ Attr.type_ "button"
+                                    , Attr.classList [ ( "output-action-btn", True ), ( "copied", toolCopied ) ]
+                                    , Events.onClick (CopyCode toolCopyId message.content)
+                                    ]
+                                    [ if toolCopied then
+                                        Icons.check 13
+
+                                      else
+                                        Icons.copy 13
+                                    , span []
+                                        [ text
+                                            (if toolCopied then
+                                                t.copied
+
+                                             else
+                                                t.copyRaw
+                                            )
+                                        ]
+                                    ]
+                                , button
+                                    [ Attr.type_ "button"
+                                    , Attr.class "output-action-btn"
+                                    , Events.onClick (DownloadRawOutput toolDlName toolDlMime message.content)
+                                    ]
+                                    [ Icons.download 13
+                                    , span [] [ text t.downloadRaw ]
+                                    ]
+                                ]
+
+                          else
+                            text ""
                         ]
                     , let
                         safeImgs =
@@ -6254,8 +6371,26 @@ viewMessage lang copiedBlockId isActiveStream maybePendingJob prevWritablePhotos
 
                       else
                         div [ Attr.class "tool-images" ]
-                            (List.map
-                                (\srcUrl -> img [ Attr.src srcUrl, Attr.alt t.chartOutputAlt ] [])
+                            (List.indexedMap
+                                (\imgIdx srcUrl ->
+                                    let
+                                        imgName =
+                                            "image-" ++ String.fromInt message.id ++ "-" ++ String.fromInt (imgIdx + 1) ++ ".png"
+                                    in
+                                    div [ Attr.class "tool-image-item" ]
+                                        [ img [ Attr.src srcUrl, Attr.alt t.chartOutputAlt ] []
+                                        , div []
+                                            [ a
+                                                [ Attr.class "output-action-btn"
+                                                , Attr.href srcUrl
+                                                , Attr.download imgName
+                                                ]
+                                                [ Icons.download 13
+                                                , span [] [ text (t.downloadImage ++ " (" ++ imgName ++ ")") ]
+                                                ]
+                                            ]
+                                        ]
+                                )
                                 safeImgs
                             )
                     , let
@@ -6329,6 +6464,21 @@ viewMessage lang copiedBlockId isActiveStream maybePendingJob prevWritablePhotos
 
                         Nothing ->
                             text ""
+
+                hasBodyContent =
+                    not (String.isEmpty (String.trim message.content))
+
+                msgCopyId =
+                    "msg-" ++ String.fromInt message.id
+
+                msgCopied =
+                    copiedBlockId == Just msgCopyId
+
+                thinkCopyId =
+                    "think-" ++ String.fromInt message.id
+
+                thinkCopied =
+                    copiedBlockId == Just thinkCopyId
             in
             div [ Attr.class "msg assistant" ]
                 [ div [ Attr.class "bubble" ]
@@ -6359,52 +6509,113 @@ viewMessage lang copiedBlockId isActiveStream maybePendingJob prevWritablePhotos
                                     ]
                                 ]
                             , div [ Attr.class "thinking-content" ] [ text message.reasoning ]
+                            , if not isActiveStream then
+                                div [ Attr.class "output-actions" ]
+                                    [ button
+                                        [ Attr.type_ "button"
+                                        , Attr.classList [ ( "output-action-btn", True ), ( "copied", thinkCopied ) ]
+                                        , Events.onClick (CopyCode thinkCopyId message.reasoning)
+                                        ]
+                                        [ if thinkCopied then
+                                            Icons.check 13
+
+                                          else
+                                            Icons.copy 13
+                                        , span []
+                                            [ text
+                                                (if thinkCopied then
+                                                    t.copied
+
+                                                 else
+                                                    t.copyRaw
+                                                )
+                                            ]
+                                        ]
+                                    ]
+
+                              else
+                                text ""
                             ]
 
                       else
                         text ""
-                    , div []
-                        (renderMarkdown
-                            t
-                            ("m" ++ String.fromInt message.id)
-                            copiedBlockId
-                            message.content
-                            ++ (if isActiveStream then
-                                    [ span [ Attr.class "cursor", Attr.attribute "aria-hidden" "true" ] [] ]
+                    , if hasBodyContent || isActiveStream then
+                        div []
+                            (renderMarkdown
+                                t
+                                ("m" ++ String.fromInt message.id)
+                                copiedBlockId
+                                message.content
+                                ++ (if isActiveStream then
+                                        [ span [ Attr.class "cursor", Attr.attribute "aria-hidden" "true" ] [] ]
 
-                                else
-                                    []
-                               )
-                        )
+                                    else
+                                        []
+                                   )
+                            )
+
+                      else
+                        text ""
                     , if List.isEmpty message.toolCalls then
                         text ""
 
                       else
-                        div [ Attr.style "margin-top" "8px" ]
-                            (List.map (viewToolCallCard t) message.toolCalls)
-                    , if not isActiveStream && not (String.isEmpty (String.trim message.content)) && not (List.isEmpty prevWritablePhotos) then
-                        div [ Attr.class "chat-meta-dl-row" ]
-                            (List.map
-                                (\pr ->
-                                    button
-                                        [ Attr.type_ "button"
-                                        , Attr.class "btn btn-sm"
-                                        , Attr.title t.downloadWithMetadataTitle
-                                        , Events.onClick (DownloadChatPhotoMetadata pr.storageKey message.content)
-                                        ]
-                                        [ Icons.download 13
-                                        , span []
-                                            [ text
-                                                (if List.length prevWritablePhotos > 1 then
-                                                    t.downloadWithMetadataBtn ++ " (" ++ pr.name ++ ")"
+                        div []
+                            (List.indexedMap (\tcIdx tc -> viewToolCallCard t copiedBlockId ("tc-" ++ String.fromInt message.id ++ "-" ++ String.fromInt tcIdx) tc) message.toolCalls)
+                    , if not isActiveStream && hasBodyContent then
+                        div [ Attr.class "output-actions" ]
+                            ([ button
+                                [ Attr.type_ "button"
+                                , Attr.classList [ ( "output-action-btn", True ), ( "copied", msgCopied ) ]
+                                , Attr.title t.copyMarkdown
+                                , Events.onClick (CopyCode msgCopyId message.content)
+                                ]
+                                [ if msgCopied then
+                                    Icons.check 13
 
-                                                 else
-                                                    t.downloadWithMetadataBtn
-                                                )
+                                  else
+                                    Icons.copy 13
+                                , span []
+                                    [ text
+                                        (if msgCopied then
+                                            t.copied
+
+                                         else
+                                            t.copyMarkdown
+                                        )
+                                    ]
+                                ]
+                             , button
+                                [ Attr.type_ "button"
+                                , Attr.class "output-action-btn"
+                                , Attr.title t.downloadMarkdown
+                                , Events.onClick (DownloadRawOutput ("reply-" ++ String.fromInt message.id ++ ".md") "text/markdown;charset=utf-8" message.content)
+                                ]
+                                [ Icons.download 13
+                                , span [] [ text t.downloadMarkdown ]
+                                ]
+                             ]
+                                ++ List.map
+                                    (\pr ->
+                                        button
+                                            [ Attr.type_ "button"
+                                            , Attr.class "output-action-btn"
+                                            , Attr.title t.downloadWithMetadataTitle
+                                            , Events.onClick (DownloadChatPhotoMetadata pr.storageKey message.content)
                                             ]
-                                        ]
-                                )
-                                prevWritablePhotos
+                                            [ Icons.download 13
+                                            , span []
+                                                [ text
+                                                    (if List.length prevWritablePhotos > 1 then
+                                                        t.downloadWithMetadataBtn ++ " (" ++ pr.name ++ ")"
+
+                                                     else
+                                                        t.downloadWithMetadataBtn
+                                                    )
+                                                ]
+                                            ]
+                                    )
+                                    prevWritablePhotos
                             )
 
                       else
@@ -6419,8 +6630,12 @@ viewMessage lang copiedBlockId isActiveStream maybePendingJob prevWritablePhotos
                 ]
 
 
-viewToolCallCard : I18n.Translations -> ToolCall -> Html Msg
-viewToolCallCard t tc =
+viewToolCallCard : I18n.Translations -> Maybe String -> String -> ToolCall -> Html Msg
+viewToolCallCard t copiedBlockId copyId tc =
+    let
+        isCopied =
+            copiedBlockId == Just copyId
+    in
     details [ Attr.class "tool-card" ]
         [ summary []
             [ span [ Attr.class "summary-label" ]
@@ -6430,6 +6645,32 @@ viewToolCallCard t tc =
             , span [ Attr.class "tool-badge" ] [ text t.toolCallBadge ]
             ]
         , div [ Attr.class "tool-body" ] [ text tc.arguments ]
+        , if not (String.isEmpty (String.trim tc.arguments)) then
+            div [ Attr.class "output-actions" ]
+                [ button
+                    [ Attr.type_ "button"
+                    , Attr.classList [ ( "output-action-btn", True ), ( "copied", isCopied ) ]
+                    , Events.onClick (CopyCode copyId tc.arguments)
+                    ]
+                    [ if isCopied then
+                        Icons.check 13
+
+                      else
+                        Icons.copy 13
+                    , span []
+                        [ text
+                            (if isCopied then
+                                t.copied
+
+                             else
+                                t.copyRaw
+                            )
+                        ]
+                    ]
+                ]
+
+          else
+            text ""
         ]
 
 
@@ -6604,21 +6845,7 @@ viewComposer model =
 
               else
                 text ""
-            , div [ Attr.class "composer-input-row" ]
-                [ textarea
-                    [ Attr.id "composer-input"
-                    , Attr.attribute "aria-label" t.messageInputAria
-                    , Attr.attribute "enterkeyhint" "enter"
-                    , Attr.placeholder composerPlaceholder
-                    , Attr.rows 1
-                    , Attr.value model.draft
-                    , Attr.disabled (model.switchingModel /= Nothing || model.batchForm.uploading)
-                    , Events.onInput UpdateDraft
-                    , onEnterSend SendPrompt
-                    ]
-                    []
-                ]
-            , div [ Attr.class "composer-toolbar" ]
+            , div [ Attr.class "composer-main" ]
                 [ div [ Attr.class "composer-toolbar-left" ]
                     [ button
                         [ Attr.type_ "button"
@@ -6643,41 +6870,52 @@ viewComposer model =
                       else
                         text ""
                     , if caps.asr then
+                        let
+                            isDictating =
+                                model.audioState == AudioRecording False
+                        in
                         button
-                            [ Attr.type_ "button"
+                            [ Attr.id "composer-mic-btn"
+                            , Attr.type_ "button"
                             , Attr.classList
                                 [ ( "btn-icon", True )
                                 , ( "composer-icon-btn", True )
                                 , ( "composer-mic-btn", True )
-                                , ( "recording", model.audioState == AudioRecording )
+                                , ( "recording", isDictating )
                                 , ( "transcribing", model.audioState == AudioTranscribing )
                                 ]
                             , Attr.title
-                                (case model.audioState of
-                                    AudioIdle ->
-                                        t.voiceIdleTitle
+                                (if isDictating then
+                                    t.voiceRecordingTitle
 
-                                    AudioRecording ->
-                                        t.voiceRecordingTitle
+                                 else if model.audioState == AudioTranscribing then
+                                    t.voiceTranscribingTitle
 
-                                    AudioTranscribing ->
-                                        t.voiceTranscribingTitle
+                                 else
+                                    t.voiceIdleTitle
                                 )
                             , Attr.attribute "aria-label"
-                                (case model.audioState of
-                                    AudioIdle ->
-                                        t.voiceIdleAria
+                                (if isDictating then
+                                    t.voiceRecordingAria
 
-                                    AudioRecording ->
-                                        t.voiceRecordingAria
+                                 else if model.audioState == AudioTranscribing then
+                                    t.voiceTranscribingAria
 
-                                    AudioTranscribing ->
-                                        t.voiceTranscribingAria
+                                 else
+                                    t.voiceIdleAria
                                 )
-                            , Attr.disabled (model.switchingModel /= Nothing || model.audioState == AudioTranscribing || model.batchForm.uploading)
+                            , Attr.disabled
+                                (model.switchingModel
+                                    /= Nothing
+                                    || model.audioState
+                                    == AudioRecording True
+                                    || model.audioState
+                                    == AudioTranscribing
+                                    || model.batchForm.uploading
+                                )
                             , Events.onClick ToggleVoiceInput
                             ]
-                            [ if model.audioState == AudioRecording then
+                            [ if isDictating then
                                 Icons.stopSquare 15
 
                               else
@@ -6686,6 +6924,20 @@ viewComposer model =
 
                       else
                         text ""
+                    ]
+                , div [ Attr.class "composer-input-row" ]
+                    [ textarea
+                        [ Attr.id "composer-input"
+                        , Attr.attribute "aria-label" t.messageInputAria
+                        , Attr.attribute "enterkeyhint" "enter"
+                        , Attr.placeholder composerPlaceholder
+                        , Attr.rows (clamp 1 8 (List.length (String.lines model.draft)))
+                        , Attr.value model.draft
+                        , Attr.disabled (model.switchingModel /= Nothing || model.batchForm.uploading)
+                        , Events.onInput UpdateDraft
+                        , onEnterSend SendPrompt
+                        ]
+                        []
                     ]
                 , div [ Attr.class "composer-toolbar-right" ]
                     [ select
@@ -7049,10 +7301,16 @@ viewComposerSendButton model =
         batchMode =
             isBatchModeActive model
 
+        caps =
+            serverCaps model
+
         hasDraftOrFiles =
             not (String.isEmpty (String.trim model.draft))
                 || not (List.isEmpty model.pendingPhotos)
                 || not (List.isEmpty model.stagedFiles)
+
+        isPttRecording =
+            model.audioState == AudioRecording True
 
         actionBtn =
             if batchMode then
@@ -7075,6 +7333,60 @@ viewComposerSendButton model =
                     , Events.onClick AbortGeneration
                     ]
                     [ Icons.stopSquare 14 ]
+
+            else if not hasDraftOrFiles && caps.asr then
+                button
+                    [ Attr.id "composer-ptt-btn"
+                    , Attr.type_ "button"
+                    , Attr.attribute "data-ptt" "true"
+                    , Attr.classList
+                        [ ( "btn-icon", True )
+                        , ( "btn-primary", not isPttRecording )
+                        , ( "btn-danger", isPttRecording )
+                        , ( "composer-send-btn", True )
+                        , ( "composer-mic-btn", True )
+                        , ( "recording", isPttRecording )
+                        , ( "transcribing", model.audioState == AudioTranscribing )
+                        ]
+                    , Attr.title
+                        ((if isPttRecording then
+                            t.voicePttRecordingNotice
+
+                          else if model.audioState == AudioTranscribing then
+                            t.voiceTranscribingTitle
+
+                          else
+                            t.voicePttIdleTitle
+                         )
+                            ++ ctxHint
+                        )
+                    , Attr.attribute "aria-label"
+                        (if isPttRecording then
+                            t.voicePttRecordingNotice
+
+                         else if model.audioState == AudioTranscribing then
+                            t.voiceTranscribingAria
+
+                         else
+                            t.voicePttIdleAria
+                        )
+                    , Attr.disabled
+                        (model.switchingModel
+                            /= Nothing
+                            || model.audioState
+                            == AudioRecording False
+                            || model.audioState
+                            == AudioTranscribing
+                            || model.batchForm.uploading
+                            || model.preparingChatFiles
+                        )
+                    ]
+                    [ if isPttRecording then
+                        Icons.stopSquare 13
+
+                      else
+                        Icons.mic 16
+                    ]
 
             else
                 button
@@ -7692,34 +8004,109 @@ viewBlock t prefix copiedBlockId idx block =
 
                 isCopied =
                     copiedBlockId == Just blockId
+
+                dlExt =
+                    case String.toLower (String.trim lang) of
+                        "python" ->
+                            ".py"
+
+                        "py" ->
+                            ".py"
+
+                        "javascript" ->
+                            ".js"
+
+                        "js" ->
+                            ".js"
+
+                        "typescript" ->
+                            ".ts"
+
+                        "ts" ->
+                            ".ts"
+
+                        "json" ->
+                            ".json"
+
+                        "csv" ->
+                            ".csv"
+
+                        "html" ->
+                            ".html"
+
+                        "css" ->
+                            ".css"
+
+                        "bash" ->
+                            ".sh"
+
+                        "sh" ->
+                            ".sh"
+
+                        "sql" ->
+                            ".sql"
+
+                        "markdown" ->
+                            ".md"
+
+                        "md" ->
+                            ".md"
+
+                        "yaml" ->
+                            ".yaml"
+
+                        "yml" ->
+                            ".yml"
+
+                        "toml" ->
+                            ".toml"
+
+                        "xml" ->
+                            ".xml"
+
+                        _ ->
+                            ".txt"
+
+                dlName =
+                    "snippet-" ++ String.fromInt (idx + 1) ++ dlExt
             in
             div [ Attr.class "code-block" ]
                 [ div [ Attr.class "code-header" ]
                     [ span [] [ text labelText ]
-                    , button
-                        [ Attr.type_ "button"
-                        , Attr.classList [ ( "code-copy", True ), ( "copied", isCopied ) ]
-                        , Attr.title
-                            (if isCopied then
-                                t.copied
+                    , div [ Attr.class "code-header-actions" ]
+                        [ button
+                            [ Attr.type_ "button"
+                            , Attr.class "code-copy"
+                            , Attr.title t.downloadCode
+                            , Attr.attribute "aria-label" t.downloadCode
+                            , Events.onClick (DownloadRawOutput dlName "text/plain;charset=utf-8" content)
+                            ]
+                            [ Icons.download 13 ]
+                        , button
+                            [ Attr.type_ "button"
+                            , Attr.classList [ ( "code-copy", True ), ( "copied", isCopied ) ]
+                            , Attr.title
+                                (if isCopied then
+                                    t.copied
 
-                             else
-                                t.copyCode
-                            )
-                        , Attr.attribute "aria-label"
-                            (if isCopied then
-                                t.copied
+                                 else
+                                    t.copyCode
+                                )
+                            , Attr.attribute "aria-label"
+                                (if isCopied then
+                                    t.copied
 
-                             else
-                                t.copyCode
-                            )
-                        , Events.onClick (CopyCode blockId content)
-                        ]
-                        [ if isCopied then
-                            Icons.check 13
+                                 else
+                                    t.copyCode
+                                )
+                            , Events.onClick (CopyCode blockId content)
+                            ]
+                            [ if isCopied then
+                                Icons.check 13
 
-                          else
-                            Icons.copy 13
+                              else
+                                Icons.copy 13
+                            ]
                         ]
                     ]
                 , pre [] [ code [] [ text content ] ]
@@ -10196,9 +10583,46 @@ viewInlineBatchCard model batchId =
                         )
                     , case detail.reduceText of
                         Just rtxt ->
+                            let
+                                redCopyId =
+                                    "reduce-" ++ s.batchId
+
+                                redCopied =
+                                    model.copiedBlockId == Just redCopyId
+                            in
                             div [ Attr.class "batch-reduce-box" ]
                                 [ strong [] [ text t.batchReduceHeading ]
-                                , pre [ Attr.class "batch-item-output" ] [ text rtxt ]
+                                , div [] (renderMarkdown t redCopyId model.copiedBlockId rtxt)
+                                , div [ Attr.class "output-actions" ]
+                                    [ button
+                                        [ Attr.type_ "button"
+                                        , Attr.classList [ ( "output-action-btn", True ), ( "copied", redCopied ) ]
+                                        , Events.onClick (CopyCode redCopyId rtxt)
+                                        ]
+                                        [ if redCopied then
+                                            Icons.check 13
+
+                                          else
+                                            Icons.copy 13
+                                        , span []
+                                            [ text
+                                                (if redCopied then
+                                                    t.copied
+
+                                                 else
+                                                    t.copyMarkdown
+                                                )
+                                            ]
+                                        ]
+                                    , button
+                                        [ Attr.type_ "button"
+                                        , Attr.class "output-action-btn"
+                                        , Events.onClick (DownloadRawOutput (s.batchId ++ "-synthesis.md") "text/markdown;charset=utf-8" rtxt)
+                                        ]
+                                        [ Icons.download 13
+                                        , span [] [ text t.downloadMarkdown ]
+                                        ]
+                                    ]
                                 ]
 
                         Nothing ->
@@ -10217,7 +10641,7 @@ viewInlineBatchCard model batchId =
                                     else
                                         text ""
                     , div [ Attr.class "batch-items" ]
-                        (List.map (viewBatchInlineItem t s.batchId apiKeyRequired) visibleItems
+                        (List.map (viewBatchInlineItem t model.copiedBlockId s.batchId s.preset apiKeyRequired) visibleItems
                             ++ (if itemCount > 8 then
                                     [ button
                                         [ Attr.type_ "button"
@@ -10241,8 +10665,8 @@ viewInlineBatchCard model batchId =
                     ]
 
 
-viewBatchInlineItem : I18n.Translations -> String -> Bool -> BatchItemView -> Html Msg
-viewBatchInlineItem t batchId apiKeyRequired it =
+viewBatchInlineItem : I18n.Translations -> Maybe String -> String -> String -> Bool -> BatchItemView -> Html Msg
+viewBatchInlineItem t copiedBlockId batchId preset apiKeyRequired it =
     let
         showThumb =
             it.detectedKind == "image"
@@ -10253,25 +10677,102 @@ viewBatchInlineItem t batchId apiKeyRequired it =
         thumbUrl =
             "/v1/batches/" ++ batchId ++ "/items/" ++ it.itemId ++ "/input"
 
-        metaActionHtml =
-            if it.detectedKind /= "image" || it.status /= "completed" then
-                text ""
+        itemCopyId =
+            "bitem-" ++ batchId ++ "-" ++ it.itemId
 
-            else if it.metadataDownloadSupported then
-                div [ Attr.class "batch-item-actions" ]
-                    [ button
-                        [ Attr.type_ "button"
-                        , Attr.class "btn btn-sm"
-                        , Attr.title t.downloadWithMetadataTitle
-                        , Events.onClick (DownloadBatchItemMetadata batchId it.itemId it.filename)
-                        ]
-                        [ Icons.download 13
-                        , span [] [ text t.downloadWithMetadataBtn ]
+        itemCopied =
+            copiedBlockId == Just itemCopyId
+
+        rawOut =
+            String.trim it.rawText
+
+        ( outExt, outMime, copyLabel ) =
+            if preset == "extract_table" || String.startsWith "{" rawOut || String.startsWith "[" rawOut then
+                ( ".json", "application/json;charset=utf-8", t.copyRaw )
+
+            else if preset == "transcribe_audio" then
+                ( ".txt", "text/plain;charset=utf-8", t.copyRaw )
+
+            else
+                ( ".md", "text/markdown;charset=utf-8", t.copyMarkdown )
+
+        outDlName =
+            (if String.isEmpty it.filename then
+                it.itemId
+
+             else
+                it.filename
+            )
+                ++ outExt
+
+        rawActions =
+            if it.status /= "completed" || String.isEmpty rawOut then
+                []
+
+            else
+                [ button
+                    [ Attr.type_ "button"
+                    , Attr.classList [ ( "output-action-btn", True ), ( "copied", itemCopied ) ]
+                    , Events.onClick (CopyCode itemCopyId it.rawText)
+                    ]
+                    [ if itemCopied then
+                        Icons.check 13
+
+                      else
+                        Icons.copy 13
+                    , span []
+                        [ text
+                            (if itemCopied then
+                                t.copied
+
+                             else
+                                copyLabel
+                            )
                         ]
                     ]
+                , button
+                    [ Attr.type_ "button"
+                    , Attr.class "output-action-btn"
+                    , Events.onClick (DownloadRawOutput outDlName outMime it.rawText)
+                    ]
+                    [ Icons.download 13
+                    , span [] [ text (t.downloadRaw ++ " (" ++ outExt ++ ")") ]
+                    ]
+                ]
+
+        imageActions =
+            if it.detectedKind /= "image" || it.status /= "completed" then
+                []
+
+            else if it.metadataDownloadSupported then
+                [ button
+                    [ Attr.type_ "button"
+                    , Attr.class "output-action-btn"
+                    , Attr.title t.downloadWithMetadataTitle
+                    , Events.onClick (DownloadBatchItemMetadata batchId it.itemId it.filename)
+                    ]
+                    [ Icons.download 13
+                    , span [] [ text t.downloadWithMetadataBtn ]
+                    ]
+                ]
 
             else
                 let
+                    origBtn =
+                        if it.metadataDownloadReason /= Just "input_deleted" then
+                            [ button
+                                [ Attr.type_ "button"
+                                , Attr.class "output-action-btn"
+                                , Events.onClick (DownloadBatchItemInput batchId it.itemId it.filename)
+                                ]
+                                [ Icons.download 13
+                                , span [] [ text t.downloadOriginal ]
+                                ]
+                            ]
+
+                        else
+                            []
+
                     hintText =
                         case it.metadataDownloadReason of
                             Just "input_deleted" ->
@@ -10286,12 +10787,16 @@ viewBatchInlineItem t batchId apiKeyRequired it =
                             _ ->
                                 ""
                 in
-                if String.isEmpty hintText then
-                    text ""
+                origBtn
+                    ++ (if String.isEmpty hintText then
+                            []
 
-                else
-                    div [ Attr.class "batch-item-actions" ]
-                        [ span [ Attr.class "batch-item-meta-hint" ] [ text hintText ] ]
+                        else
+                            [ span [ Attr.class "batch-item-meta-hint" ] [ text hintText ] ]
+                       )
+
+        allActions =
+            rawActions ++ imageActions
     in
     details [ Attr.class "batch-item-card", Attr.attribute "open" "" ]
         [ summary [ Attr.class "batch-item-summary" ]
@@ -10333,10 +10838,15 @@ viewBatchInlineItem t batchId apiKeyRequired it =
                 )
 
           else if not (String.isEmpty it.rawText) then
-            pre [ Attr.class "batch-item-output" ] [ text it.rawText ]
+            div [ Attr.style "margin-top" "8px" ]
+                (renderMarkdown t itemCopyId copiedBlockId it.rawText)
 
           else
             text ""
-        , metaActionHtml
+        , if List.isEmpty allActions then
+            text ""
+
+          else
+            div [ Attr.class "batch-item-actions" ] allActions
         ]
 
