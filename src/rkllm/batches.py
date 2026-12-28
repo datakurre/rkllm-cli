@@ -1,7 +1,11 @@
 from dataclasses import dataclass
 from pathlib import Path
+from rkllm.describe import check_image_metadata_support
+from rkllm.describe import DescribeError
+from rkllm.describe import embed_image_metadata_bytes
 from rkllm.describe import format_xmp
 from rkllm.describe import ImageDescriptionResult
+from rkllm.describe import parse_structured_response
 from rkllm.file_convert import choose_libreoffice_target_format
 from rkllm.file_convert import convert_document_with_libreoffice
 from rkllm.file_convert import FileConvertError
@@ -552,6 +556,81 @@ class BatchQueueManager:
             raise BatchError(f"Batch '{batch_id}' not found.", status_code=404)
         return manifest
 
+    def _exports_tmp_dir(self) -> Path:
+        return self.batches_dir / ".exports_tmp"
+
+    def _enrich_item_metadata_support_locked(
+        self,
+        batch_id: str,
+        item: dict[str, Any],
+        *,
+        exiftool_bin: str | None = None,
+    ) -> dict[str, Any]:
+        item_id = str(item.get("item_id") or "")
+        detected_kind = str(item.get("detected_kind") or "").strip().lower()
+        detected_format = str(item.get("detected_format") or "").strip().lower()
+        in_path = (
+            self._item_input_path(batch_id, item_id)
+            if _SAFE_ITEM_ID_RE.fullmatch(item_id)
+            else None
+        )
+        input_exists = (
+            in_path is not None
+            and not bool(item.get("input_deleted"))
+            and in_path.is_file()
+        )
+        if (not detected_kind or not detected_format) and input_exists and in_path is not None:
+            try:
+                with in_path.open("rb") as fp:
+                    head = fp.read(4096)
+                sniffed = sniff_file_format(
+                    head,
+                    filename=str(item.get("filename") or ""),
+                    mime_type=str(item.get("mime_type") or ""),
+                )
+                detected_kind = sniffed.kind
+                detected_format = sniffed.format
+            except OSError:
+                pass
+        item["detected_kind"] = detected_kind or None
+        item["detected_format"] = detected_format or None
+
+        if detected_kind != "image":
+            item["metadata_download_supported"] = False
+            item["metadata_download_reason"] = None
+            return item
+
+        if str(item.get("status") or "") != "completed":
+            item["metadata_download_supported"] = False
+            item["metadata_download_reason"] = "not_completed"
+            return item
+
+        if not input_exists:
+            item["metadata_download_supported"] = False
+            item["metadata_download_reason"] = "input_deleted"
+            return item
+
+        res = item.get("result") if isinstance(item.get("result"), dict) else None
+        if res is None and _SAFE_ITEM_ID_RE.fullmatch(item_id):
+            res = _read_json(self._item_result_path(batch_id, item_id))
+        parsed = res.get("parsed") if isinstance(res, dict) and isinstance(res.get("parsed"), dict) else {}
+        desc_text = str(
+            parsed.get("description") or (res.get("raw_text") if isinstance(res, dict) else "") or ""
+        ).strip()
+        if not desc_text:
+            item["metadata_download_supported"] = False
+            item["metadata_download_reason"] = "no_description"
+            return item
+
+        support = check_image_metadata_support(
+            detected_format,
+            detected_kind=detected_kind,
+            exiftool_bin=exiftool_bin,
+        )
+        item["metadata_download_supported"] = support.supported
+        item["metadata_download_reason"] = support.reason
+        return item
+
     def _load_all_items_locked(
         self, batch_id: str, *, include_results: bool = False
     ) -> list[dict[str, Any]]:
@@ -570,6 +649,7 @@ class BatchQueueManager:
                     res = _read_json(self._item_result_path(batch_id, item_id))
                     if res is not None:
                         item_copy["result"] = res
+                self._enrich_item_metadata_support_locked(batch_id, item_copy)
             items.append(item_copy)
         items.sort(key=lambda x: int(x.get("index") or 0))
         return items
@@ -776,11 +856,23 @@ class BatchQueueManager:
             tmp_in.write_bytes(payload_bytes)
             os.replace(tmp_in, in_path)
 
+            if source_url:
+                detected_kind, detected_format = "text", "url"
+            else:
+                sniffed = sniff_file_format(
+                    payload_bytes[:4096],
+                    filename=safe_name,
+                    mime_type=(mime_type or "").strip(),
+                )
+                detected_kind, detected_format = sniffed.kind, sniffed.format
+
             meta: dict[str, Any] = {
                 "item_id": item_id,
                 "index": idx,
                 "filename": safe_name,
                 "mime_type": (mime_type or "application/octet-stream").strip(),
+                "detected_kind": detected_kind,
+                "detected_format": detected_format,
                 "size_bytes": len(payload_bytes),
                 "source_url": (source_url or "").strip() or None,
                 "client_item_id": (client_item_id or "").strip() or None,
@@ -837,8 +929,12 @@ class BatchQueueManager:
                 raise BatchError(
                     f"Cannot pause terminal batch '{batch_id}'.", status_code=409
                 )
+            now = round(time.time(), 3)
             manifest["status"] = "paused"
-            manifest["updated_at"] = round(time.time(), 3)
+            manifest["updated_at"] = now
+            manifest["expires_at"] = round(
+                now + float(manifest.get("ttl_seconds") or self.ttl_seconds), 3
+            )
             _atomic_write_json(self._manifest_path(batch_id), manifest)
         self._publish(batch_id, {"type": "batch_status", "batch": manifest})
         return dict(manifest)
@@ -852,6 +948,7 @@ class BatchQueueManager:
                     status_code=409,
                 )
             manifest["status"] = "queued"
+            manifest["expires_at"] = None
             manifest["updated_at"] = round(time.time(), 3)
             _atomic_write_json(self._manifest_path(batch_id), manifest)
         self._publish(batch_id, {"type": "batch_status", "batch": manifest})
@@ -1110,12 +1207,15 @@ class BatchQueueManager:
 
             self._refresh_counts_locked(batch_id, manifest)
             _atomic_write_json(self._manifest_path(batch_id), manifest)
+            event_item = self._enrich_item_metadata_support_locked(
+                batch_id, {**meta, "result": result_obj}
+            )
             self._publish(
                 batch_id,
                 {
                     "type": "item_completed",
                     "batch": manifest,
-                    "item": {**meta, "result": result_obj},
+                    "item": event_item,
                 },
             )
             self._finalize_batch_locked(batch_id, manifest)
@@ -1384,12 +1484,237 @@ class BatchQueueManager:
                 f"{batch_id}-xmp.zip",
             )
 
+        if norm_fmt in ("images-zip", "images_zip"):
+            tmp_path, zip_name = self.export_batch_images_zip_to_file(batch_id)
+            try:
+                content = tmp_path.read_bytes()
+            finally:
+                tmp_path.unlink(missing_ok=True)
+            return (
+                content,
+                "application/zip",
+                zip_name,
+            )
+
         raise BatchError(
-            f"Unsupported export format '{fmt}'. Expected one of: json, jsonl, csv, markdown, xmp-zip."
+            f"Unsupported export format '{fmt}'. Expected one of: json, jsonl, csv, markdown, xmp-zip, images-zip."
         )
 
+    def _build_image_description_result(
+        self,
+        *,
+        filename: str,
+        model: str,
+        result_obj: dict[str, Any],
+    ) -> ImageDescriptionResult:
+        parsed = (
+            result_obj.get("parsed")
+            if isinstance(result_obj.get("parsed"), dict)
+            else {}
+        )
+        raw_text = str(result_obj.get("raw_text") or "").strip()
+        title_val = str(parsed.get("title") or "").strip() or None
+        desc_val = str(parsed.get("description") or "").strip()
+        raw_kws = parsed.get("keywords")
+        keywords: list[str] = []
+        if isinstance(raw_kws, list):
+            keywords = [str(k).strip() for k in raw_kws if str(k).strip()]
+        elif isinstance(raw_kws, str) and raw_kws.strip():
+            keywords = [k.strip() for k in re.split(r"[,;]+", raw_kws) if k.strip()]
+
+        if not desc_val and raw_text:
+            parsed_t, parsed_d, parsed_k = parse_structured_response(raw_text)
+            if not title_val and parsed_t:
+                title_val = parsed_t
+            desc_val = parsed_d or raw_text
+            if not keywords and parsed_k:
+                keywords = parsed_k
+
+        return ImageDescriptionResult(
+            file=filename,
+            model=model,
+            title=title_val,
+            description=desc_val,
+            keywords=keywords,
+        )
+
+    def build_item_image_with_metadata(
+        self,
+        batch_id: str,
+        item_id: str,
+        *,
+        backend: str = "auto",
+        exiftool_bin: str | None = None,
+    ) -> tuple[bytes, str, str, str, list[str]]:
+        """Return (updated_bytes, media_type, original_filename, backend_used, written_fields)."""
+        with self._lock:
+            manifest = self._load_manifest_locked(batch_id)
+            meta = _read_json(self._item_meta_path(batch_id, item_id))
+            if meta is None:
+                raise BatchError(f"Item '{item_id}' not found.", status_code=404)
+            if str(meta.get("status") or "") != "completed":
+                raise BatchError(
+                    f"Item '{item_id}' is not completed (status='{meta.get('status')}').",
+                    status_code=409,
+                )
+            in_path = self._item_input_path(batch_id, item_id)
+            if bool(meta.get("input_deleted")) or not in_path.is_file():
+                raise BatchError(
+                    f"Original input file for '{item_id}' is no longer retained on disk.",
+                    status_code=404,
+                )
+            res = _read_json(self._item_result_path(batch_id, item_id))
+            if res is None:
+                raise BatchError(
+                    f"Description result for '{item_id}' was not found.",
+                    status_code=404,
+                )
+            filename = str(meta.get("filename") or f"{item_id}.jpg")
+            model_name = str(manifest.get("model") or "")
+            raw_bytes = in_path.read_bytes()
+
+        desc_res = self._build_image_description_result(
+            filename=filename,
+            model=model_name,
+            result_obj=res,
+        )
+        if not desc_res.description.strip():
+            raise BatchError(
+                f"Item '{item_id}' has no description text to write into metadata.",
+                status_code=400,
+            )
+
+        try:
+            updated_bytes, used_backend, written_fields, media_type = (
+                embed_image_metadata_bytes(
+                    raw_bytes,
+                    filename=filename,
+                    result=desc_res,
+                    backend=backend,
+                    structured=True,
+                    exiftool_bin=exiftool_bin,
+                    isolated=True,
+                )
+            )
+        except DescribeError as exc:
+            raise BatchError(exc.message, status_code=exc.status_code) from exc
+
+        return updated_bytes, media_type, filename, used_backend, written_fields
+
+    def export_batch_images_zip_to_file(
+        self,
+        batch_id: str,
+        *,
+        backend: str = "auto",
+        exiftool_bin: str | None = None,
+    ) -> tuple[Path, str]:
+        """Build a ZIP_STORED archive of original images with updated metadata on disk."""
+        batch = self.get_batch(batch_id, include_results=True)
+        items = batch.get("items") or []
+        model_name = str(batch.get("model") or "")
+
+        tmp_dir = self._exports_tmp_dir()
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = tmp_dir / f"{batch_id}-{uuid.uuid4().hex[:8]}-images.zip"
+
+        included_images = 0
+        report_lines: list[str] = []
+        used_names: set[str] = set()
+
+        def _unique_arcname(candidate: str) -> str:
+            if candidate not in used_names:
+                used_names.add(candidate)
+                return candidate
+            stem, dot, ext = candidate.rpartition(".")
+            if not dot:
+                stem, ext = candidate, ""
+            idx = 2
+            while True:
+                alt = f"{stem}_{idx}.{ext}" if ext else f"{stem}_{idx}"
+                if alt not in used_names:
+                    used_names.add(alt)
+                    return alt
+                idx += 1
+
+        try:
+            with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_STORED) as zf:
+                for it in items:
+                    if str(it.get("status") or "") != "completed":
+                        continue
+                    if str(it.get("detected_kind") or "") != "image":
+                        continue
+                    item_id = str(it.get("item_id") or "")
+                    if not _SAFE_ITEM_ID_RE.fullmatch(item_id):
+                        continue
+                    in_path = self._item_input_path(batch_id, item_id)
+                    if bool(it.get("input_deleted")) or not in_path.is_file():
+                        report_lines.append(
+                            f"{it.get('filename') or item_id}: skipped (original input deleted)"
+                        )
+                        continue
+                    res = it.get("result")
+                    if not isinstance(res, dict):
+                        continue
+                    fname = _sanitize_filename(
+                        str(it.get("filename") or ""), fallback=f"{item_id}.jpg"
+                    )
+                    raw_bytes = in_path.read_bytes()
+                    desc_res = self._build_image_description_result(
+                        filename=fname,
+                        model=model_name,
+                        result_obj=res,
+                    )
+                    if not desc_res.description.strip():
+                        continue
+                    arc_name = _unique_arcname(fname)
+                    try:
+                        updated_bytes, _used_be, _fields, _mime = (
+                            embed_image_metadata_bytes(
+                                raw_bytes,
+                                filename=fname,
+                                result=desc_res,
+                                backend=backend,
+                                structured=True,
+                                exiftool_bin=exiftool_bin,
+                                isolated=True,
+                            )
+                        )
+                        zf.writestr(arc_name, updated_bytes)
+                        included_images += 1
+                    except DescribeError as exc:
+                        # Format does not allow lossless embedded metadata: preserve original + XMP sidecar
+                        zf.writestr(arc_name, raw_bytes)
+                        xmp_name = _unique_arcname(f"{arc_name}.xmp")
+                        zf.writestr(xmp_name, format_xmp(desc_res).encode("utf-8"))
+                        included_images += 1
+                        report_lines.append(
+                            f"{arc_name}: original preserved + {xmp_name} sidecar ({exc.message})"
+                        )
+
+                if included_images == 0:
+                    raise BatchError(
+                        "No completed image items with retained inputs available for metadata export.",
+                        status_code=400,
+                    )
+                if report_lines:
+                    report_body = (
+                        "Files that could not have embedded metadata written directly:\n"
+                        + "\n".join(report_lines)
+                        + "\n"
+                    )
+                    zf.writestr(
+                        "_metadata_report.txt",
+                        report_body.encode("utf-8"),
+                        compress_type=zipfile.ZIP_DEFLATED,
+                    )
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+        return tmp_path, f"{batch_id}-images.zip"
+
     def cleanup(self, *, now: float | None = None) -> dict[str, int]:
-        """Reap expired uploads, expired terminal batches, orphan dirs, and enforce disk quota."""
+        """Reap expired uploads, expired paused/terminal batches, orphan dirs/exports, and enforce disk quota."""
         ref_now = time.time() if now is None else float(now)
         expired_uploads = 0
         expired_batches = 0
@@ -1407,6 +1732,21 @@ class BatchQueueManager:
 
             surviving: list[tuple[str, dict[str, Any], int]] = []
             for entry in sorted(self.batches_dir.iterdir()):
+                if entry.name == ".exports_tmp" and entry.is_dir():
+                    export_ttl = min(3600.0, self.upload_ttl_seconds)
+                    for tmp_entry in sorted(entry.iterdir()):
+                        try:
+                            age = ref_now - tmp_entry.stat().st_mtime
+                            if age >= export_ttl:
+                                if tmp_entry.is_dir():
+                                    shutil.rmtree(tmp_entry, ignore_errors=True)
+                                else:
+                                    tmp_entry.unlink(missing_ok=True)
+                                orphans_removed += 1
+                        except OSError:
+                            pass
+                    continue
+
                 # Remove stray temp files or unrecognized orphan directories
                 if entry.name.endswith(".tmp") or (
                     not _SAFE_BATCH_ID_RE.fullmatch(entry.name)
@@ -1454,11 +1794,12 @@ class BatchQueueManager:
                         shutil.rmtree(entry, ignore_errors=True)
                         expired_uploads += 1
                         continue
-                elif status in TERMINAL_BATCH_STATUSES:
+                elif status in TERMINAL_BATCH_STATUSES or status == "paused":
+                    base_ts = finished_at if status in TERMINAL_BATCH_STATUSES else updated_at
                     deadline = (
                         float(expires_at)
                         if expires_at is not None
-                        else finished_at + ttl_sec
+                        else base_ts + ttl_sec
                     )
                     if ref_now >= deadline:
                         shutil.rmtree(entry, ignore_errors=True)
@@ -1467,20 +1808,22 @@ class BatchQueueManager:
 
                 surviving.append((entry.name, manifest, _dir_size_bytes(entry)))
 
-            # Enforce global disk quota by evicting oldest terminal batches first
+            # Enforce global disk quota by evicting oldest terminal (then paused) batches first
             total_bytes = sum(sz for _, _, sz in surviving)
             if total_bytes > self.max_bytes:
                 evictable = [
                     (
+                        0 if str(m.get("status") or "") in TERMINAL_BATCH_STATUSES else 1,
                         float(m.get("finished_at") or m.get("updated_at") or 0.0),
                         bid,
                         sz,
                     )
                     for bid, m, sz in surviving
                     if str(m.get("status") or "") in TERMINAL_BATCH_STATUSES
+                    or str(m.get("status") or "") == "paused"
                 ]
-                evictable.sort(key=lambda t: t[0])
-                for _ts, bid, sz in evictable:
+                evictable.sort(key=lambda t: (t[0], t[1]))
+                for _prio, _ts, bid, sz in evictable:
                     if total_bytes <= self.max_bytes:
                         break
                     shutil.rmtree(self._batch_dir(bid), ignore_errors=True)

@@ -345,6 +345,28 @@ type alias Translations =
     , batchReduceHeading : String
     , batchReduceFailedHeading : String
     , batchReduceStatusLine : String -> String
+    , batchesTab : String
+    , modeChat : String
+    , modeBatch : String
+    , modeChatDisabledReason : String
+    , batchMoreOptions : String
+    , batchFewerOptions : String
+    , batchComposerPlaceholder : String
+    , batchStartBtnTitle : String
+    , batchUrlHint : Int -> String
+    , batchRunUrlsBtn : String
+    , batchImagesZipBtn : String
+    , batchImagesZipTitle : String
+    , downloadWithMetadataBtn : String
+    , downloadWithMetadataTitle : String
+    , metadataUnsupportedHint : String -> String
+    , metadataDeletedInputHint : String
+    , metadataExiftoolHint : String
+    , batchDeleteInputsHint : String
+    , batchExpiredMissing : String
+    , batchLoadingCard : String
+    , batchItemsHeading : Int -> String
+    , batchSubmittedSummary : String -> Int -> String
 
     -- Transcript Markdown export labels
     , exportMdTitlePrefix : String

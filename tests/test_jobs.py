@@ -520,3 +520,38 @@ model = "./qwen.rkllm"
     )
     rendered = render_dashboard(snap, color=False)
     assert "queued=3 (wait 14.5s)" in rendered
+
+
+def test_chat_job_manager_ttl_cleanup_terminal_and_awaiting_tool(tmp_path):
+    mgr = ChatJobManager(
+        jobs_dir=tmp_path / "jobs",
+        max_jobs=20,
+        ttl_seconds=120.0,
+        persist_to_disk=True,
+    )
+    job_done, _ = mgr.create_job(
+        model="qwen",
+        client_request_id="req-done",
+        request_payload={"messages": [{"role": "user", "content": "secret prompt"}]},
+    )
+    mgr.finish_completed(job_done, finish_reason="stop", usage={"total_tokens": 5})
+
+    job_tool, _ = mgr.create_job(
+        model="qwen",
+        client_request_id="req-tool",
+        request_payload={"messages": [{"role": "user", "content": "tool prompt"}]},
+    )
+    mgr.suspend_for_tool(job_tool)
+    assert job_tool.status == "awaiting_client_tool"
+
+    # Before TTL elapses, both remain
+    assert mgr.cleanup(now=time.time() + 30.0) == 0
+    assert mgr.get(job_done.job_id) is not None
+    assert mgr.get(job_tool.job_id) is not None
+
+    # After TTL elapses, both terminal AND abandoned awaiting_client_tool jobs are removed from RAM & SQLite
+    evicted = mgr.cleanup(now=time.time() + 300.0)
+    assert evicted == 2
+    assert mgr.get(job_done.job_id) is None
+    assert mgr.get(job_tool.job_id) is None
+    assert mgr.list_jobs() == []

@@ -59,7 +59,11 @@ from rkllm.chat import resolve_chat_template
 from rkllm.config import enable_hf_offline_env
 from rkllm.config import ModelProfile
 from rkllm.config import resolve_checkpoint_enabled
+from rkllm.describe import DescribeError
+from rkllm.describe import embed_image_metadata_bytes
+from rkllm.describe import ImageDescriptionResult
 from rkllm.describe import parse_structured_response
+from rkllm.describe import writable_image_metadata_formats
 from rkllm.file_convert import is_supported_raster_image
 from rkllm.file_convert import sniff_file_format
 from rkllm.jobs import ChatJob
@@ -92,7 +96,9 @@ from rkllm.vision import VisionError
 from rkllm.web_fetch import DEFAULT_MAX_CHARS
 from rkllm.web_fetch import safe_web_fetch
 from rkllm.web_fetch import WebFetchError
+from starlette.background import BackgroundTask
 from typing import Any
+from urllib.parse import quote
 from urllib.parse import urlparse
 import asyncio
 import base64
@@ -1315,20 +1321,19 @@ class RKLLMServerEngine:
         )
 
     def start_batch_worker(self) -> None:
-        if self.batch_manager is None:
-            return
         loop = asyncio.get_running_loop()
-        self.batch_manager.bind_event_loop(loop)
-        self.batch_manager.recover_on_startup()
-        if self._batch_worker_task is None or self._batch_worker_task.done():
-            self._batch_worker_task = loop.create_task(
-                self._batch_worker_loop(), name="rkllm-batch-worker"
-            )
+        if self.batch_manager is not None:
+            self.batch_manager.bind_event_loop(loop)
+            self.batch_manager.recover_on_startup()
+            if self._batch_worker_task is None or self._batch_worker_task.done():
+                self._batch_worker_task = loop.create_task(
+                    self._batch_worker_loop(), name="rkllm-batch-worker"
+                )
+            self.batch_manager.notify_worker()
         if self._batch_reaper_task is None or self._batch_reaper_task.done():
             self._batch_reaper_task = loop.create_task(
-                self._batch_reaper_loop(), name="rkllm-batch-reaper"
+                self._batch_reaper_loop(), name="rkllm-ttl-reaper"
             )
-        self.batch_manager.notify_worker()
 
     async def shutdown_batches(self) -> None:
         tasks: list[asyncio.Task[Any]] = []
@@ -1344,11 +1349,12 @@ class RKLLMServerEngine:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _batch_reaper_loop(self) -> None:
-        assert self.batch_manager is not None
         try:
             while True:
                 await asyncio.sleep(900.0)
-                await asyncio.to_thread(self.batch_manager.cleanup)
+                if self.batch_manager is not None:
+                    await asyncio.to_thread(self.batch_manager.cleanup)
+                await asyncio.to_thread(self.job_manager.cleanup)
         except asyncio.CancelledError:
             return
 
@@ -3520,6 +3526,7 @@ def create_app(
         cache_summary = engine.prompt_cache_manager.stats_summary()
         cache_summary["auto_save"] = engine._inline_auto_prompt_cache_enabled()
         cache_summary["static_path"] = engine.config.prompt_cache_path
+        meta_backend, meta_formats = writable_image_metadata_formats()
         return {
             "status": "ok",
             "model": engine.active_model_name,
@@ -3535,6 +3542,10 @@ def create_app(
                 if engine.batch_manager is not None
                 else None
             ),
+            "image_metadata": {
+                "backend": meta_backend,
+                "writable_formats": meta_formats,
+            },
             "max_context_len": engine.config.max_context_len,
             "chat_template": engine.chat_template,
             "prefix_cache": engine.config.prefix_cache,
@@ -4158,22 +4169,97 @@ def create_app(
             headers=headers,
         )
 
+    def _content_disposition_attachment(filename: str | None, fallback: str) -> str:
+        raw = (filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+        raw = re.sub(r"[\x00-\x1f\x7f\"\\]+", "", raw).strip()
+        if not raw or raw in (".", ".."):
+            raw = fallback
+        raw = raw[:180]
+        ascii_name = re.sub(r"[^A-Za-z0-9._ -]+", "_", raw).strip(" .") or fallback
+        utf8_quoted = quote(raw, safe="")
+        return f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{utf8_quoted}'
+
+    def _unlink_quietly(path: Path) -> None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    @app.get(
+        "/v1/batches/{batch_id}/items/{item_id}/with-metadata",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def get_batch_item_with_metadata_route(batch_id: str, item_id: str):
+        mgr = _require_batch_manager()
+        try:
+            (
+                updated_bytes,
+                media_type,
+                orig_name,
+                used_backend,
+                written_fields,
+            ) = await asyncio.to_thread(
+                mgr.build_item_image_with_metadata, batch_id, item_id
+            )
+        except BatchError as exc:
+            return _openai_error(exc.status_code, exc.message)
+        return Response(
+            content=updated_bytes,
+            media_type=media_type,
+            headers={
+                "Content-Disposition": _content_disposition_attachment(
+                    orig_name, f"{item_id}.jpg"
+                ),
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'; sandbox",
+                "X-RKLLM-Metadata-Backend": used_backend,
+                "X-RKLLM-Metadata-Fields": ",".join(written_fields),
+            },
+        )
+
     @app.get(
         "/v1/batches/{batch_id}/export",
         dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
     )
     async def export_batch_route(batch_id: str, format: str = "json"):
         mgr = _require_batch_manager()
+        norm_fmt = (format or "json").strip().lower()
+        if norm_fmt in ("images-zip", "images_zip"):
+            try:
+                tmp_path, zip_name = await asyncio.to_thread(
+                    mgr.export_batch_images_zip_to_file, batch_id
+                )
+            except BatchError as exc:
+                return _openai_error(exc.status_code, exc.message)
+            return FileResponse(
+                tmp_path,
+                media_type="application/zip",
+                headers={
+                    "Content-Disposition": _content_disposition_attachment(
+                        zip_name, f"{batch_id}-images.zip"
+                    ),
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                    "Content-Security-Policy": "default-src 'none'; sandbox",
+                },
+                background=BackgroundTask(_unlink_quietly, tmp_path),
+            )
         try:
-            content, media_type, fname = mgr.export_batch(batch_id, format)
+            content, media_type, fname = await asyncio.to_thread(
+                mgr.export_batch, batch_id, format
+            )
         except BatchError as exc:
             return _openai_error(exc.status_code, exc.message)
         return Response(
             content=content,
             media_type=media_type,
             headers={
-                "Content-Disposition": f'attachment; filename="{fname}"',
+                "Content-Disposition": _content_disposition_attachment(
+                    fname, f"{batch_id}.dat"
+                ),
                 "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
             },
         )
 
@@ -4378,6 +4464,99 @@ def create_app(
         except PdfExtractError as exc:
             return _openai_error(exc.status_code, exc.message)
         return result.to_dict()
+
+    @app.post(
+        "/v1/tools/embed-image-metadata",
+        dependencies=[Depends(verify_harness_auth)],
+    )
+    async def tools_embed_image_metadata(request: Request):
+        ctype = (request.headers.get("content-type") or "").strip()
+        if not ctype.lower().startswith("multipart/form-data"):
+            return _openai_error(
+                400, "Expected multipart/form-data with 'file' and 'description'."
+            )
+        max_image_bytes = 25 * 1024 * 1024
+        body = await _read_bounded_request_body(request, max_image_bytes + (2 * 1024 * 1024))
+        try:
+            fields, files, _multi = _parse_multipart_form(body, ctype)
+        except Exception as exc:
+            return _openai_error(400, f"Invalid multipart upload: {exc}")
+
+        file_entry = files.get("file") or (
+            next(iter(files.values())) if files else None
+        )
+        if file_entry is None:
+            return _openai_error(400, "Missing 'file' upload.")
+        orig_name, _mime, raw_bytes = file_entry
+        if fields.get("filename"):
+            orig_name = fields["filename"]
+        if len(raw_bytes) > max_image_bytes:
+            return _openai_error(
+                413, "Image exceeds maximum allowed size (25 MiB)."
+            )
+
+        raw_desc = (fields.get("description") or "").strip()
+        raw_title = (fields.get("title") or "").strip() or None
+        raw_keywords = (fields.get("keywords") or "").strip()
+        keywords: list[str] = []
+        if raw_keywords:
+            try:
+                parsed_kw = json.loads(raw_keywords)
+                if isinstance(parsed_kw, list):
+                    keywords = [str(k).strip() for k in parsed_kw if str(k).strip()]
+                elif isinstance(parsed_kw, str) and parsed_kw.strip():
+                    keywords = [
+                        k.strip() for k in re.split(r"[,;]+", parsed_kw) if k.strip()
+                    ]
+            except json.JSONDecodeError:
+                keywords = [
+                    k.strip() for k in re.split(r"[,;]+", raw_keywords) if k.strip()
+                ]
+
+        if not raw_title and not keywords and raw_desc:
+            p_title, p_desc, p_kws = parse_structured_response(raw_desc)
+            if p_title or p_kws:
+                raw_title = p_title
+                raw_desc = p_desc or raw_desc
+                keywords = p_kws
+
+        if not raw_desc:
+            return _openai_error(400, "Non-empty 'description' is required.")
+
+        desc_res = ImageDescriptionResult(
+            file=orig_name or "image",
+            title=raw_title,
+            description=raw_desc,
+            keywords=keywords,
+        )
+        try:
+            updated_bytes, used_backend, written_fields, media_type = (
+                await asyncio.to_thread(
+                    embed_image_metadata_bytes,
+                    raw_bytes,
+                    filename=orig_name or "image",
+                    result=desc_res,
+                    structured=bool(raw_title or keywords),
+                    isolated=True,
+                )
+            )
+        except DescribeError as exc:
+            return _openai_error(exc.status_code, exc.message)
+
+        return Response(
+            content=updated_bytes,
+            media_type=media_type,
+            headers={
+                "Content-Disposition": _content_disposition_attachment(
+                    orig_name, "image.jpg"
+                ),
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'; sandbox",
+                "X-RKLLM-Metadata-Backend": used_backend,
+                "X-RKLLM-Metadata-Fields": ",".join(written_fields),
+            },
+        )
 
     @app.get(
         "/vendor/pyodide/available",

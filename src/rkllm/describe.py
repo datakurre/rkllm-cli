@@ -3,6 +3,8 @@ from dataclasses import field
 from pathlib import Path
 from rkllm.file_convert import convert_image_bytes_to_png
 from rkllm.file_convert import FileConvertError
+from rkllm.file_convert import run_isolated_subprocess
+from rkllm.file_convert import sniff_file_format
 from typing import Any
 from typing import Callable
 from xml.sax.saxutils import escape as xml_escape
@@ -66,6 +68,37 @@ _SIDECAR_EXTENSIONS = {
 
 SUPPORTED_EXIF_BACKENDS = ("auto", "exiftool", "builtin")
 
+# Pixel-lossless metadata writing format allowlists (strictly excludes BMP/ICO/TGA/PNM/QOI/EXR/PSD/SVG
+# and all camera RAW formats including DNG/CR2/NEF/ARW which remain XMP-sidecar-only).
+BUILTIN_WRITABLE_IMAGE_FORMATS: frozenset[str] = frozenset({"jpeg", "png", "webp"})
+EXIFTOOL_WRITABLE_IMAGE_FORMATS: frozenset[str] = frozenset(
+    {"jpeg", "png", "webp", "tiff", "heic", "heif", "avif", "jxl", "gif", "jp2"}
+)
+_IMAGE_FORMAT_EXTENSIONS: dict[str, str] = {
+    "jpeg": ".jpg",
+    "png": ".png",
+    "webp": ".webp",
+    "tiff": ".tiff",
+    "heic": ".heic",
+    "heif": ".heif",
+    "avif": ".avif",
+    "jxl": ".jxl",
+    "gif": ".gif",
+    "jp2": ".jp2",
+}
+_IMAGE_FORMAT_MIMES: dict[str, str] = {
+    "jpeg": "image/jpeg",
+    "png": "image/png",
+    "webp": "image/webp",
+    "tiff": "image/tiff",
+    "heic": "image/heic",
+    "heif": "image/heif",
+    "avif": "image/avif",
+    "jxl": "image/jxl",
+    "gif": "image/gif",
+    "jp2": "image/jp2",
+}
+
 # EXIF tag IDs
 TAG_IMAGE_DESCRIPTION = 0x010E  # 270 (IFD0, ASCII)
 TAG_EXIF_IFD_POINTER = 0x8769  # 34665 (Exif Sub-IFD)
@@ -103,6 +136,20 @@ _JPEG_STANDALONE_MARKERS = frozenset(
 
 class DescribeError(Exception):
     """Raised when image preparation, API request, or EXIF writing fails."""
+
+    def __init__(self, message: str, *, status_code: int = 400):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+
+
+@dataclass(frozen=True)
+class ImageMetadataSupport:
+    supported: bool
+    format: str
+    backend: str | None
+    reason: str | None = None
+    writable_formats: tuple[str, ...] = ()
 
 
 @dataclass
@@ -1053,6 +1100,72 @@ def _write_webp_exif_lossless(
     return written
 
 
+def writable_image_metadata_formats(
+    *,
+    backend: str = "auto",
+    exiftool_bin: str | None = None,
+) -> tuple[str, list[str]]:
+    """Return (resolved_backend, sorted_writable_formats) for lossless image metadata writing."""
+    chosen_backend, _tool = resolve_exif_backend(backend, exiftool_bin=exiftool_bin)
+    allowed = (
+        EXIFTOOL_WRITABLE_IMAGE_FORMATS
+        if chosen_backend == "exiftool"
+        else BUILTIN_WRITABLE_IMAGE_FORMATS
+    )
+    return chosen_backend, sorted(allowed)
+
+
+def check_image_metadata_support(
+    detected_format: str,
+    *,
+    detected_kind: str = "image",
+    backend: str = "auto",
+    exiftool_bin: str | None = None,
+) -> ImageMetadataSupport:
+    """Check whether lossless embedded metadata writing is allowed for a sniffed image format."""
+    norm_kind = (detected_kind or "").strip().lower()
+    norm_fmt = (detected_format or "").strip().lower()
+    chosen_backend, writable_list = writable_image_metadata_formats(
+        backend=backend, exiftool_bin=exiftool_bin
+    )
+    writable_tuple = tuple(writable_list)
+
+    if norm_kind != "image":
+        return ImageMetadataSupport(
+            supported=False,
+            format=norm_fmt or "unknown",
+            backend=chosen_backend,
+            reason="not_an_image",
+            writable_formats=writable_tuple,
+        )
+
+    if norm_fmt in writable_tuple:
+        return ImageMetadataSupport(
+            supported=True,
+            format=norm_fmt,
+            backend=chosen_backend,
+            reason=None,
+            writable_formats=writable_tuple,
+        )
+
+    if norm_fmt in EXIFTOOL_WRITABLE_IMAGE_FORMATS and chosen_backend != "exiftool":
+        return ImageMetadataSupport(
+            supported=False,
+            format=norm_fmt,
+            backend=chosen_backend,
+            reason="exiftool_required",
+            writable_formats=writable_tuple,
+        )
+
+    return ImageMetadataSupport(
+        supported=False,
+        format=norm_fmt or "unknown",
+        backend=chosen_backend,
+        reason="format_unsupported",
+        writable_formats=writable_tuple,
+    )
+
+
 def _write_exif_with_exiftool(
     path: Path,
     result: ImageDescriptionResult,
@@ -1060,6 +1173,7 @@ def _write_exif_with_exiftool(
     *,
     exiftool_bin: str,
     backup: bool = False,
+    isolated: bool = False,
 ) -> list[str]:
     entry: dict[str, Any] = {"SourceFile": str(path)}
     written: list[str] = []
@@ -1098,7 +1212,10 @@ def _write_exif_with_exiftool(
     if not written:
         return []
 
-    fd, tmp_json_name = tempfile.mkstemp(prefix="rkllm-exif-", suffix=".json")
+    json_dir = str(path.parent) if isolated else None
+    fd, tmp_json_name = tempfile.mkstemp(
+        prefix="rkllm-exif-", suffix=".json", dir=json_dir
+    )
     tmp_json_path = Path(tmp_json_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -1116,18 +1233,41 @@ def _write_exif_with_exiftool(
         if not backup:
             cmd.append("-overwrite_original")
         cmd.extend(["--", str(path)])
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or "").strip()
-            raise DescribeError(
-                f"exiftool failed for '{path}' (exit {proc.returncode}): {err}"
+        if isolated:
+            try:
+                res = run_isolated_subprocess(
+                    cmd,
+                    timeout=30.0,
+                    cwd=path.parent,
+                    work_dir=path.parent,
+                )
+            except FileConvertError as exc:
+                raise DescribeError(
+                    f"exiftool failed for '{path.name}': {exc.message}",
+                    status_code=exc.status_code,
+                ) from exc
+            if res.returncode != 0:
+                err = (
+                    (res.stderr or res.stdout or b"")
+                    .decode("utf-8", errors="replace")
+                    .strip()
+                )
+                raise DescribeError(
+                    f"exiftool failed for '{path.name}' (exit {res.returncode}): {err}"
+                )
+        else:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
             )
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout or "").strip()
+                raise DescribeError(
+                    f"exiftool failed for '{path}' (exit {proc.returncode}): {err}"
+                )
     finally:
         tmp_json_path.unlink(missing_ok=True)
     return written
@@ -1142,16 +1282,25 @@ def write_exif_metadata(
     structured: bool = False,
     backup: bool = False,
     exiftool_bin: str | None = None,
+    isolated: bool = False,
+    image_format: str | None = None,
 ) -> tuple[str, list[str]]:
     """Write description (and optional structured tags) losslessly into an image's EXIF/metadata."""
     chosen_backend, resolved_tool = resolve_exif_backend(
         backend, exiftool_bin=exiftool_bin
     )
-    eff_fields = (
-        [f.strip() for f in fields if f.strip()]
-        if fields
-        else _default_exif_fields(result, backend=chosen_backend, structured=structured)
-    )
+    if fields:
+        eff_fields = [f.strip() for f in fields if f.strip()]
+    elif chosen_backend == "exiftool" and (image_format or "").lower() == "gif":
+        eff_fields = ["Comment", "XMP:Description"]
+        if result.title:
+            eff_fields.append("XMP:Title")
+        if result.keywords:
+            eff_fields.append("XMP:Subject")
+    else:
+        eff_fields = _default_exif_fields(
+            result, backend=chosen_backend, structured=structured
+        )
     if not eff_fields:
         return chosen_backend, []
 
@@ -1163,6 +1312,7 @@ def write_exif_metadata(
             eff_fields,
             exiftool_bin=resolved_tool,
             backup=backup,
+            isolated=isolated,
         )
         return "exiftool", written
 
@@ -1185,8 +1335,94 @@ def write_exif_metadata(
 
     raise DescribeError(
         f"Builtin EXIF writer supports JPEG, PNG, and WebP losslessly; "
-        f"for '{path.name}', install exiftool or use '--format xmp --sidecar'."
+        f"for '{path.name}', install exiftool or use '--format xmp --sidecar'.",
+        status_code=415,
     )
+
+
+def embed_image_metadata_bytes(
+    raw_bytes: bytes,
+    *,
+    filename: str = "image",
+    result: ImageDescriptionResult,
+    fields: list[str] | None = None,
+    backend: str = "auto",
+    structured: bool = True,
+    exiftool_bin: str | None = None,
+    isolated: bool = True,
+) -> tuple[bytes, str, list[str], str]:
+    """Return a pixel-lossless copy of raw_bytes with updated EXIF/XMP/IPTC metadata.
+
+    Returns (updated_bytes, backend_used, written_fields, media_type).
+    Raises DescribeError(status_code=415) when the sniffed format does not permit metadata writing.
+    """
+    if not raw_bytes:
+        raise DescribeError("Image file is empty.", status_code=400)
+
+    sniffed = sniff_file_format(raw_bytes, filename=filename)
+    support = check_image_metadata_support(
+        sniffed.format,
+        detected_kind=sniffed.kind,
+        backend=backend,
+        exiftool_bin=exiftool_bin,
+    )
+    if not support.supported:
+        if support.reason == "not_an_image":
+            raise DescribeError(
+                f"File '{filename}' is not a supported raster image (detected {sniffed.kind}/{sniffed.format}).",
+                status_code=415,
+            )
+        if support.reason == "exiftool_required":
+            raise DescribeError(
+                f"Updating metadata in '{sniffed.format}' images requires exiftool on the server.",
+                status_code=415,
+            )
+        raise DescribeError(
+            f"Image format '{sniffed.format}' does not support lossless embedded metadata writing; use an XMP sidecar instead.",
+            status_code=415,
+        )
+
+    ext = _IMAGE_FORMAT_EXTENSIONS.get(sniffed.format, ".bin")
+    media_type = _IMAGE_FORMAT_MIMES.get(sniffed.format, "application/octet-stream")
+
+    with tempfile.TemporaryDirectory(prefix="rkllm-meta-") as tmp_dir:
+        tmp_path = Path(tmp_dir) / f"image{ext}"
+        tmp_path.write_bytes(raw_bytes)
+        try:
+            used_backend, written = write_exif_metadata(
+                tmp_path,
+                result,
+                fields=fields,
+                backend=backend,
+                structured=structured,
+                backup=False,
+                exiftool_bin=exiftool_bin,
+                isolated=isolated,
+                image_format=sniffed.format,
+            )
+        except DescribeError:
+            if (
+                backend == "auto"
+                and support.backend == "exiftool"
+                and sniffed.format in BUILTIN_WRITABLE_IMAGE_FORMATS
+            ):
+                tmp_path.write_bytes(raw_bytes)
+                used_backend, written = write_exif_metadata(
+                    tmp_path,
+                    result,
+                    fields=fields,
+                    backend="builtin",
+                    structured=structured,
+                    backup=False,
+                    isolated=False,
+                    image_format=sniffed.format,
+                )
+            else:
+                raise
+        updated_bytes = tmp_path.read_bytes()
+        if not updated_bytes:
+            raise DescribeError("Metadata writer produced an empty file.", status_code=500)
+        return updated_bytes, used_backend, written, media_type
 
 
 # --- Output formatters ---

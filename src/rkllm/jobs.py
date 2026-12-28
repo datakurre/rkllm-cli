@@ -506,18 +506,26 @@ class ChatJobManager:
 
             self._prune_locked(now)
 
-    def _prune_locked(self, now: float | None = None) -> None:
+    def _prune_locked(self, now: float | None = None) -> int:
         ref_now = time.time() if now is None else now
         expired_ids: list[str] = []
         for jid, job in self._jobs.items():
-            if not job.is_terminal:
-                continue
-            ref_ts = job.finished_at if job.finished_at is not None else job.created_at
-            if (ref_now - ref_ts) > self.ttl_seconds:
-                expired_ids.append(jid)
+            if job.is_terminal:
+                ref_ts = (
+                    job.finished_at if job.finished_at is not None else job.created_at
+                )
+                if (ref_now - ref_ts) > self.ttl_seconds:
+                    expired_ids.append(jid)
+            elif job.status == "awaiting_client_tool":
+                ref_ts = (
+                    job.started_at if job.started_at is not None else job.created_at
+                )
+                if (ref_now - ref_ts) > self.ttl_seconds:
+                    expired_ids.append(jid)
         for jid in expired_ids:
             self._evict_locked(jid)
 
+        evicted = len(expired_ids)
         if len(self._jobs) > self.max_jobs:
             terminal_jobs = [j for j in self._jobs.values() if j.is_terminal]
             terminal_jobs.sort(
@@ -528,6 +536,13 @@ class ChatJobManager:
             excess = len(self._jobs) - self.max_jobs
             for job in terminal_jobs[:excess]:
                 self._evict_locked(job.job_id)
+                evicted += 1
+        return evicted
+
+    def cleanup(self, *, now: float | None = None) -> int:
+        """Prune expired terminal and stale awaiting-tool jobs from memory and SQLite."""
+        with self._lock:
+            return self._prune_locked(now=now)
 
     def _evict_locked(self, job_id: str) -> None:
         job = self._jobs.pop(job_id, None)

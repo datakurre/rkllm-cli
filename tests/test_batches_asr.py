@@ -1490,3 +1490,248 @@ model = "./qwen4b.rkllm"
             ]
             done_msg = ws.receive_json()
             assert done_msg["type"] == "done"
+
+
+def test_batch_image_metadata_downloads_zip_stateless_embed_and_ttl(tmp_path):
+    from PIL import Image
+    from rkllm.describe import read_existing_exif_description
+    import io
+    import zipfile
+
+    m_path = tmp_path / "qwen4b.rkllm"
+    m_path.write_bytes(b"rkllm")
+    v_path = tmp_path / "qwen4b-vision.rknn"
+    v_path.write_bytes(b"rknn")
+
+    fake_llm = MockStreamingRKLLMLib(
+        responses=[
+            '{"title": "Red Lighthouse", "description": "A red lighthouse on a rocky shore.", "keywords": ["lighthouse", "coast", "sea"]}',
+            '{"title": "Blue Boat", "description": "A small blue boat on calm water.", "keywords": ["boat", "water"]}',
+        ]
+    )
+
+    scfg = ServerConfig(
+        model_path=str(m_path),
+        model_name="Qwen/Qwen3.5-4B",
+        vision_model_path=str(v_path),
+        api_key="meta-key",
+        enable_batches=True,
+        batches_dir=str(tmp_path / "batches"),
+        batches_ttl_hours=1.0,
+        batches_upload_ttl_hours=0.5,
+    )
+    engine = RKLLMServerEngine(
+        scfg,
+        rkllm_lib=fake_llm,
+        rknn_lib=MockRKNNLib(width=32, height=32, tokens=2, channels=2, n_outputs=1),
+    )
+    app = create_app(engine)
+    auth = {"Authorization": "Bearer meta-key"}
+
+    jpeg_buf = io.BytesIO()
+    Image.new("RGB", (16, 16), (200, 40, 40)).save(jpeg_buf, format="JPEG")
+    jpeg_bytes = jpeg_buf.getvalue()
+
+    bmp_buf = io.BytesIO()
+    Image.new("RGB", (16, 16), (40, 80, 200)).save(bmp_buf, format="BMP")
+    bmp_bytes = bmp_buf.getvalue()
+
+    async def scenario(_unused):
+        # /health advertises image_metadata backend and writable_formats
+        s_h, _, b_h = await asgi_request(app, "GET", "/health")
+        assert s_h == 200
+        h = json.loads(b_h)
+        assert "image_metadata" in h
+        assert "jpeg" in h["image_metadata"]["writable_formats"]
+        assert "png" in h["image_metadata"]["writable_formats"]
+        assert "webp" in h["image_metadata"]["writable_formats"]
+        assert "bmp" not in h["image_metadata"]["writable_formats"]
+        assert "dng" not in h["image_metadata"]["writable_formats"]
+
+        # Create a describe_images batch with 1 writable JPEG + 1 non-writable BMP
+        mgr = engine.batch_manager
+        assert mgr is not None
+        manifest = mgr.create_batch(
+            preset="describe_images",
+            model="Qwen/Qwen3.5-4B",
+            title="Harbor Photos",
+        )
+        bid = manifest["batch_id"]
+        it_jpg = mgr.add_item(
+            bid, filename="lighthouse.jpg", raw_bytes=jpeg_bytes, mime_type="image/jpeg"
+        )
+        it_bmp = mgr.add_item(
+            bid, filename="boat.bmp", raw_bytes=bmp_bytes, mime_type="image/bmp"
+        )
+        assert it_jpg["detected_kind"] == "image"
+        assert it_jpg["detected_format"] == "jpeg"
+        assert it_bmp["detected_kind"] == "image"
+        assert it_bmp["detected_format"] == "bmp"
+
+        # Before completion, downloading with metadata returns 409
+        s_pre, _, _ = await asgi_request(
+            app,
+            "GET",
+            f"/v1/batches/{bid}/items/{it_jpg['item_id']}/with-metadata",
+            headers=auth,
+        )
+        assert s_pre == 409
+
+        # Mark both completed with structured results
+        mgr.complete_item(
+            bid,
+            it_jpg["item_id"],
+            raw_text='{"title":"Red Lighthouse","description":"A red lighthouse on a rocky shore.","keywords":["lighthouse","coast"]}',
+            parsed={
+                "title": "Red Lighthouse",
+                "description": "A red lighthouse on a rocky shore.",
+                "keywords": ["lighthouse", "coast"],
+            },
+        )
+        mgr.complete_item(
+            bid,
+            it_bmp["item_id"],
+            raw_text='{"title":"Blue Boat","description":"A small blue boat on calm water.","keywords":["boat","water"]}',
+            parsed={
+                "title": "Blue Boat",
+                "description": "A small blue boat on calm water.",
+                "keywords": ["boat", "water"],
+            },
+        )
+
+        # GET /v1/batches/{bid} reports per-item metadata_download_supported accurately
+        s_det, _, b_det = await asgi_request(app, "GET", f"/v1/batches/{bid}", headers=auth)
+        assert s_det == 200
+        detail = json.loads(b_det)
+        items_by_name = {it["filename"]: it for it in detail["items"]}
+        assert items_by_name["lighthouse.jpg"]["metadata_download_supported"] is True
+        assert items_by_name["lighthouse.jpg"]["metadata_download_reason"] is None
+        assert items_by_name["boat.bmp"]["metadata_download_supported"] is False
+        assert items_by_name["boat.bmp"]["metadata_download_reason"] == "format_unsupported"
+
+        # Per-item download for JPEG returns pixel-lossless file with updated metadata
+        s_dl, h_dl, b_dl = await asgi_request(
+            app,
+            "GET",
+            f"/v1/batches/{bid}/items/{it_jpg['item_id']}/with-metadata",
+            headers=auth,
+        )
+        assert s_dl == 200
+        dl_headers = {k.lower(): v for k, v in h_dl.items()}
+        assert "attachment" in dl_headers.get("content-disposition", "")
+        assert "lighthouse.jpg" in dl_headers.get("content-disposition", "")
+        assert dl_headers.get("cache-control") == "no-store"
+        assert dl_headers.get("x-content-type-options") == "nosniff"
+        assert dl_headers.get("x-rkllm-metadata-backend") in ("builtin", "exiftool")
+        out_jpg = tmp_path / "dl_lighthouse.jpg"
+        out_jpg.write_bytes(b_dl)
+        assert read_existing_exif_description(out_jpg) == "A red lighthouse on a rocky shore."
+        with Image.open(io.BytesIO(jpeg_bytes)) as im0, Image.open(io.BytesIO(b_dl)) as im1:
+            assert im0.tobytes() == im1.tobytes()
+
+        # Per-item download for BMP returns 415
+        s_bmp, _, _ = await asgi_request(
+            app,
+            "GET",
+            f"/v1/batches/{bid}/items/{it_bmp['item_id']}/with-metadata",
+            headers=auth,
+        )
+        assert s_bmp == 415
+
+        # Export format=images-zip returns ZIP_STORED with updated JPEG + original BMP + BMP XMP sidecar + report
+        s_zip, h_zip, b_zip = await asgi_request(
+            app, "GET", f"/v1/batches/{bid}/export?format=images-zip", headers=auth
+        )
+        assert s_zip == 200
+        with zipfile.ZipFile(io.BytesIO(b_zip), "r") as zf:
+            names = set(zf.namelist())
+            assert "lighthouse.jpg" in names
+            assert "boat.bmp" in names
+            assert "boat.bmp.xmp" in names
+            assert "_metadata_report.txt" in names
+            assert zf.getinfo("lighthouse.jpg").compress_type == zipfile.ZIP_STORED
+            zip_jpg = tmp_path / "zip_lighthouse.jpg"
+            zip_jpg.write_bytes(zf.read("lighthouse.jpg"))
+            assert read_existing_exif_description(zip_jpg) == "A red lighthouse on a rocky shore."
+
+        # Temp export file was cleaned up immediately by BackgroundTask
+        exports_tmp = mgr.batches_dir / ".exports_tmp"
+        assert not list(exports_tmp.glob("*.zip"))
+
+        # Stateless POST /v1/tools/embed-image-metadata works for JPEG and rejects BMP (415) & missing auth (401)
+        boundary = "----rkllmEmbedMetaBoundary"
+        mp_jpg = b"".join(
+            [
+                f'--{boundary}\r\nContent-Disposition: form-data; name="description"\r\n\r\nChat photo caption.\r\n'.encode(),
+                f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="chat.jpg"\r\nContent-Type: image/jpeg\r\n\r\n'.encode()
+                + jpeg_bytes
+                + b"\r\n",
+                f"--{boundary}--\r\n".encode(),
+            ]
+        )
+        s_unauth, _, _ = await _asgi_raw_request(
+            app,
+            "POST",
+            "/v1/tools/embed-image-metadata",
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            raw_body=mp_jpg,
+        )
+        assert s_unauth == 401
+
+        s_em, h_em, b_em = await _asgi_raw_request(
+            app,
+            "POST",
+            "/v1/tools/embed-image-metadata",
+            headers={**auth, "Content-Type": f"multipart/form-data; boundary={boundary}"},
+            raw_body=mp_jpg,
+        )
+        assert s_em == 200
+        em_jpg = tmp_path / "em_chat.jpg"
+        em_jpg.write_bytes(b_em)
+        assert read_existing_exif_description(em_jpg) == "Chat photo caption."
+
+        mp_bmp = b"".join(
+            [
+                f'--{boundary}\r\nContent-Disposition: form-data; name="description"\r\n\r\nBMP caption.\r\n'.encode(),
+                f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="chat.bmp"\r\nContent-Type: image/bmp\r\n\r\n'.encode()
+                + bmp_bytes
+                + b"\r\n",
+                f"--{boundary}--\r\n".encode(),
+            ]
+        )
+        s_em_bmp, _, _ = await _asgi_raw_request(
+            app,
+            "POST",
+            "/v1/tools/embed-image-metadata",
+            headers={**auth, "Content-Type": f"multipart/form-data; boundary={boundary}"},
+            raw_body=mp_bmp,
+        )
+        assert s_em_bmp == 415
+
+        # TTL enforcement: paused batches, completed batches, and orphaned .exports_tmp files all expire
+        paused_m = mgr.create_batch(
+            preset="describe_images",
+            model="Qwen/Qwen3.5-4B",
+            title="Paused Batch",
+        )
+        p_bid = paused_m["batch_id"]
+        mgr.add_item(p_bid, filename="p.jpg", raw_bytes=jpeg_bytes, mime_type="image/jpeg")
+        mgr.start_batch(p_bid)
+        paused_after = mgr.pause_batch(p_bid)
+        assert paused_after["status"] == "paused"
+        assert paused_after["expires_at"] is not None
+
+        # Create a stale orphan file inside .exports_tmp
+        exports_tmp.mkdir(parents=True, exist_ok=True)
+        stale_export = exports_tmp / "orphan-export.zip"
+        stale_export.write_bytes(b"stale")
+
+        future_now = time.time() + 7200.0
+        reaped = mgr.cleanup(now=future_now)
+        assert reaped["expired_batches"] >= 2  # both completed + paused reaped!
+        assert reaped["orphans_removed"] >= 1
+        assert not (mgr.batches_dir / bid).exists()
+        assert not (mgr.batches_dir / p_bid).exists()
+        assert not stale_export.exists()
+
+    run_with_engine(engine, scenario)

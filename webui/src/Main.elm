@@ -1,6 +1,7 @@
 port module Main exposing (main)
 
 import Browser
+import Dict exposing (Dict)
 import Html exposing (Html, a, aside, button, code, details, div, footer, h1, header, img, input, label, li, main_, option, p, pre, select, span, strong, summary, text, textarea, ul)
 import Html.Attributes as Attr
 import Html.Events as Events
@@ -11,6 +12,7 @@ import I18n.Types exposing (SkippedFileReason(..))
 import Icons
 import Json.Decode as Decode exposing (Decoder)
 import Json.Encode as Encode
+import Set exposing (Set)
 
 
 
@@ -48,6 +50,9 @@ port pickFiles : () -> Cmd msg
 
 
 port pickPhotos : () -> Cmd msg
+
+
+port stagedFileAction : Encode.Value -> Cmd msg
 
 
 port removeBinaryFile : String -> Cmd msg
@@ -93,6 +98,12 @@ port onFilesAttached : (Encode.Value -> msg) -> Sub msg
 
 
 port onPhotosAttached : (Encode.Value -> msg) -> Sub msg
+
+
+port onStagedFiles : (Encode.Value -> msg) -> Sub msg
+
+
+port onChatFilesPrepared : (Encode.Value -> msg) -> Sub msg
 
 
 port onFilesSkipped : (Encode.Value -> msg) -> Sub msg
@@ -178,6 +189,26 @@ type alias AttachedFile =
 type alias AttachedPhoto =
     { name : String
     , dataUrl : String
+    , format : String
+    , storageKey : String
+    }
+
+
+type alias ChatPhotoRef =
+    { name : String
+    , format : String
+    , storageKey : String
+    }
+
+
+type alias StagedFile =
+    { id : String
+    , name : String
+    , size : Int
+    , category : String
+    , format : String
+    , chatCompatible : Bool
+    , previewUrl : String
     }
 
 
@@ -222,6 +253,8 @@ type alias ChatMessage =
     , toolOk : Bool
     , images : List String
     , generatedFiles : List GeneratedFile
+    , photoRefs : List ChatPhotoRef
+    , batchId : Maybe String
     }
 
 
@@ -350,6 +383,10 @@ type alias BatchItemView =
     , error : Maybe String
     , rawText : String
     , parsedFields : List ( String, String )
+    , detectedKind : String
+    , detectedFormat : String
+    , metadataDownloadSupported : Bool
+    , metadataDownloadReason : Maybe String
     }
 
 
@@ -363,18 +400,18 @@ type alias BatchDetail =
 
 type alias BatchForm =
     { preset : String
+    , presetTouched : Bool
     , model : String
     , title : String
     , language : String
     , customLanguage : Bool
     , languageTouched : Bool
-    , prompt : String
     , schemaFields : String
     , reducePrompt : String
-    , urlsText : String
     , ttlHours : String
     , deleteInputsOnComplete : Bool
-    , selectedFiles : List ( String, Int )
+    , moreOpen : Bool
+    , modeOverride : Maybe Bool
     , uploading : Bool
     , uploadDone : Int
     , uploadTotal : Int
@@ -384,27 +421,35 @@ type alias BatchForm =
 defaultBatchForm : String -> BatchForm
 defaultBatchForm defaultLang =
     { preset = "describe_images"
+    , presetTouched = False
     , model = ""
     , title = ""
     , language = defaultLang
     , customLanguage = False
     , languageTouched = False
-    , prompt = ""
     , schemaFields = "date, vendor, total, vat, currency, category, notes"
     , reducePrompt = ""
-    , urlsText = ""
     , ttlHours = "72"
     , deleteInputsOnComplete = False
-    , selectedFiles = []
+    , moreOpen = False
+    , modeOverride = Nothing
     , uploading = False
     , uploadDone = 0
     , uploadTotal = 0
     }
 
 
-type AppView
-    = ChatView
-    | BatchesView
+type alias ImageMetadataCaps =
+    { backend : String
+    , writableFormats : List String
+    }
+
+
+defaultImageMetadataCaps : ImageMetadataCaps
+defaultImageMetadataCaps =
+    { backend = "builtin"
+    , writableFormats = [ "jpeg", "png", "webp" ]
+    }
 
 
 type AudioInputState
@@ -424,6 +469,7 @@ type alias HealthInfo =
     , queue : QueueInfo
     , asyncJobs : Bool
     , batches : Maybe BatchesHealth
+    , imageMetadata : ImageMetadataCaps
     , maxContextLen : Int
     , chatTemplate : String
     , checkpoint : Bool
@@ -461,6 +507,7 @@ type alias PendingApproval =
 
 type DrawerTab
     = ChatsTab
+    | BatchesTab
     | SettingsTab
 
 
@@ -494,6 +541,8 @@ type alias Model =
     , lastUserPrompt : String
     , attachedFiles : List AttachedFile
     , pendingPhotos : List AttachedPhoto
+    , stagedFiles : List StagedFile
+    , preparingChatFiles : Bool
     , editingQueuedId : Maybe Int
     , editingQueuedText : String
     , forceNextPrompt : Bool
@@ -506,10 +555,11 @@ type alias Model =
     , advancedSettingsOpen : Bool
     , openSettingHelp : Maybe String
     , copiedBlockId : Maybe String
-    , appView : AppView
     , batchForm : BatchForm
     , batchList : List BatchSummary
-    , selectedBatch : Maybe BatchDetail
+    , batchesById : Dict String BatchDetail
+    , missingBatchIds : Set String
+    , expandedBatchIds : Set String
     , batchLoading : Bool
     , audioState : AudioInputState
     }
@@ -694,6 +744,8 @@ init rawFlags =
             , lastUserPrompt = ""
             , attachedFiles = []
             , pendingPhotos = []
+            , stagedFiles = []
+            , preparingChatFiles = False
             , editingQueuedId = Nothing
             , editingQueuedText = ""
             , forceNextPrompt = False
@@ -706,16 +758,17 @@ init rawFlags =
             , advancedSettingsOpen = False
             , openSettingHelp = Nothing
             , copiedBlockId = Nothing
-            , appView = ChatView
             , batchForm = defaultBatchForm (defaultBatchLanguageFor flags.browserLanguages initState.settings)
             , batchList = []
-            , selectedBatch = Nothing
+            , batchesById = Dict.empty
+            , missingBatchIds = Set.empty
+            , expandedBatchIds = Set.empty
             , batchLoading = False
             , audioState = AudioIdle
             }
 
         reattachCmds =
-            attachPendingJobsCmd model
+            attachPendingJobsCmd model ++ attachActiveConversationBatchesCmd model
     in
     ( model, Cmd.batch (fetchHealth :: reattachCmds) )
 
@@ -757,6 +810,17 @@ type Msg
     | PickPhotos
     | PhotosAttached Decode.Value
     | RemovePendingPhoto Int
+    | StagedFilesAdded Decode.Value
+    | ChatFilesPrepared Decode.Value
+    | RemoveStagedFile String
+    | ClearStagedFiles
+    | SetComposerBatchMode Bool
+    | ToggleBatchMoreOptions
+    | SubmitUrlBatch
+    | OpenBatchInChat String
+    | ToggleBatchItemsExpanded String
+    | DownloadBatchItemMetadata String String String
+    | DownloadChatPhotoMetadata String String
     | NewChat
     | SelectChat String
     | CloseChatTab String
@@ -789,25 +853,17 @@ type Msg
     | DownloadTranscript String
     | DismissError
     | DismissNotice
-    | SwitchAppView AppView
     | BatchEventReceived Encode.Value
     | RefreshBatches
-    | SelectBatch String
-    | CloseBatchDetail
-    | BatchPickFiles
-    | BatchClearFiles
     | UpdateBatchPreset String
     | UpdateBatchModel String
     | UpdateBatchTitle String
     | SelectBatchLanguageMode String
     | UpdateBatchLanguage String
-    | UpdateBatchPrompt String
     | UpdateBatchSchemaFields String
     | UpdateBatchReducePrompt String
-    | UpdateBatchUrlsText String
     | UpdateBatchTtlHours String
     | ToggleBatchDeleteInputs
-    | SubmitNewBatch
     | TriggerBatchAction String String
     | ExportBatch String String
     | ToggleVoiceInput
@@ -929,10 +985,10 @@ update msg model =
                     ( model, Cmd.none )
 
         BrowserReconnected ->
-            ( model, Cmd.batch (fetchHealth :: attachPendingJobsCmd model) )
+            ( model, Cmd.batch (fetchHealth :: attachPendingJobsCmd model ++ attachActiveConversationBatchesCmd model) )
 
         RefreshHealth ->
-            ( model, Cmd.batch (fetchHealth :: attachPendingJobsCmd model) )
+            ( model, Cmd.batch (fetchHealth :: attachPendingJobsCmd model ++ attachActiveConversationBatchesCmd model) )
 
         ToggleQueuePanel ->
             ( { model | queuePanelOpen = not model.queuePanelOpen }, fetchHealth )
@@ -997,7 +1053,34 @@ update msg model =
             sendUserMessage promptText { model | draft = "" }
 
         SendPrompt ->
-            sendUserMessage model.draft model
+            if model.batchForm.uploading || model.preparingChatFiles then
+                ( model, Cmd.none )
+
+            else if isBatchModeActive model then
+                submitStagedBatch model
+
+            else if not (List.isEmpty model.stagedFiles) then
+                ( { model | preparingChatFiles = True, errorBanner = Nothing }
+                , stagedFileAction
+                    (Encode.object
+                        [ ( "action", Encode.string "prepare_for_chat" )
+                        , ( "ids", Encode.list (Encode.string << .id) model.stagedFiles )
+                        , ( "draft", Encode.string model.draft )
+                        ]
+                    )
+                )
+
+            else
+                let
+                    ( nextModel, cmd ) =
+                        sendUserMessage model.draft model
+                in
+                ( nextModel
+                , Cmd.batch
+                    [ cmd
+                    , stagedFileAction (Encode.object [ ( "action", Encode.string "reset_composer_height" ) ])
+                    ]
+                )
 
         AbortGeneration ->
             let
@@ -1575,6 +1658,232 @@ update msg model =
             in
             ( { model | pendingPhotos = remaining }, Cmd.none )
 
+        StagedFilesAdded rawVal ->
+            case Decode.decodeValue (Decode.list stagedFileDecoder) rawVal of
+                Ok newFiles ->
+                    if List.isEmpty newFiles then
+                        ( model, Cmd.none )
+
+                    else
+                        let
+                            merged =
+                                model.stagedFiles ++ newFiles
+
+                            bf =
+                                model.batchForm
+
+                            inferredPreset =
+                                if bf.presetTouched then
+                                    bf.preset
+
+                                else
+                                    inferPresetForStaged merged
+
+                            nextBf =
+                                { bf
+                                    | preset = inferredPreset
+                                }
+                        in
+                        ( { model
+                            | stagedFiles = merged
+                            , batchForm = nextBf
+                            , errorBanner = Nothing
+                          }
+                        , Cmd.none
+                        )
+
+                Err _ ->
+                    ( model, Cmd.none )
+
+        ChatFilesPrepared rawVal ->
+            case Decode.decodeValue preparedChatFilesDecoder rawVal of
+                Ok res ->
+                    let
+                        visionReady =
+                            case model.health of
+                                HealthOk h ->
+                                    h.vision
+
+                                _ ->
+                                    False
+
+                        safePhotos =
+                            if visionReady then
+                                List.filter (\p -> isSafeDataImageUrl p.dataUrl) res.photos
+
+                            else
+                                []
+
+                        newFileNames =
+                            List.map .name res.files
+
+                        keptFiles =
+                            List.filter (\f -> not (List.member f.name newFileNames)) model.attachedFiles
+
+                        mergedFiles =
+                            keptFiles ++ res.files
+
+                        skipErr =
+                            if not (List.isEmpty res.photos) && not visionReady then
+                                Just t.visionUnavailableError
+
+                            else if not (List.isEmpty res.skipped) then
+                                Just (t.skippedAttachments (List.map (\( fname, reason ) -> t.formatSkippedFile fname reason) res.skipped))
+
+                            else
+                                Nothing
+
+                        bf =
+                            model.batchForm
+
+                        clearedModel =
+                            { model
+                                | stagedFiles = []
+                                , preparingChatFiles = False
+                                , attachedFiles = mergedFiles
+                                , pendingPhotos = List.take 4 (model.pendingPhotos ++ safePhotos)
+                                , batchForm = { bf | modeOverride = Nothing, presetTouched = False, moreOpen = False }
+                                , errorBanner = skipErr
+                            }
+
+                        hasDraftOrPhoto =
+                            not (String.isEmpty (String.trim res.draft)) || not (List.isEmpty clearedModel.pendingPhotos)
+                    in
+                    if hasDraftOrPhoto then
+                        sendUserMessage res.draft clearedModel
+
+                    else
+                        let
+                            notice =
+                                if not (List.isEmpty res.files) then
+                                    Just (t.attachedLocalFiles (List.length res.files))
+
+                                else
+                                    clearedModel.statusNotice
+                        in
+                        ( { clearedModel | statusNotice = notice }, Cmd.none )
+
+                Err _ ->
+                    ( { model | preparingChatFiles = False }, Cmd.none )
+
+        RemoveStagedFile fid ->
+            let
+                remaining =
+                    List.filter (\f -> f.id /= fid) model.stagedFiles
+
+                bf =
+                    model.batchForm
+
+                nextBf =
+                    if List.isEmpty remaining then
+                        { bf | modeOverride = Nothing, presetTouched = False, moreOpen = False }
+
+                    else if bf.presetTouched then
+                        bf
+
+                    else
+                        { bf | preset = inferPresetForStaged remaining }
+            in
+            ( { model | stagedFiles = remaining, batchForm = nextBf }
+            , stagedFileAction
+                (Encode.object
+                    [ ( "action", Encode.string "remove" )
+                    , ( "id", Encode.string fid )
+                    ]
+                )
+            )
+
+        ClearStagedFiles ->
+            let
+                bf =
+                    model.batchForm
+            in
+            ( { model
+                | stagedFiles = []
+                , batchForm = { bf | modeOverride = Nothing, presetTouched = False, moreOpen = False }
+              }
+            , stagedFileAction (Encode.object [ ( "action", Encode.string "clear" ) ])
+            )
+
+        SetComposerBatchMode wantBatch ->
+            let
+                bf =
+                    model.batchForm
+
+                canChat =
+                    canUseChatForStaged model.stagedFiles model
+            in
+            if not wantBatch && not canChat then
+                ( model, Cmd.none )
+
+            else
+                let
+                    nextPreset =
+                        if wantBatch && not bf.presetTouched && not (List.isEmpty model.stagedFiles) then
+                            inferPresetForStaged model.stagedFiles
+
+                        else
+                            bf.preset
+                in
+                ( { model | batchForm = { bf | modeOverride = Just wantBatch, preset = nextPreset } }, Cmd.none )
+
+        ToggleBatchMoreOptions ->
+            let
+                bf =
+                    model.batchForm
+            in
+            ( { model | batchForm = { bf | moreOpen = not bf.moreOpen } }, Cmd.none )
+
+        SubmitUrlBatch ->
+            let
+                urls =
+                    detectBareUrls model.draft
+            in
+            if List.isEmpty urls || model.batchForm.uploading then
+                ( model, Cmd.none )
+
+            else
+                submitUrlDigestBatch urls model
+
+        OpenBatchInChat batchId ->
+            openBatchInChat batchId model
+
+        ToggleBatchItemsExpanded batchId ->
+            let
+                nextSet =
+                    if Set.member batchId model.expandedBatchIds then
+                        Set.remove batchId model.expandedBatchIds
+
+                    else
+                        Set.insert batchId model.expandedBatchIds
+            in
+            ( { model | expandedBatchIds = nextSet }, Cmd.none )
+
+        DownloadBatchItemMetadata batchId itemId filename ->
+            ( { model | statusNotice = Just (t.batchDownloadingExport filename) }
+            , batchAction
+                (Encode.object
+                    [ ( "action", Encode.string "download_item_metadata" )
+                    , ( "batchId", Encode.string batchId )
+                    , ( "itemId", Encode.string itemId )
+                    , ( "filename", Encode.string filename )
+                    , ( "apiKey", Encode.string model.settings.apiKey )
+                    ]
+                )
+            )
+
+        DownloadChatPhotoMetadata storageKey description ->
+            ( { model | statusNotice = Just (t.batchDownloadingExport "image") }
+            , stagedFileAction
+                (Encode.object
+                    [ ( "action", Encode.string "embed_chat_image_metadata" )
+                    , ( "storageKey", Encode.string storageKey )
+                    , ( "description", Encode.string description )
+                    , ( "apiKey", Encode.string model.settings.apiKey )
+                    ]
+                )
+            )
+
         NewChat ->
             if not (canSwitchChat model) then
                 ( model, Cmd.none )
@@ -1648,7 +1957,9 @@ update msg model =
                                             ]
                                         )
                         in
-                        ( updated, Cmd.batch [ persist updated, resetPythonSandbox (), attachCmd, scrollBottom () ] )
+                        ( updated
+                        , Cmd.batch ([ persist updated, resetPythonSandbox (), attachCmd, scrollBottom () ] ++ attachActiveConversationBatchesCmd updated)
+                        )
 
                     Nothing ->
                         let
@@ -1660,10 +1971,12 @@ update msg model =
                                 ( toolModel, toolCmd ) =
                                     processNextToolCall { updated | toolQueue = pendingCalls }
                             in
-                            ( toolModel, Cmd.batch [ resetPythonSandbox (), toolCmd ] )
+                            ( toolModel, Cmd.batch ([ resetPythonSandbox (), toolCmd ] ++ attachActiveConversationBatchesCmd toolModel) )
 
                         else
-                            ( updated, Cmd.batch [ persist updated, resetPythonSandbox (), scrollBottom () ] )
+                            ( updated
+                            , Cmd.batch ([ persist updated, resetPythonSandbox (), scrollBottom () ] ++ attachActiveConversationBatchesCmd updated)
+                            )
 
         CloseChatTab cid ->
             let
@@ -1913,7 +2226,18 @@ update msg model =
             ( { model | sidebarOpen = False, openSettingHelp = Nothing }, Cmd.none )
 
         SelectDrawerTab tab ->
-            ( { model | drawerTab = tab, openSettingHelp = Nothing }, Cmd.none )
+            if tab == BatchesTab then
+                ( { model | drawerTab = tab, openSettingHelp = Nothing, batchLoading = True }
+                , batchAction
+                    (Encode.object
+                        [ ( "action", Encode.string "list" )
+                        , ( "apiKey", Encode.string model.settings.apiKey )
+                        ]
+                    )
+                )
+
+            else
+                ( { model | drawerTab = tab, openSettingHelp = Nothing }, Cmd.none )
 
         ToggleAdvancedSettings ->
             ( { model | advancedSettingsOpen = not model.advancedSettingsOpen }, Cmd.none )
@@ -2120,45 +2444,6 @@ update msg model =
         DismissNotice ->
             ( { model | statusNotice = Nothing }, Cmd.none )
 
-        SwitchAppView targetView ->
-            let
-                updatedForm =
-                    if String.isEmpty model.batchForm.model then
-                        case model.health of
-                            HealthOk h ->
-                                let
-                                    bf =
-                                        model.batchForm
-                                in
-                                { bf | model = h.model }
-
-                            _ ->
-                                model.batchForm
-
-                    else
-                        model.batchForm
-
-                cmd =
-                    if targetView == BatchesView then
-                        batchAction
-                            (Encode.object
-                                [ ( "action", Encode.string "list" )
-                                , ( "apiKey", Encode.string model.settings.apiKey )
-                                ]
-                            )
-
-                    else
-                        batchAction (Encode.object [ ( "action", Encode.string "unsubscribe" ) ])
-            in
-            ( { model
-                | appView = targetView
-                , batchForm = updatedForm
-                , batchLoading = targetView == BatchesView
-                , sidebarOpen = False
-              }
-            , cmd
-            )
-
         RefreshBatches ->
             ( { model | batchLoading = True }
             , batchAction
@@ -2169,62 +2454,12 @@ update msg model =
                 )
             )
 
-        SelectBatch batchId ->
-            ( { model | batchLoading = True }
-            , batchAction
-                (Encode.object
-                    [ ( "action", Encode.string "get" )
-                    , ( "batchId", Encode.string batchId )
-                    , ( "apiKey", Encode.string model.settings.apiKey )
-                    ]
-                )
-            )
-
-        CloseBatchDetail ->
-            ( { model | selectedBatch = Nothing }
-            , batchAction (Encode.object [ ( "action", Encode.string "unsubscribe" ) ])
-            )
-
-        BatchPickFiles ->
-            let
-                acceptStr =
-                    case model.batchForm.preset of
-                        "describe_images" ->
-                            "image/*,.jpg,.jpeg,.png,.webp,.gif,.avif,.heic,.heif,.jxl,.tif,.tiff,.bmp"
-
-                        "transcribe_audio" ->
-                            "audio/*,.wav,.mp3,.m4a,.ogg,.opus,.flac,.webm"
-
-                        "summarize_docs" ->
-                            ".pdf,.docx,.doc,.pptx,.ppt,.xlsx,.xls,.odt,.ods,.odp,.rtf,.txt,.md,.html,.csv,.json"
-
-                        _ ->
-                            "image/*,.avif,.heic,.heif,.jxl,.tif,.tiff,.bmp,.pdf,.docx,.doc,.pptx,.ppt,.xlsx,.xls,.odt,.ods,.odp,.rtf,.txt,.md,.html,.csv,.json,audio/*"
-            in
-            ( model
-            , batchAction
-                (Encode.object
-                    [ ( "action", Encode.string "pick_files" )
-                    , ( "accept", Encode.string acceptStr )
-                    ]
-                )
-            )
-
-        BatchClearFiles ->
-            let
-                bf =
-                    model.batchForm
-            in
-            ( { model | batchForm = { bf | selectedFiles = [] } }
-            , batchAction (Encode.object [ ( "action", Encode.string "clear_files" ) ])
-            )
-
         UpdateBatchPreset val ->
             let
                 bf =
                     model.batchForm
             in
-            ( { model | batchForm = { bf | preset = val } }, Cmd.none )
+            ( { model | batchForm = { bf | preset = val, presetTouched = True } }, Cmd.none )
 
         UpdateBatchModel val ->
             let
@@ -2281,13 +2516,6 @@ update msg model =
             in
             ( { model | batchForm = { bf | language = val, languageTouched = True } }, Cmd.none )
 
-        UpdateBatchPrompt val ->
-            let
-                bf =
-                    model.batchForm
-            in
-            ( { model | batchForm = { bf | prompt = val } }, Cmd.none )
-
         UpdateBatchSchemaFields val ->
             let
                 bf =
@@ -2301,13 +2529,6 @@ update msg model =
                     model.batchForm
             in
             ( { model | batchForm = { bf | reducePrompt = val } }, Cmd.none )
-
-        UpdateBatchUrlsText val ->
-            let
-                bf =
-                    model.batchForm
-            in
-            ( { model | batchForm = { bf | urlsText = val } }, Cmd.none )
 
         UpdateBatchTtlHours val ->
             let
@@ -2324,90 +2545,6 @@ update msg model =
             ( { model | batchForm = { bf | deleteInputsOnComplete = not bf.deleteInputsOnComplete } }
             , Cmd.none
             )
-
-        SubmitNewBatch ->
-            let
-                bf =
-                    model.batchForm
-
-                chosenModel =
-                    if not (String.isEmpty (String.trim bf.model)) then
-                        String.trim bf.model
-
-                    else
-                        case model.health of
-                            HealthOk h ->
-                                h.model
-
-                            _ ->
-                                ""
-
-                urls =
-                    bf.urlsText
-                        |> String.lines
-                        |> List.map String.trim
-                        |> List.filter (not << String.isEmpty)
-
-                schemaList =
-                    if bf.preset == "extract_table" || (bf.preset == "custom" && not (String.isEmpty (String.trim bf.schemaFields))) then
-                        bf.schemaFields
-                            |> String.split ","
-                            |> List.map String.trim
-                            |> List.filter (not << String.isEmpty)
-
-                    else
-                        []
-
-                ttlNum =
-                    String.toFloat (String.trim bf.ttlHours) |> Maybe.withDefault 72
-            in
-            if bf.preset == "url_digest" && List.isEmpty urls then
-                ( { model | errorBanner = Just t.batchNeedUrlError }, Cmd.none )
-
-            else if bf.preset /= "url_digest" && List.isEmpty bf.selectedFiles then
-                ( { model | errorBanner = Just t.batchNeedFileError }, Cmd.none )
-
-            else
-                let
-                    totalItems =
-                        if bf.preset == "url_digest" then
-                            List.length urls
-
-                        else
-                            List.length bf.selectedFiles
-
-                    effectiveBatchLang =
-                        let
-                            trimmedLang =
-                                String.trim bf.language
-                        in
-                        if String.isEmpty trimmedLang then
-                            defaultBatchLanguageFor model.browserLanguages model.settings
-
-                        else
-                            trimmedLang
-                in
-                ( { model
-                    | batchForm = { bf | uploading = True, uploadDone = 0, uploadTotal = totalItems }
-                    , errorBanner = Nothing
-                  }
-                , batchAction
-                    (Encode.object
-                        [ ( "action", Encode.string "create_and_start" )
-                        , ( "apiKey", Encode.string model.settings.apiKey )
-                        , ( "preset", Encode.string bf.preset )
-                        , ( "model", Encode.string chosenModel )
-                        , ( "title", Encode.string (String.trim bf.title) )
-                        , ( "language", Encode.string effectiveBatchLang )
-                        , ( "prompt", Encode.string (String.trim bf.prompt) )
-                        , ( "schemaFields", Encode.list Encode.string schemaList )
-                        , ( "reducePrompt", Encode.string (String.trim bf.reducePrompt) )
-                        , ( "urls", Encode.list Encode.string urls )
-                        , ( "ttlHours", Encode.float ttlNum )
-                        , ( "deleteInputsOnComplete", Encode.bool bf.deleteInputsOnComplete )
-                        ]
-                    )
-                )
 
         TriggerBatchAction actionName batchId ->
             ( model
@@ -2649,6 +2786,17 @@ sendPreparedPrompt effectiveContent photos model =
         photoUrls =
             List.map .dataUrl photos
 
+        photoRefs =
+            List.filterMap
+                (\p ->
+                    if String.isEmpty p.storageKey then
+                        Nothing
+
+                    else
+                        Just { name = p.name, format = p.format, storageKey = p.storageKey }
+                )
+                photos
+
         userMsg =
             { id = model.nextMsgId
             , role = UserRole
@@ -2661,6 +2809,8 @@ sendPreparedPrompt effectiveContent photos model =
             , toolOk = True
             , images = photoUrls
             , generatedFiles = []
+            , photoRefs = photoRefs
+            , batchId = Nothing
             }
 
         assistantMsg =
@@ -2772,6 +2922,8 @@ emptyAssistantMessage msgId =
     , toolOk = True
     , images = []
     , generatedFiles = []
+    , photoRefs = []
+    , batchId = Nothing
     }
 
 
@@ -2784,6 +2936,7 @@ launchAssistantStream placeholderId model =
         rawActiveMessages =
             conv.messages
                 |> List.filter (\m -> m.id /= placeholderId)
+                |> List.map (hydrateBatchMessageForPrompt model.batchesById)
 
         healthCtx =
             case model.health of
@@ -3767,6 +3920,8 @@ appendToolResultMessage res model =
             , toolOk = res.ok
             , images = res.images
             , generatedFiles = res.generatedFiles
+            , photoRefs = []
+            , batchId = Nothing
             }
 
         updatedConvs =
@@ -4288,6 +4443,8 @@ subscriptions _ =
         , onToolResult ToolResultReceived
         , onFilesAttached FilesAttached
         , onPhotosAttached PhotosAttached
+        , onStagedFiles StagedFilesAdded
+        , onChatFilesPrepared ChatFilesPrepared
         , onFilesSkipped FilesSkipped
         , onSwipeDelete DeleteChat
         , onBatchEvent BatchEventReceived
@@ -4326,20 +4483,11 @@ view model =
             []
         , viewSidebar model
         , main_ [ Attr.id "main-content", Attr.tabindex -1, Attr.class "main" ]
-            (case model.appView of
-                ChatView ->
-                    [ viewTopbar model
-                    , viewQueuePanel model
-                    , viewMessages model conv
-                    , viewComposer model
-                    ]
-
-                BatchesView ->
-                    [ viewTopbar model
-                    , viewQueuePanel model
-                    , viewBatchesWorkspace model
-                    ]
-            )
+            [ viewTopbar model
+            , viewQueuePanel model
+            , viewMessages model conv
+            , viewComposer model
+            ]
         ]
 
 
@@ -4551,6 +4699,49 @@ viewSidebar model =
                 [ Icons.messageSquare 14
                 , span [] [ text t.chats ]
                 ]
+            , if isBatchesEnabled model then
+                let
+                    activeBatchCount =
+                        case model.health of
+                            HealthOk h ->
+                                h.batches |> Maybe.map .activeBatches |> Maybe.withDefault 0
+
+                            _ ->
+                                0
+                in
+                button
+                    [ Attr.type_ "button"
+                    , Attr.id "drawer-tab-batches"
+                    , Attr.classList [ ( "drawer-tab", True ), ( "active", model.drawerTab == BatchesTab ) ]
+                    , Attr.attribute "role" "tab"
+                    , Attr.attribute "aria-controls" "drawer-tabpanel-batches"
+                    , Attr.tabindex
+                        (if model.drawerTab == BatchesTab then
+                            0
+
+                         else
+                            -1
+                        )
+                    , Attr.attribute "aria-selected"
+                        (if model.drawerTab == BatchesTab then
+                            "true"
+
+                         else
+                            "false"
+                        )
+                    , Events.onClick (SelectDrawerTab BatchesTab)
+                    ]
+                    [ Icons.fileText 14
+                    , span [] [ text t.batchesTab ]
+                    , if activeBatchCount > 0 then
+                        span [ Attr.class "drawer-tab-badge" ] [ text (String.fromInt activeBatchCount) ]
+
+                      else
+                        text ""
+                    ]
+
+              else
+                text ""
             , button
                 [ Attr.type_ "button"
                 , Attr.id "drawer-tab-settings"
@@ -4586,6 +4777,9 @@ viewSidebar model =
                     , Attr.attribute "aria-labelledby" "drawer-tab-chats"
                     ]
                     (List.map (\conv -> ( conv.id, viewChatItem model conv )) model.conversations)
+
+            BatchesTab ->
+                viewDrawerBatches model
 
             SettingsTab ->
                 viewDrawerSettings model caps
@@ -5368,41 +5562,6 @@ viewTopbar model =
             ]
         , div [ Attr.class "topbar-right" ]
             [ viewContextBadge model
-            , let
-                activeBatchCount =
-                    case model.health of
-                        HealthOk h ->
-                            h.batches |> Maybe.map .activeBatches |> Maybe.withDefault 0
-
-                        _ ->
-                            0
-
-                nextView =
-                    if model.appView == BatchesView then
-                        ChatView
-
-                    else
-                        BatchesView
-              in
-              button
-                [ Attr.type_ "button"
-                , Attr.classList
-                    [ ( "batches-nav-btn", True )
-                    , ( "active", model.appView == BatchesView )
-                    ]
-                , Attr.title t.batchesNavTooltip
-                , Attr.attribute "aria-pressed"
-                    (if model.appView == BatchesView then
-                        "true"
-
-                     else
-                        "false"
-                    )
-                , Events.onClick (SwitchAppView nextView)
-                ]
-                [ Icons.fileText 14
-                , span [] [ text (t.batchesNavLabel activeBatchCount) ]
-                ]
             , button
                 [ Attr.type_ "button"
                 , Attr.class "btn-icon"
@@ -5794,6 +5953,24 @@ viewMessages model conv =
             let
                 total =
                     List.length conv.messages
+
+                writableFormats =
+                    case model.health of
+                        HealthOk h ->
+                            h.imageMetadata.writableFormats
+
+                        _ ->
+                            defaultImageMetadataCaps.writableFormats
+
+                msgList =
+                    conv.messages
+
+                prevMsgAt i =
+                    if i <= 0 then
+                        Nothing
+
+                    else
+                        msgList |> List.drop (i - 1) |> List.head
             in
             div [ Attr.class "messages-inner" ]
                 (h1 [ Attr.class "sr-only" ] [ text (conversationTitle t conv) ]
@@ -5814,15 +5991,34 @@ viewMessages model conv =
 
                                 isActiveStream =
                                     (model.streaming && idx == total - 1) || (msgPendingJob /= Nothing)
+
+                                prevWritablePhotos =
+                                    case ( m.role, m.batchId, prevMsgAt idx ) of
+                                        ( AssistantRole, Nothing, Just prevM ) ->
+                                            if prevM.role == UserRole && not (List.isEmpty prevM.photoRefs) then
+                                                List.filter (\pr -> List.member (String.toLower pr.format) writableFormats) prevM.photoRefs
+
+                                            else
+                                                []
+
+                                        _ ->
+                                            []
                             in
-                            viewMessage
-                                lang
-                                model.copiedBlockId
-                                isActiveStream
-                                msgPendingJob
-                                m
+                            case m.batchId of
+                                Just bid ->
+                                    div [ Attr.class "msg assistant" ]
+                                        [ viewInlineBatchCard model bid ]
+
+                                Nothing ->
+                                    viewMessage
+                                        lang
+                                        model.copiedBlockId
+                                        isActiveStream
+                                        msgPendingJob
+                                        prevWritablePhotos
+                                        m
                         )
-                        conv.messages
+                        msgList
                 )
         , case model.pendingApproval of
             Just pending ->
@@ -5991,8 +6187,8 @@ starterButton promptText =
         [ text promptText ]
 
 
-viewMessage : I18n.Lang -> Maybe String -> Bool -> Maybe PendingJob -> ChatMessage -> Html Msg
-viewMessage lang copiedBlockId isActiveStream maybePendingJob message =
+viewMessage : I18n.Lang -> Maybe String -> Bool -> Maybe PendingJob -> List ChatPhotoRef -> ChatMessage -> Html Msg
+viewMessage lang copiedBlockId isActiveStream maybePendingJob prevWritablePhotos message =
     let
         t =
             I18n.translations lang
@@ -6186,6 +6382,33 @@ viewMessage lang copiedBlockId isActiveStream maybePendingJob message =
                       else
                         div [ Attr.style "margin-top" "8px" ]
                             (List.map (viewToolCallCard t) message.toolCalls)
+                    , if not isActiveStream && not (String.isEmpty (String.trim message.content)) && not (List.isEmpty prevWritablePhotos) then
+                        div [ Attr.class "chat-meta-dl-row" ]
+                            (List.map
+                                (\pr ->
+                                    button
+                                        [ Attr.type_ "button"
+                                        , Attr.class "btn btn-sm"
+                                        , Attr.title t.downloadWithMetadataTitle
+                                        , Events.onClick (DownloadChatPhotoMetadata pr.storageKey message.content)
+                                        ]
+                                        [ Icons.download 13
+                                        , span []
+                                            [ text
+                                                (if List.length prevWritablePhotos > 1 then
+                                                    t.downloadWithMetadataBtn ++ " (" ++ pr.name ++ ")"
+
+                                                 else
+                                                    t.downloadWithMetadataBtn
+                                                )
+                                            ]
+                                        ]
+                                )
+                                prevWritablePhotos
+                            )
+
+                      else
+                        text ""
                     ]
                 , case message.stats of
                     Just st ->
@@ -6263,8 +6486,31 @@ viewComposer model =
         caps =
             serverCaps model
 
-        hasAttachments =
+        hasWorkspaceFiles =
             not (List.isEmpty model.attachedFiles) || not (List.isEmpty model.pendingPhotos)
+
+        hasStagedFiles =
+            not (List.isEmpty model.stagedFiles)
+
+        batchMode =
+            isBatchModeActive model
+
+        detectedUrls =
+            if not hasStagedFiles && isBatchesEnabled model && caps.webFetch then
+                detectBareUrls model.draft
+
+            else
+                []
+
+        composerPlaceholder =
+            if batchMode then
+                t.batchComposerPlaceholder
+
+            else if isBusy model then
+                t.queueNextPlaceholder
+
+            else
+                t.messagePlaceholder
     in
     footer [ Attr.class "composer-wrap" ]
         [ case model.statusNotice of
@@ -6293,7 +6539,23 @@ viewComposer model =
             Nothing ->
                 text ""
         , viewQueuedPromptsBar model
-        , if not hasAttachments then
+        , if not (List.isEmpty detectedUrls) then
+            div [ Attr.class "url-batch-hint" ]
+                [ span [] [ text (t.batchUrlHint (List.length detectedUrls)) ]
+                , button
+                    [ Attr.type_ "button"
+                    , Attr.class "btn btn-sm btn-primary"
+                    , Attr.disabled model.batchForm.uploading
+                    , Events.onClick SubmitUrlBatch
+                    ]
+                    [ Icons.globe 13
+                    , span [] [ text t.batchRunUrlsBtn ]
+                    ]
+                ]
+
+          else
+            text ""
+        , if not hasWorkspaceFiles then
             text ""
 
           else
@@ -6337,108 +6599,400 @@ viewComposer model =
                         model.pendingPhotos
                 )
         , div [ Attr.class "composer" ]
-            [ button
-                [ Attr.type_ "button"
-                , Attr.class "btn-icon composer-icon-btn"
-                , Attr.title t.attachFileTitle
-                , Attr.attribute "aria-label" t.attachFileAria
-                , Attr.disabled (isBusy model)
-                , Events.onClick PickFiles
-                ]
-                [ Icons.paperclip 18 ]
-            , if caps.vision then
-                button
-                    [ Attr.type_ "button"
-                    , Attr.class "btn-icon composer-icon-btn"
-                    , Attr.title t.attachPhotoTitle
-                    , Attr.attribute "aria-label" t.attachPhotoAria
-                    , Attr.disabled (model.switchingModel /= Nothing)
-                    , Events.onClick PickPhotos
-                    ]
-                    [ Icons.camera 18 ]
+            [ if hasStagedFiles || model.batchForm.uploading then
+                viewComposerStagedArea model
 
               else
                 text ""
-            , if caps.asr then
-                button
-                    [ Attr.type_ "button"
-                    , Attr.classList
-                        [ ( "btn-icon", True )
-                        , ( "composer-icon-btn", True )
-                        , ( "composer-mic-btn", True )
-                        , ( "recording", model.audioState == AudioRecording )
-                        , ( "transcribing", model.audioState == AudioTranscribing )
-                        ]
-                    , Attr.title
-                        (case model.audioState of
-                            AudioIdle ->
-                                t.voiceIdleTitle
-
-                            AudioRecording ->
-                                t.voiceRecordingTitle
-
-                            AudioTranscribing ->
-                                t.voiceTranscribingTitle
-                        )
-                    , Attr.attribute "aria-label"
-                        (case model.audioState of
-                            AudioIdle ->
-                                t.voiceIdleAria
-
-                            AudioRecording ->
-                                t.voiceRecordingAria
-
-                            AudioTranscribing ->
-                                t.voiceTranscribingAria
-                        )
-                    , Attr.disabled (model.switchingModel /= Nothing || model.audioState == AudioTranscribing)
-                    , Events.onClick ToggleVoiceInput
+            , div [ Attr.class "composer-input-row" ]
+                [ textarea
+                    [ Attr.id "composer-input"
+                    , Attr.attribute "aria-label" t.messageInputAria
+                    , Attr.attribute "enterkeyhint" "enter"
+                    , Attr.placeholder composerPlaceholder
+                    , Attr.rows 1
+                    , Attr.value model.draft
+                    , Attr.disabled (model.switchingModel /= Nothing || model.batchForm.uploading)
+                    , Events.onInput UpdateDraft
+                    , onEnterSend SendPrompt
                     ]
-                    [ if model.audioState == AudioRecording then
-                        Icons.stopSquare 15
+                    []
+                ]
+            , div [ Attr.class "composer-toolbar" ]
+                [ div [ Attr.class "composer-toolbar-left" ]
+                    [ button
+                        [ Attr.type_ "button"
+                        , Attr.class "btn-icon composer-icon-btn"
+                        , Attr.title t.attachFileTitle
+                        , Attr.attribute "aria-label" t.attachFileAria
+                        , Attr.disabled (model.switchingModel /= Nothing || model.batchForm.uploading)
+                        , Events.onClick PickFiles
+                        ]
+                        [ Icons.paperclip 18 ]
+                    , if caps.vision || isBatchesEnabled model then
+                        button
+                            [ Attr.type_ "button"
+                            , Attr.class "btn-icon composer-icon-btn"
+                            , Attr.title t.attachPhotoTitle
+                            , Attr.attribute "aria-label" t.attachPhotoAria
+                            , Attr.disabled (model.switchingModel /= Nothing || model.batchForm.uploading)
+                            , Events.onClick PickPhotos
+                            ]
+                            [ Icons.camera 18 ]
 
                       else
-                        Icons.mic 18
-                    ]
+                        text ""
+                    , if caps.asr then
+                        button
+                            [ Attr.type_ "button"
+                            , Attr.classList
+                                [ ( "btn-icon", True )
+                                , ( "composer-icon-btn", True )
+                                , ( "composer-mic-btn", True )
+                                , ( "recording", model.audioState == AudioRecording )
+                                , ( "transcribing", model.audioState == AudioTranscribing )
+                                ]
+                            , Attr.title
+                                (case model.audioState of
+                                    AudioIdle ->
+                                        t.voiceIdleTitle
 
-              else
-                text ""
-            , textarea
-                [ Attr.id "composer-input"
-                , Attr.attribute "aria-label" t.messageInputAria
-                , Attr.attribute "enterkeyhint" "enter"
-                , Attr.placeholder
-                    (if isBusy model then
-                        t.queueNextPlaceholder
+                                    AudioRecording ->
+                                        t.voiceRecordingTitle
+
+                                    AudioTranscribing ->
+                                        t.voiceTranscribingTitle
+                                )
+                            , Attr.attribute "aria-label"
+                                (case model.audioState of
+                                    AudioIdle ->
+                                        t.voiceIdleAria
+
+                                    AudioRecording ->
+                                        t.voiceRecordingAria
+
+                                    AudioTranscribing ->
+                                        t.voiceTranscribingAria
+                                )
+                            , Attr.disabled (model.switchingModel /= Nothing || model.audioState == AudioTranscribing || model.batchForm.uploading)
+                            , Events.onClick ToggleVoiceInput
+                            ]
+                            [ if model.audioState == AudioRecording then
+                                Icons.stopSquare 15
+
+                              else
+                                Icons.mic 18
+                            ]
+
+                      else
+                        text ""
+                    ]
+                , div [ Attr.class "composer-toolbar-right" ]
+                    [ select
+                        [ Attr.id "composer-prompt-lang"
+                        , Attr.classList
+                            [ ( "composer-lang-select", True )
+                            , ( "is-fixed", model.settings.promptLanguage /= "auto" )
+                            ]
+                        , Attr.title t.promptLangTooltip
+                        , Attr.attribute "aria-label" t.promptLangLabel
+                        , Attr.value model.settings.promptLanguage
+                        , Attr.disabled (model.switchingModel /= Nothing || model.batchForm.uploading)
+                        , Events.onInput UpdatePromptLanguage
+                        ]
+                        [ option [ Attr.value "auto", Attr.selected (model.settings.promptLanguage == "auto") ] [ text t.promptLangAutoShort ]
+                        , option [ Attr.value "fi", Attr.selected (model.settings.promptLanguage == "fi") ] [ text "FI" ]
+                        , option [ Attr.value "en", Attr.selected (model.settings.promptLanguage == "en") ] [ text "EN" ]
+                        ]
+                    , viewComposerSendButton model
+                    ]
+                ]
+            ]
+        ]
+
+
+viewComposerStagedArea : Model -> Html Msg
+viewComposerStagedArea model =
+    let
+        lang =
+            activeLang model
+
+        t =
+            I18n.translations lang
+
+        bf =
+            model.batchForm
+
+        batchesAvailable =
+            isBatchesEnabled model
+
+        batchMode =
+            isBatchModeActive model
+
+        canChat =
+            canUseChatForStaged model.stagedFiles model
+
+        totalStaged =
+            List.length model.stagedFiles
+
+        visibleStaged =
+            List.take 6 model.stagedFiles
+
+        allModels =
+            allModelCapabilities model
+
+        selectedModel =
+            preferredModelForBatch bf.preset model
+
+        modelOptionLabel m =
+            let
+                tags =
+                    (if not m.interactive then
+                        [ t.batchTagBatchOnly ]
 
                      else
-                        t.messagePlaceholder
+                        []
                     )
-                , Attr.rows 1
-                , Attr.value model.draft
-                , Attr.disabled (model.switchingModel /= Nothing)
-                , Events.onInput UpdateDraft
-                , onEnterSend SendPrompt
-                ]
-                []
-            , select
-                [ Attr.id "composer-prompt-lang"
-                , Attr.classList
-                    [ ( "composer-lang-select", True )
-                    , ( "is-fixed", model.settings.promptLanguage /= "auto" )
+                        ++ (if m.vision then
+                                [ t.batchTagVision ]
+
+                            else
+                                []
+                           )
+                        ++ (if m.audio then
+                                [ t.batchTagAudio ]
+
+                            else
+                                []
+                           )
+            in
+            if List.isEmpty tags then
+                m.id
+
+            else
+                m.id ++ " (" ++ String.join ", " tags ++ ")"
+
+        showSchema =
+            bf.preset == "extract_table" || (bf.preset == "custom" && bf.moreOpen)
+    in
+    div [ Attr.class "composer-staged-area" ]
+        [ if bf.uploading then
+            div [ Attr.class "composer-batch-progress", Attr.attribute "role" "status" ]
+                [ span [] [ text (t.batchUploadingBtn bf.uploadDone bf.uploadTotal) ] ]
+
+          else
+            text ""
+        , if List.isEmpty model.stagedFiles then
+            text ""
+
+          else
+            div [ Attr.class "composer-staged-chips" ]
+                (List.map
+                    (\sf ->
+                        span [ Attr.class "staged-chip", Attr.title (sf.name ++ " (" ++ I18n.formatBytes lang sf.size ++ ")") ]
+                            [ if sf.category == "image" && not (String.isEmpty sf.previewUrl) then
+                                img [ Attr.class "staged-chip-thumb", Attr.src sf.previewUrl, Attr.alt sf.name ] []
+
+                              else if sf.category == "audio" then
+                                Icons.mic 13
+
+                              else if sf.category == "image" then
+                                Icons.camera 13
+
+                              else
+                                Icons.fileText 13
+                            , span [ Attr.class "staged-chip-name" ] [ text sf.name ]
+                            , button
+                                [ Attr.type_ "button"
+                                , Attr.title t.removeFile
+                                , Attr.attribute "aria-label" (t.removeNamed sf.name)
+                                , Attr.disabled bf.uploading
+                                , Events.onClick (RemoveStagedFile sf.id)
+                                ]
+                                [ Icons.close 12 ]
+                            ]
+                    )
+                    visibleStaged
+                    ++ (if totalStaged > 6 then
+                            [ span [ Attr.class "staged-chip-more" ] [ text (t.batchMoreFiles (totalStaged - 6)) ] ]
+
+                        else
+                            []
+                       )
+                    ++ (if totalStaged > 1 then
+                            [ button
+                                [ Attr.type_ "button"
+                                , Attr.class "btn btn-sm"
+                                , Attr.disabled bf.uploading
+                                , Events.onClick ClearStagedFiles
+                                ]
+                                [ text (t.batchClearFiles totalStaged) ]
+                            ]
+
+                        else
+                            []
+                       )
+                )
+        , if batchesAvailable && not (List.isEmpty model.stagedFiles) then
+            div [ Attr.class "composer-batch-strip" ]
+                ([ div [ Attr.class "mode-seg", Attr.attribute "role" "group" ]
+                    [ button
+                        [ Attr.type_ "button"
+                        , Attr.classList [ ( "mode-seg-btn", True ), ( "active", not batchMode ) ]
+                        , Attr.disabled (not canChat || bf.uploading)
+                        , Attr.title
+                            (if canChat then
+                                t.modeChat
+
+                             else
+                                t.modeChatDisabledReason
+                            )
+                        , Events.onClick (SetComposerBatchMode False)
+                        ]
+                        [ text t.modeChat ]
+                    , button
+                        [ Attr.type_ "button"
+                        , Attr.classList [ ( "mode-seg-btn", True ), ( "active", batchMode ) ]
+                        , Attr.disabled bf.uploading
+                        , Events.onClick (SetComposerBatchMode True)
+                        ]
+                        [ text t.modeBatch ]
                     ]
-                , Attr.title t.promptLangTooltip
-                , Attr.attribute "aria-label" t.promptLangLabel
-                , Attr.value model.settings.promptLanguage
-                , Attr.disabled (model.switchingModel /= Nothing)
-                , Events.onInput UpdatePromptLanguage
+                 ]
+                    ++ (if batchMode then
+                            [ select
+                                [ Attr.id "composer-batch-preset"
+                                , Attr.class "composer-batch-select"
+                                , Attr.attribute "aria-label" t.batchPresetField
+                                , Attr.value bf.preset
+                                , Attr.disabled bf.uploading
+                                , Events.onInput UpdateBatchPreset
+                                ]
+                                [ option [ Attr.value "describe_images" ] [ text (t.batchPresetOption "describe_images") ]
+                                , option [ Attr.value "summarize_docs" ] [ text (t.batchPresetOption "summarize_docs") ]
+                                , option [ Attr.value "extract_table" ] [ text (t.batchPresetOption "extract_table") ]
+                                , option [ Attr.value "transcribe_audio" ] [ text (t.batchPresetOption "transcribe_audio") ]
+                                , option [ Attr.value "custom" ] [ text (t.batchPresetOption "custom") ]
+                                ]
+                            , select
+                                [ Attr.id "composer-batch-model"
+                                , Attr.class "composer-batch-select"
+                                , Attr.attribute "aria-label" t.batchModelField
+                                , Attr.value selectedModel
+                                , Attr.disabled bf.uploading
+                                , Events.onInput UpdateBatchModel
+                                ]
+                                (if List.isEmpty allModels then
+                                    [ option [ Attr.value selectedModel ] [ text (if String.isEmpty selectedModel then t.batchDefaultServerModel else selectedModel) ] ]
+
+                                 else
+                                    List.map
+                                        (\m ->
+                                            option [ Attr.value m.id, Attr.selected (m.id == selectedModel) ]
+                                                [ text (modelOptionLabel m) ]
+                                        )
+                                        allModels
+                                )
+                            , if showSchema then
+                                input
+                                    [ Attr.id "composer-batch-schema"
+                                    , Attr.type_ "text"
+                                    , Attr.class "composer-batch-input"
+                                    , Attr.placeholder t.batchSchemaField
+                                    , Attr.attribute "aria-label" t.batchSchemaField
+                                    , Attr.value bf.schemaFields
+                                    , Attr.disabled bf.uploading
+                                    , Events.onInput UpdateBatchSchemaFields
+                                    ]
+                                    []
+
+                              else
+                                text ""
+                            , button
+                                [ Attr.type_ "button"
+                                , Attr.class "btn btn-sm"
+                                , Attr.disabled bf.uploading
+                                , Events.onClick ToggleBatchMoreOptions
+                                ]
+                                [ text
+                                    (if bf.moreOpen then
+                                        t.batchFewerOptions
+
+                                     else
+                                        t.batchMoreOptions
+                                    )
+                                ]
+                            ]
+
+                        else
+                            []
+                       )
+                )
+
+          else
+            text ""
+        , if batchesAvailable && batchMode && bf.moreOpen then
+            div [ Attr.class "composer-batch-more" ]
+                [ div [ Attr.class "field" ]
+                    [ label [ Attr.for "composer-batch-title" ] [ text t.batchTitleField ]
+                    , input
+                        [ Attr.id "composer-batch-title"
+                        , Attr.type_ "text"
+                        , Attr.placeholder t.batchTitlePlaceholder
+                        , Attr.value bf.title
+                        , Attr.disabled bf.uploading
+                        , Events.onInput UpdateBatchTitle
+                        ]
+                        []
+                    ]
+                , div [ Attr.class "field" ]
+                    [ label [ Attr.for "composer-batch-ttl" ] [ text t.batchTtlField ]
+                    , select
+                        [ Attr.id "composer-batch-ttl"
+                        , Attr.class "model-select"
+                        , Attr.value bf.ttlHours
+                        , Attr.disabled bf.uploading
+                        , Events.onInput UpdateBatchTtlHours
+                        ]
+                        [ option [ Attr.value "24" ] [ text t.batchTtl24h ]
+                        , option [ Attr.value "72" ] [ text t.batchTtl3d ]
+                        , option [ Attr.value "168" ] [ text t.batchTtl7d ]
+                        , option [ Attr.value "336" ] [ text t.batchTtl14d ]
+                        ]
+                    ]
+                , div [ Attr.class "field field-full" ]
+                    [ label [ Attr.for "composer-batch-reduce" ] [ text t.batchReduceField ]
+                    , input
+                        [ Attr.id "composer-batch-reduce"
+                        , Attr.type_ "text"
+                        , Attr.placeholder t.batchReducePlaceholder
+                        , Attr.value bf.reducePrompt
+                        , Attr.disabled bf.uploading
+                        , Events.onInput UpdateBatchReducePrompt
+                        ]
+                        []
+                    ]
+                , div [ Attr.class "field field-full" ]
+                    [ label [ Attr.class "toggle-pill" ]
+                        [ input
+                            [ Attr.type_ "checkbox"
+                            , Attr.checked bf.deleteInputsOnComplete
+                            , Attr.disabled bf.uploading
+                            , Events.onClick ToggleBatchDeleteInputs
+                            ]
+                            []
+                        , span [] [ text t.batchDeleteInputsLabel ]
+                        ]
+                    , if bf.deleteInputsOnComplete then
+                        span [ Attr.class "batch-item-meta-hint" ] [ text t.batchDeleteInputsHint ]
+
+                      else
+                        text ""
+                    ]
                 ]
-                [ option [ Attr.value "auto", Attr.selected (model.settings.promptLanguage == "auto") ] [ text t.promptLangAutoShort ]
-                , option [ Attr.value "fi", Attr.selected (model.settings.promptLanguage == "fi") ] [ text "FI" ]
-                , option [ Attr.value "en", Attr.selected (model.settings.promptLanguage == "en") ] [ text "EN" ]
-                ]
-            , viewComposerSendButton model
-            ]
+
+          else
+            text ""
         ]
 
 
@@ -6492,11 +7046,27 @@ viewComposerSendButton model =
                 _ ->
                     ( text "", "" )
 
-        hasDraftToQueue =
-            not (String.isEmpty (String.trim model.draft)) || not (List.isEmpty model.pendingPhotos)
+        batchMode =
+            isBatchModeActive model
+
+        hasDraftOrFiles =
+            not (String.isEmpty (String.trim model.draft))
+                || not (List.isEmpty model.pendingPhotos)
+                || not (List.isEmpty model.stagedFiles)
 
         actionBtn =
-            if isBusy model then
+            if batchMode then
+                button
+                    [ Attr.type_ "button"
+                    , Attr.class "btn-icon btn-primary composer-send-btn"
+                    , Attr.title t.batchStartBtnTitle
+                    , Attr.attribute "aria-label" t.batchStartBtnTitle
+                    , Attr.disabled (List.isEmpty model.stagedFiles || model.batchForm.uploading)
+                    , Events.onClick SendPrompt
+                    ]
+                    [ Icons.arrowUp 17 ]
+
+            else if isBusy model then
                 button
                     [ Attr.type_ "button"
                     , Attr.class "btn-icon btn-danger composer-send-btn"
@@ -6512,13 +7082,13 @@ viewComposerSendButton model =
                     , Attr.class "btn-icon btn-primary composer-send-btn"
                     , Attr.title (t.sendTitle ++ ctxHint)
                     , Attr.attribute "aria-label" t.sendAria
-                    , Attr.disabled (not hasDraftToQueue)
+                    , Attr.disabled (not hasDraftOrFiles || model.preparingChatFiles)
                     , Events.onClick SendPrompt
                     ]
                     [ Icons.arrowUp 17 ]
     in
     div [ Attr.style "display" "inline-flex", Attr.style "align-items" "center" ]
-        [ if isBusy model && hasDraftToQueue then
+        [ if not batchMode && isBusy model && hasDraftOrFiles then
             button
                 [ Attr.type_ "button"
                 , Attr.class "btn-icon btn-primary composer-queue-btn"
@@ -7027,6 +7597,8 @@ messageDecoder =
         |> andMap (optionalField "toolOk" Decode.bool True)
         |> andMap (optionalField "images" (Decode.list Decode.string) [])
         |> andMap (optionalField "generatedFiles" (Decode.list generatedFileDecoder) [])
+        |> andMap (Decode.succeed [])
+        |> andMap (optionalField "batchId" (Decode.nullable Decode.string) Nothing)
 
 
 roleDecoder : Decoder Role
@@ -7114,6 +7686,13 @@ batchesHealthDecoder =
         |> andMap (optionalField "ttl_hours" Decode.float 72)
 
 
+imageMetadataCapsDecoder : Decoder ImageMetadataCaps
+imageMetadataCapsDecoder =
+    Decode.succeed ImageMetadataCaps
+        |> andMap (optionalField "backend" Decode.string "builtin")
+        |> andMap (optionalField "writable_formats" (Decode.list Decode.string) [ "jpeg", "png", "webp" ])
+
+
 healthDecoder : Decoder HealthInfo
 healthDecoder =
     Decode.succeed HealthInfo
@@ -7127,6 +7706,7 @@ healthDecoder =
         |> andMap (optionalField "queue" queueInfoDecoder emptyQueueInfo)
         |> andMap (optionalField "async_jobs" Decode.bool False)
         |> andMap (optionalField "batches" (Decode.nullable batchesHealthDecoder) Nothing)
+        |> andMap (optionalField "image_metadata" imageMetadataCapsDecoder defaultImageMetadataCaps)
         |> andMap (Decode.field "max_context_len" Decode.int)
         |> andMap (Decode.field "chat_template" Decode.string)
         |> andMap (Decode.field "checkpoint" Decode.bool)
@@ -7456,9 +8036,40 @@ attachedFileDecoder =
 
 attachedPhotoDecoder : Decoder AttachedPhoto
 attachedPhotoDecoder =
-    Decode.map2 AttachedPhoto
-        (Decode.field "name" Decode.string)
-        (Decode.field "dataUrl" Decode.string)
+    Decode.succeed AttachedPhoto
+        |> andMap (Decode.field "name" Decode.string)
+        |> andMap (Decode.field "dataUrl" Decode.string)
+        |> andMap (optionalField "format" Decode.string "")
+        |> andMap (optionalField "storageKey" Decode.string "")
+
+
+stagedFileDecoder : Decoder StagedFile
+stagedFileDecoder =
+    Decode.succeed StagedFile
+        |> andMap (Decode.field "id" Decode.string)
+        |> andMap (Decode.field "name" Decode.string)
+        |> andMap (optionalField "size" Decode.int 0)
+        |> andMap (optionalField "category" Decode.string "text")
+        |> andMap (optionalField "format" Decode.string "")
+        |> andMap (optionalField "chatCompatible" Decode.bool True)
+        |> andMap (optionalField "previewUrl" Decode.string "")
+
+
+type alias PreparedChatFiles =
+    { draft : String
+    , files : List AttachedFile
+    , photos : List AttachedPhoto
+    , skipped : List ( String, SkippedFileReason )
+    }
+
+
+preparedChatFilesDecoder : Decoder PreparedChatFiles
+preparedChatFilesDecoder =
+    Decode.succeed PreparedChatFiles
+        |> andMap (optionalField "draft" Decode.string "")
+        |> andMap (optionalField "files" (Decode.list attachedFileDecoder) [])
+        |> andMap (optionalField "photos" (Decode.list attachedPhotoDecoder) [])
+        |> andMap (optionalField "skipped" (Decode.list skippedFileDecoder) [])
 
 
 encodeSettings : Settings -> Encode.Value
@@ -7740,6 +8351,14 @@ encodeMessage m =
         -- Omit large base64 PNGs from localStorage so chats/settings never hit the 5 MB quota
         , ( "images", Encode.list Encode.string [] )
         , ( "generatedFiles", Encode.list Encode.string [] )
+        , ( "batchId"
+          , case m.batchId of
+                Just bid ->
+                    Encode.string bid
+
+                Nothing ->
+                    Encode.null
+          )
         , ( "stats"
           , case m.stats of
                 Just st ->
@@ -8057,6 +8676,10 @@ batchItemViewDecoder =
         |> andMap (optionalField "error" (Decode.nullable Decode.string) Nothing)
         |> andMap rawTextDec
         |> andMap parsedFieldsDec
+        |> andMap (optionalField "detected_kind" Decode.string "")
+        |> andMap (optionalField "detected_format" Decode.string "")
+        |> andMap (optionalField "metadata_download_supported" Decode.bool False)
+        |> andMap (optionalField "metadata_download_reason" (Decode.nullable Decode.string) Nothing)
 
 
 batchDetailDecoder : Decoder BatchDetail
@@ -8082,11 +8705,453 @@ batchDetailDecoder =
         reduceErrorDec
 
 
-batchFilePickDecoder : Decoder ( String, Int )
-batchFilePickDecoder =
-    Decode.map2 Tuple.pair
-        (Decode.field "name" Decode.string)
-        (optionalField "size" Decode.int 0)
+isBatchesEnabled : Model -> Bool
+isBatchesEnabled model =
+    case model.health of
+        HealthOk h ->
+            h.batches /= Nothing
+
+        _ ->
+            False
+
+
+allModelCapabilities : Model -> List ModelCapability
+allModelCapabilities model =
+    case model.health of
+        HealthOk h ->
+            if not (List.isEmpty h.modelsInfo) then
+                h.modelsInfo
+
+            else
+                List.map
+                    (\id ->
+                        { id = id
+                        , active = id == h.model
+                        , interactive = True
+                        , vision = h.vision && id == h.model
+                        , audio = h.audio && id == h.model
+                        , asr = h.asr && id == h.model
+                        }
+                    )
+                    (if List.isEmpty h.models then
+                        [ h.model ]
+
+                     else
+                        h.models
+                    )
+
+        _ ->
+            []
+
+
+canUseChatForStaged : List StagedFile -> Model -> Bool
+canUseChatForStaged files model =
+    let
+        hasIncompatible =
+            List.any (\f -> not f.chatCompatible) files
+
+        imageCount =
+            files |> List.filter (\f -> f.category == "image") |> List.length
+
+        visionReady =
+            case model.health of
+                HealthOk h ->
+                    h.vision
+
+                _ ->
+                    False
+    in
+    not hasIncompatible
+        && imageCount <= 4
+        && (imageCount == 0 || visionReady)
+
+
+isBatchModeActive : Model -> Bool
+isBatchModeActive model =
+    if not (isBatchesEnabled model) || List.isEmpty model.stagedFiles then
+        False
+
+    else if not (canUseChatForStaged model.stagedFiles model) then
+        True
+
+    else
+        case model.batchForm.modeOverride of
+            Just override ->
+                override
+
+            Nothing ->
+                let
+                    imageCount =
+                        model.stagedFiles |> List.filter (\f -> f.category == "image") |> List.length
+
+                    docCount =
+                        model.stagedFiles |> List.filter (\f -> f.category == "document" || f.category == "text") |> List.length
+                in
+                imageCount >= 2 || docCount >= 2
+
+
+inferPresetForStaged : List StagedFile -> String
+inferPresetForStaged files =
+    if List.isEmpty files then
+        "describe_images"
+
+    else if List.all (\f -> f.category == "image") files then
+        "describe_images"
+
+    else if List.all (\f -> f.category == "audio") files then
+        "transcribe_audio"
+
+    else if List.all (\f -> f.category == "document" || f.category == "text") files then
+        "summarize_docs"
+
+    else
+        "custom"
+
+
+preferredModelForBatch : String -> Model -> String
+preferredModelForBatch preset model =
+    let
+        explicit =
+            String.trim model.batchForm.model
+
+        caps =
+            allModelCapabilities model
+
+        activeModel =
+            case model.health of
+                HealthOk h ->
+                    h.model
+
+                _ ->
+                    ""
+
+        activeHasVision =
+            case model.health of
+                HealthOk h ->
+                    h.vision
+
+                _ ->
+                    False
+
+        needsVision =
+            preset == "describe_images"
+                || (preset == "extract_table" && List.any (\f -> f.category == "image") model.stagedFiles)
+    in
+    if not (String.isEmpty explicit) then
+        explicit
+
+    else if needsVision && not activeHasVision then
+        caps
+            |> List.filter .vision
+            |> List.head
+            |> Maybe.map .id
+            |> Maybe.withDefault activeModel
+
+    else
+        activeModel
+
+
+detectBareUrls : String -> List String
+detectBareUrls raw =
+    let
+        lines =
+            raw
+                |> String.lines
+                |> List.map String.trim
+                |> List.filter (not << String.isEmpty)
+
+        isHttpUrl line =
+            (String.startsWith "http://" line || String.startsWith "https://" line)
+                && not (String.contains " " line)
+    in
+    if List.length lines >= 2 && List.all isHttpUrl lines then
+        lines
+
+    else
+        []
+
+
+effectiveBatchLanguage : Model -> String
+effectiveBatchLanguage model =
+    let
+        bf =
+            model.batchForm
+
+        trimmedCustom =
+            String.trim bf.language
+    in
+    if bf.customLanguage && not (String.isEmpty trimmedCustom) then
+        trimmedCustom
+
+    else
+        defaultBatchLanguageFor model.browserLanguages model.settings
+
+
+submitStagedBatch : Model -> ( Model, Cmd Msg )
+submitStagedBatch model =
+    let
+        t =
+            activeTranslations model
+
+        bf =
+            model.batchForm
+
+        files =
+            model.stagedFiles
+
+        chosenModel =
+            preferredModelForBatch bf.preset model
+
+        schemaList =
+            if bf.preset == "extract_table" || (bf.preset == "custom" && not (String.isEmpty (String.trim bf.schemaFields))) then
+                bf.schemaFields
+                    |> String.split ","
+                    |> List.map String.trim
+                    |> List.filter (not << String.isEmpty)
+
+            else
+                []
+
+        ttlNum =
+            String.toFloat (String.trim bf.ttlHours) |> Maybe.withDefault 72
+
+        promptStr =
+            String.trim model.draft
+
+        autoTitle =
+            if not (String.isEmpty (String.trim bf.title)) then
+                String.trim bf.title
+
+            else
+                t.batchPresetLabel bf.preset ++ " (" ++ String.fromInt (List.length files) ++ ")"
+    in
+    if List.isEmpty files then
+        ( { model | errorBanner = Just t.batchNeedFileError }, Cmd.none )
+
+    else
+        ( { model
+            | batchForm = { bf | uploading = True, uploadDone = 0, uploadTotal = List.length files }
+            , errorBanner = Nothing
+          }
+        , batchAction
+            (Encode.object
+                [ ( "action", Encode.string "create_and_start" )
+                , ( "convId", Encode.string model.activeId )
+                , ( "apiKey", Encode.string model.settings.apiKey )
+                , ( "preset", Encode.string bf.preset )
+                , ( "model", Encode.string chosenModel )
+                , ( "title", Encode.string autoTitle )
+                , ( "language", Encode.string (effectiveBatchLanguage model) )
+                , ( "prompt", Encode.string promptStr )
+                , ( "schemaFields", Encode.list Encode.string schemaList )
+                , ( "reducePrompt", Encode.string (String.trim bf.reducePrompt) )
+                , ( "fileIds", Encode.list (Encode.string << .id) files )
+                , ( "ttlHours", Encode.float ttlNum )
+                , ( "deleteInputsOnComplete", Encode.bool bf.deleteInputsOnComplete )
+                ]
+            )
+        )
+
+
+submitUrlDigestBatch : List String -> Model -> ( Model, Cmd Msg )
+submitUrlDigestBatch urls model =
+    let
+        t =
+            activeTranslations model
+
+        bf =
+            model.batchForm
+
+        chosenModel =
+            preferredModelForBatch "url_digest" model
+
+        ttlNum =
+            String.toFloat (String.trim bf.ttlHours) |> Maybe.withDefault 72
+
+        autoTitle =
+            t.batchPresetLabel "url_digest" ++ " (" ++ String.fromInt (List.length urls) ++ ")"
+    in
+    ( { model
+        | batchForm = { bf | uploading = True, uploadDone = 0, uploadTotal = List.length urls }
+        , errorBanner = Nothing
+      }
+    , batchAction
+        (Encode.object
+            [ ( "action", Encode.string "create_and_start" )
+            , ( "convId", Encode.string model.activeId )
+            , ( "apiKey", Encode.string model.settings.apiKey )
+            , ( "preset", Encode.string "url_digest" )
+            , ( "model", Encode.string chosenModel )
+            , ( "title", Encode.string autoTitle )
+            , ( "language", Encode.string (effectiveBatchLanguage model) )
+            , ( "prompt", Encode.string "" )
+            , ( "schemaFields", Encode.list Encode.string [] )
+            , ( "reducePrompt", Encode.string (String.trim bf.reducePrompt) )
+            , ( "urls", Encode.list Encode.string urls )
+            , ( "ttlHours", Encode.float ttlNum )
+            , ( "deleteInputsOnComplete", Encode.bool False )
+            ]
+        )
+    )
+
+
+attachActiveConversationBatchesCmd : Model -> List (Cmd Msg)
+attachActiveConversationBatchesCmd model =
+    let
+        conv =
+            activeConversation model
+
+        batchIds =
+            conv.messages
+                |> List.filterMap .batchId
+    in
+    List.map
+        (\bid ->
+            batchAction
+                (Encode.object
+                    [ ( "action", Encode.string "get" )
+                    , ( "batchId", Encode.string bid )
+                    , ( "apiKey", Encode.string model.settings.apiKey )
+                    ]
+                )
+        )
+        batchIds
+
+
+openBatchInChat : String -> Model -> ( Model, Cmd Msg )
+openBatchInChat batchId model =
+    let
+        existingConv =
+            model.conversations
+                |> List.filter (\c -> List.any (\m -> m.batchId == Just batchId) c.messages)
+                |> List.head
+
+        fetchCmd =
+            batchAction
+                (Encode.object
+                    [ ( "action", Encode.string "get" )
+                    , ( "batchId", Encode.string batchId )
+                    , ( "apiKey", Encode.string model.settings.apiKey )
+                    ]
+                )
+    in
+    case existingConv of
+        Just conv ->
+            let
+                nextTabs =
+                    if List.member conv.id model.openTabIds then
+                        model.openTabIds
+
+                    else
+                        model.openTabIds ++ [ conv.id ]
+
+                updated =
+                    { model
+                        | activeId = conv.id
+                        , openTabIds = nextTabs
+                        , sidebarOpen = False
+                        , errorBanner = Nothing
+                    }
+            in
+            ( updated, Cmd.batch [ persist updated, fetchCmd, scrollBottom () ] )
+
+        Nothing ->
+            let
+                summaryTitle =
+                    model.batchList
+                        |> List.filter (\b -> b.batchId == batchId)
+                        |> List.head
+                        |> Maybe.map .title
+                        |> Maybe.withDefault batchId
+
+                newId =
+                    "chat-" ++ String.fromInt model.nextConvSeq
+
+                batchMsg =
+                    { id = model.nextMsgId
+                    , role = AssistantRole
+                    , content = ""
+                    , reasoning = ""
+                    , stats = Nothing
+                    , toolCalls = []
+                    , toolCallId = Nothing
+                    , toolName = Nothing
+                    , toolOk = True
+                    , images = []
+                    , generatedFiles = []
+                    , photoRefs = []
+                    , batchId = Just batchId
+                    }
+
+                newConv =
+                    { id = newId
+                    , title = truncateTitle summaryTitle
+                    , messages = [ batchMsg ]
+                    , pendingJob = Nothing
+                    , queuedPrompts = []
+                    }
+
+                updated =
+                    { model
+                        | conversations = newConv :: model.conversations
+                        , activeId = newId
+                        , openTabIds = model.openTabIds ++ [ newId ]
+                        , nextConvSeq = model.nextConvSeq + 1
+                        , nextMsgId = model.nextMsgId + 1
+                        , sidebarOpen = False
+                        , errorBanner = Nothing
+                    }
+            in
+            ( updated, Cmd.batch [ persist updated, fetchCmd, scrollBottom () ] )
+
+
+hydrateBatchMessageForPrompt : Dict String BatchDetail -> ChatMessage -> ChatMessage
+hydrateBatchMessageForPrompt batchesById msg =
+    case msg.batchId of
+        Just bid ->
+            if String.isEmpty (String.trim msg.content) then
+                case Dict.get bid batchesById of
+                    Just detail ->
+                        let
+                            summaryText =
+                                case detail.reduceText of
+                                    Just rt ->
+                                        "Batch '" ++ detail.summary.title ++ "' (" ++ detail.summary.status ++ ") synthesis:\n" ++ String.left 2500 rt
+
+                                    Nothing ->
+                                        let
+                                            itemSnippets =
+                                                detail.items
+                                                    |> List.filter (\it -> it.status == "completed")
+                                                    |> List.take 12
+                                                    |> List.map
+                                                        (\it ->
+                                                            let
+                                                                body =
+                                                                    if not (List.isEmpty it.parsedFields) then
+                                                                        it.parsedFields
+                                                                            |> List.map (\( k, v ) -> k ++ ": " ++ v)
+                                                                            |> String.join "; "
+
+                                                                    else
+                                                                        it.rawText
+                                                            in
+                                                            "- " ++ it.filename ++ ": " ++ String.left 240 body
+                                                        )
+                                                    |> String.join "\n"
+                                        in
+                                        "Batch '" ++ detail.summary.title ++ "' (" ++ detail.summary.status ++ "):\n" ++ itemSnippets
+                        in
+                        { msg | content = summaryText }
+
+                    Nothing ->
+                        { msg | content = "[Batch " ++ bid ++ "]" }
+
+            else
+                msg
+
+        Nothing ->
+            msg
 
 
 upsertBatchSummary : BatchSummary -> List BatchSummary -> List BatchSummary
@@ -8113,23 +9178,6 @@ handleBatchEvent rawVal model =
             activeTranslations model
     in
     case Decode.decodeValue (Decode.field "type" Decode.string) rawVal of
-        Ok "files_picked" ->
-            case Decode.decodeValue (Decode.field "files" (Decode.list batchFilePickDecoder)) rawVal of
-                Ok files ->
-                    let
-                        bf =
-                            model.batchForm
-                    in
-                    ( { model
-                        | batchForm = { bf | selectedFiles = files }
-                        , errorBanner = Nothing
-                      }
-                    , Cmd.none
-                    )
-
-                Err _ ->
-                    ( model, Cmd.none )
-
         Ok "upload_progress" ->
             let
                 done =
@@ -8155,27 +9203,136 @@ handleBatchEvent rawVal model =
                         | uploading = False
                         , uploadDone = 0
                         , uploadTotal = 0
-                        , selectedFiles = []
-                        , urlsText = ""
                         , title = ""
+                        , reducePrompt = ""
+                        , moreOpen = False
+                        , modeOverride = Nothing
+                        , presetTouched = False
                     }
+
+                targetConvId =
+                    Decode.decodeValue (Decode.field "convId" Decode.string) rawVal
+                        |> Result.withDefault model.activeId
+                        |> (\cid ->
+                                if String.isEmpty cid then
+                                    model.activeId
+
+                                else
+                                    cid
+                           )
+
+                promptText =
+                    Decode.decodeValue (Decode.field "promptText" Decode.string) rawVal
+                        |> Result.withDefault ""
+                        |> String.trim
+
+                fileNames =
+                    Decode.decodeValue (Decode.field "fileNames" (Decode.list Decode.string)) rawVal
+                        |> Result.withDefault []
             in
             case Decode.decodeValue (Decode.field "batch" batchDetailDecoder) rawVal of
                 Ok detail ->
-                    ( { model
-                        | batchForm = resetForm
-                        , batchList = upsertBatchSummary detail.summary model.batchList
-                        , selectedBatch = Just detail
-                        , batchLoading = False
-                        , statusNotice = Just t.batchStartedNotice
-                        , errorBanner = Nothing
-                      }
-                    , fetchHealth
-                    )
+                    let
+                        summaryLine =
+                            t.batchSubmittedSummary (t.batchPresetLabel detail.summary.preset) (max (List.length fileNames) detail.summary.counts.total)
+
+                        previewFiles =
+                            if List.isEmpty fileNames then
+                                ""
+
+                            else
+                                "\n"
+                                    ++ String.join ", " (List.take 5 fileNames)
+                                    ++ (if List.length fileNames > 5 then
+                                            " " ++ t.batchMoreFiles (List.length fileNames - 5)
+
+                                        else
+                                            ""
+                                       )
+
+                        userContent =
+                            summaryLine
+                                ++ previewFiles
+                                ++ (if String.isEmpty promptText then
+                                        ""
+
+                                    else
+                                        "\n\n" ++ promptText
+                                   )
+
+                        userMsg =
+                            { id = model.nextMsgId
+                            , role = UserRole
+                            , content = userContent
+                            , reasoning = ""
+                            , stats = Nothing
+                            , toolCalls = []
+                            , toolCallId = Nothing
+                            , toolName = Nothing
+                            , toolOk = True
+                            , images = []
+                            , generatedFiles = []
+                            , photoRefs = []
+                            , batchId = Nothing
+                            }
+
+                        batchMsg =
+                            { id = model.nextMsgId + 1
+                            , role = AssistantRole
+                            , content = ""
+                            , reasoning = ""
+                            , stats = Nothing
+                            , toolCalls = []
+                            , toolCallId = Nothing
+                            , toolName = Nothing
+                            , toolOk = True
+                            , images = []
+                            , generatedFiles = []
+                            , photoRefs = []
+                            , batchId = Just detail.summary.batchId
+                            }
+
+                        updatedConvs =
+                            List.map
+                                (\c ->
+                                    if c.id == targetConvId then
+                                        let
+                                            newTitle =
+                                                if List.isEmpty c.messages then
+                                                    truncateTitle detail.summary.title
+
+                                                else
+                                                    c.title
+                                        in
+                                        { c | title = newTitle, messages = c.messages ++ [ userMsg, batchMsg ] }
+
+                                    else
+                                        c
+                                )
+                                model.conversations
+
+                        updatedModel =
+                            { model
+                                | conversations = updatedConvs
+                                , nextMsgId = model.nextMsgId + 2
+                                , draft = ""
+                                , stagedFiles = []
+                                , batchForm = resetForm
+                                , batchList = upsertBatchSummary detail.summary model.batchList
+                                , batchesById = Dict.insert detail.summary.batchId detail model.batchesById
+                                , missingBatchIds = Set.remove detail.summary.batchId model.missingBatchIds
+                                , batchLoading = False
+                                , statusNotice = Just t.batchStartedNotice
+                                , errorBanner = Nothing
+                            }
+                    in
+                    ( updatedModel, Cmd.batch [ persist updatedModel, fetchHealth, scrollBottom () ] )
 
                 Err _ ->
                     ( { model
-                        | batchForm = resetForm
+                        | stagedFiles = []
+                        , draft = ""
+                        , batchForm = resetForm
                         , batchLoading = False
                         , statusNotice = Just t.batchStartedShortNotice
                       }
@@ -8199,7 +9356,8 @@ handleBatchEvent rawVal model =
             case Decode.decodeValue (Decode.field "batch" batchDetailDecoder) rawVal of
                 Ok detail ->
                     ( { model
-                        | selectedBatch = Just detail
+                        | batchesById = Dict.insert detail.summary.batchId detail model.batchesById
+                        , missingBatchIds = Set.remove detail.summary.batchId model.missingBatchIds
                         , batchList = upsertBatchSummary detail.summary model.batchList
                         , batchLoading = False
                       }
@@ -8209,26 +9367,29 @@ handleBatchEvent rawVal model =
                 Err _ ->
                     ( { model | batchLoading = False }, Cmd.none )
 
+        Ok "batch_missing" ->
+            let
+                missingId =
+                    Decode.decodeValue (Decode.field "batchId" Decode.string) rawVal |> Result.withDefault ""
+            in
+            ( { model
+                | missingBatchIds = Set.insert missingId model.missingBatchIds
+                , batchesById = Dict.remove missingId model.batchesById
+                , batchList = List.filter (\b -> b.batchId /= missingId) model.batchList
+                , batchLoading = False
+              }
+            , Cmd.none
+            )
+
         Ok "batch_deleted" ->
             let
                 deletedId =
                     Decode.decodeValue (Decode.field "batchId" Decode.string) rawVal |> Result.withDefault ""
-
-                nextSelected =
-                    case model.selectedBatch of
-                        Just d ->
-                            if d.summary.batchId == deletedId then
-                                Nothing
-
-                            else
-                                Just d
-
-                        Nothing ->
-                            Nothing
             in
             ( { model
                 | batchList = List.filter (\b -> b.batchId /= deletedId) model.batchList
-                , selectedBatch = nextSelected
+                , batchesById = Dict.remove deletedId model.batchesById
+                , missingBatchIds = Set.insert deletedId model.missingBatchIds
                 , statusNotice = Just t.batchDeletedNotice
               }
             , fetchHealth
@@ -8316,419 +9477,8 @@ batchStatusClass status =
             "batch-status-pill"
 
 
-viewBatchesWorkspace : Model -> Html Msg
-viewBatchesWorkspace model =
-    let
-        t =
-            activeTranslations model
-    in
-    div [ Attr.class "batches-view" ]
-        [ case model.errorBanner of
-            Just err ->
-                div [ Attr.class "banner banner-err", Attr.attribute "role" "alert" ]
-                    [ span [] [ text err ]
-                    , button
-                        [ Attr.type_ "button"
-                        , Attr.class "btn-icon btn-icon-xs"
-                        , Attr.title t.dismiss
-                        , Attr.attribute "aria-label" t.dismissError
-                        , Events.onClick DismissError
-                        ]
-                        [ Icons.close 14 ]
-                    ]
-
-            Nothing ->
-                text ""
-        , case model.statusNotice of
-            Just note ->
-                div [ Attr.class "banner banner-ok", Attr.attribute "role" "status" ]
-                    [ span [] [ text note ]
-                    , button
-                        [ Attr.type_ "button"
-                        , Attr.class "btn-icon btn-icon-xs"
-                        , Attr.title t.dismiss
-                        , Attr.attribute "aria-label" t.dismissNotice
-                        , Events.onClick DismissNotice
-                        ]
-                        [ Icons.close 14 ]
-                    ]
-
-            Nothing ->
-                text ""
-        , div [ Attr.class "batches-grid" ]
-            [ viewBatchNewCard model
-            , div [ Attr.class "batches-right-col" ]
-                [ viewBatchListCard model
-                , case model.selectedBatch of
-                    Just detail ->
-                        viewBatchDetailCard t detail
-
-                    Nothing ->
-                        text ""
-                ]
-            ]
-        ]
-
-
-viewBatchNewCard : Model -> Html Msg
-viewBatchNewCard model =
-    let
-        lang =
-            activeLang model
-
-        t =
-            I18n.translations lang
-
-        bf =
-            model.batchForm
-
-        ( allModels, hasAsr, asrBackendName ) =
-            case model.health of
-                HealthOk h ->
-                    let
-                        caps =
-                            if not (List.isEmpty h.modelsInfo) then
-                                h.modelsInfo
-
-                            else
-                                List.map
-                                    (\id ->
-                                        { id = id
-                                        , active = id == h.model
-                                        , interactive = True
-                                        , vision = h.vision && id == h.model
-                                        , audio = h.audio && id == h.model
-                                        , asr = h.asr && id == h.model
-                                        }
-                                    )
-                                    (if List.isEmpty h.models then
-                                        [ h.model ]
-
-                                     else
-                                        h.models
-                                    )
-                    in
-                    ( caps, h.asr, h.asrBackend )
-
-                _ ->
-                    ( [], False, "none" )
-
-        modelOptionLabel m =
-            let
-                tags =
-                    (if not m.interactive then
-                        [ t.batchTagBatchOnly ]
-
-                     else
-                        []
-                    )
-                        ++ (if m.vision then
-                                [ t.batchTagVision ]
-
-                            else
-                                []
-                           )
-                        ++ (if m.audio then
-                                [ t.batchTagAudio ]
-
-                            else
-                                []
-                           )
-            in
-            if List.isEmpty tags then
-                m.id
-
-            else
-                m.id ++ " (" ++ String.join ", " tags ++ ")"
-
-        selectedModel =
-            if not (String.isEmpty bf.model) then
-                bf.model
-
-            else
-                List.head allModels |> Maybe.map .id |> Maybe.withDefault ""
-
-        isUrlMode =
-            bf.preset == "url_digest"
-
-        showSchemaField =
-            bf.preset == "extract_table" || bf.preset == "custom"
-
-        canSubmit =
-            not bf.uploading
-                && (if isUrlMode then
-                        not (String.isEmpty (String.trim bf.urlsText))
-
-                    else
-                        not (List.isEmpty bf.selectedFiles)
-                   )
-
-        selectedLangMode =
-            if bf.customLanguage then
-                "custom"
-
-            else if bf.language == "fi" then
-                "fi"
-
-            else if bf.language == "en" then
-                "en"
-
-            else
-                "custom"
-    in
-    div [ Attr.class "batch-card" ]
-        [ div [ Attr.class "batch-card-header" ]
-            [ strong [] [ text t.batchNewTitle ]
-            , span [ Attr.class "batch-subtitle" ] [ text t.batchNewSubtitle ]
-            ]
-        , div [ Attr.class "batch-form-grid" ]
-            [ div [ Attr.class "field" ]
-                [ label [ Attr.for "batch-preset" ] [ text t.batchPresetField ]
-                , select
-                    [ Attr.id "batch-preset"
-                    , Attr.class "model-select"
-                    , Attr.value bf.preset
-                    , Attr.disabled bf.uploading
-                    , Events.onInput UpdateBatchPreset
-                    ]
-                    [ option [ Attr.value "describe_images" ] [ text (t.batchPresetOption "describe_images") ]
-                    , option [ Attr.value "summarize_docs" ] [ text (t.batchPresetOption "summarize_docs") ]
-                    , option [ Attr.value "extract_table" ] [ text (t.batchPresetOption "extract_table") ]
-                    , option [ Attr.value "url_digest" ] [ text (t.batchPresetOption "url_digest") ]
-                    , option [ Attr.value "transcribe_audio" ] [ text (t.batchPresetOption "transcribe_audio") ]
-                    , option [ Attr.value "custom" ] [ text (t.batchPresetOption "custom") ]
-                    ]
-                ]
-            , div [ Attr.class "field" ]
-                [ label [ Attr.for "batch-model" ] [ text t.batchModelField ]
-                , select
-                    [ Attr.id "batch-model"
-                    , Attr.class "model-select"
-                    , Attr.value selectedModel
-                    , Attr.disabled bf.uploading
-                    , Events.onInput UpdateBatchModel
-                    ]
-                    (if List.isEmpty allModels then
-                        [ option [ Attr.value selectedModel ] [ text (if String.isEmpty selectedModel then t.batchDefaultServerModel else selectedModel) ] ]
-
-                     else
-                        List.map
-                            (\m ->
-                                option [ Attr.value m.id, Attr.selected (m.id == selectedModel) ]
-                                    [ text (modelOptionLabel m) ]
-                            )
-                            allModels
-                    )
-                ]
-            , if bf.preset == "transcribe_audio" then
-                div [ Attr.class "batch-info-box" ]
-                    [ if hasAsr then
-                        if asrBackendName == "parakeet" then
-                            text t.batchAsrParakeetReady
-
-                        else
-                            text (t.batchAsrGenericReady asrBackendName)
-
-                      else
-                        text t.batchAsrNotConfigured
-                    ]
-
-              else
-                text ""
-            , div [ Attr.class "field-row" ]
-                [ div [ Attr.class "field" ]
-                    [ label [ Attr.for "batch-title" ] [ text t.batchTitleField ]
-                    , input
-                        [ Attr.id "batch-title"
-                        , Attr.type_ "text"
-                        , Attr.placeholder t.batchTitlePlaceholder
-                        , Attr.value bf.title
-                        , Attr.disabled bf.uploading
-                        , Events.onInput UpdateBatchTitle
-                        ]
-                        []
-                    ]
-                , div [ Attr.class "field" ]
-                    [ label [ Attr.for "batch-ttl" ] [ text t.batchTtlField ]
-                    , select
-                        [ Attr.id "batch-ttl"
-                        , Attr.class "model-select"
-                        , Attr.value bf.ttlHours
-                        , Attr.disabled bf.uploading
-                        , Events.onInput UpdateBatchTtlHours
-                        ]
-                        [ option [ Attr.value "24" ] [ text t.batchTtl24h ]
-                        , option [ Attr.value "72" ] [ text t.batchTtl3d ]
-                        , option [ Attr.value "168" ] [ text t.batchTtl7d ]
-                        , option [ Attr.value "336" ] [ text t.batchTtl14d ]
-                        ]
-                    ]
-                ]
-            , if showSchemaField then
-                div [ Attr.class "field" ]
-                    [ label [ Attr.for "batch-schema" ] [ text t.batchSchemaField ]
-                    , input
-                        [ Attr.id "batch-schema"
-                        , Attr.type_ "text"
-                        , Attr.value bf.schemaFields
-                        , Attr.disabled bf.uploading
-                        , Events.onInput UpdateBatchSchemaFields
-                        ]
-                        []
-                    ]
-
-              else
-                text ""
-            , div [ Attr.class "field" ]
-                [ label [ Attr.for "batch-prompt" ] [ text t.batchPromptField ]
-                , textarea
-                    [ Attr.id "batch-prompt"
-                    , Attr.rows 2
-                    , Attr.placeholder t.batchPromptPlaceholder
-                    , Attr.value bf.prompt
-                    , Attr.disabled bf.uploading
-                    , Events.onInput UpdateBatchPrompt
-                    ]
-                    []
-                ]
-            , div [ Attr.class "field" ]
-                [ label [ Attr.for "batch-reduce" ] [ text t.batchReduceField ]
-                , textarea
-                    [ Attr.id "batch-reduce"
-                    , Attr.rows 2
-                    , Attr.placeholder t.batchReducePlaceholder
-                    , Attr.value bf.reducePrompt
-                    , Attr.disabled bf.uploading
-                    , Events.onInput UpdateBatchReducePrompt
-                    ]
-                    []
-                ]
-            , if isUrlMode then
-                div [ Attr.class "field" ]
-                    [ label [ Attr.for "batch-urls" ] [ text t.batchUrlsField ]
-                    , textarea
-                        [ Attr.id "batch-urls"
-                        , Attr.rows 4
-                        , Attr.placeholder "https://example.com/article-1\nhttps://example.com/article-2"
-                        , Attr.value bf.urlsText
-                        , Attr.disabled bf.uploading
-                        , Events.onInput UpdateBatchUrlsText
-                        ]
-                        []
-                    ]
-
-              else
-                div [ Attr.class "field" ]
-                    [ label [] [ text t.batchFilesField ]
-                    , div [ Attr.class "batch-file-controls" ]
-                        [ button
-                            [ Attr.type_ "button"
-                            , Attr.class "btn btn-sm"
-                            , Attr.disabled bf.uploading
-                            , Events.onClick BatchPickFiles
-                            ]
-                            [ Icons.paperclip 14
-                            , span [] [ text t.batchChooseFiles ]
-                            ]
-                        , if not (List.isEmpty bf.selectedFiles) then
-                            button
-                                [ Attr.type_ "button"
-                                , Attr.class "btn btn-sm"
-                                , Attr.disabled bf.uploading
-                                , Events.onClick BatchClearFiles
-                                ]
-                                [ text (t.batchClearFiles (List.length bf.selectedFiles)) ]
-
-                          else
-                            text ""
-                        ]
-                    , if List.isEmpty bf.selectedFiles then
-                        span [ Attr.class "field-hint" ] [ text t.batchNoFilesSelected ]
-
-                      else
-                        ul [ Attr.class "batch-file-list" ]
-                            (List.map
-                                (\( fname, fsize ) ->
-                                    li []
-                                        [ span [ Attr.class "batch-file-name" ] [ text fname ]
-                                        , span [ Attr.class "batch-file-size" ] [ text (I18n.formatBytes lang fsize) ]
-                                        ]
-                                )
-                                (List.take 12 bf.selectedFiles)
-                                ++ (if List.length bf.selectedFiles > 12 then
-                                        [ li [ Attr.class "batch-file-more" ]
-                                            [ text (t.batchMoreFiles (List.length bf.selectedFiles - 12)) ]
-                                        ]
-
-                                    else
-                                        []
-                                   )
-                            )
-                    ]
-            , div [ Attr.class "field" ]
-                [ label [ Attr.class "toggle-pill" ]
-                    [ input
-                        [ Attr.type_ "checkbox"
-                        , Attr.checked bf.deleteInputsOnComplete
-                        , Attr.disabled bf.uploading
-                        , Events.onClick ToggleBatchDeleteInputs
-                        ]
-                        []
-                    , span [] [ text t.batchDeleteInputsLabel ]
-                    ]
-                ]
-            , div [ Attr.class "batch-submit-row" ]
-                [ div [ Attr.class "batch-lang-controls" ]
-                    [ label [ Attr.for "batch-lang-mode", Attr.class "batch-lang-label" ] [ text t.batchLanguageField ]
-                    , select
-                        [ Attr.id "batch-lang-mode"
-                        , Attr.class "batch-lang-select"
-                        , Attr.attribute "aria-label" t.batchLanguageField
-                        , Attr.value selectedLangMode
-                        , Attr.disabled bf.uploading
-                        , Events.onInput SelectBatchLanguageMode
-                        ]
-                        [ option [ Attr.value "fi", Attr.selected (selectedLangMode == "fi") ] [ text "FI" ]
-                        , option [ Attr.value "en", Attr.selected (selectedLangMode == "en") ] [ text "EN" ]
-                        , option [ Attr.value "custom", Attr.selected (selectedLangMode == "custom") ] [ text t.batchLanguageCustomOption ]
-                        ]
-                    , if selectedLangMode == "custom" then
-                        input
-                            [ Attr.id "batch-lang"
-                            , Attr.type_ "text"
-                            , Attr.class "batch-lang-custom"
-                            , Attr.attribute "aria-label" t.batchLanguageField
-                            , Attr.placeholder t.batchLanguageCustomPlaceholder
-                            , Attr.value bf.language
-                            , Attr.disabled bf.uploading
-                            , Events.onInput UpdateBatchLanguage
-                            ]
-                            []
-
-                      else
-                        text ""
-                    ]
-                , button
-                    [ Attr.type_ "button"
-                    , Attr.class "btn btn-primary"
-                    , Attr.disabled (not canSubmit)
-                    , Events.onClick SubmitNewBatch
-                    ]
-                    [ text
-                        (if bf.uploading then
-                            t.batchUploadingBtn bf.uploadDone bf.uploadTotal
-
-                         else
-                            t.batchUploadStartBtn
-                        )
-                    ]
-                ]
-            ]
-        ]
-
-
-viewBatchListCard : Model -> Html Msg
-viewBatchListCard model =
+viewDrawerBatches : Model -> Html Msg
+viewDrawerBatches model =
     let
         lang =
             activeLang model
@@ -8741,36 +9491,39 @@ viewBatchListCard model =
                 HealthOk h ->
                     case h.batches of
                         Just b ->
-                            t.batchNvmeCache (I18n.formatBytes lang b.sizeBytes) (I18n.formatBytes lang b.maxBytes)
+                            I18n.formatBytes lang b.sizeBytes ++ " / " ++ I18n.formatBytes lang b.maxBytes
 
                         Nothing ->
                             ""
 
                 _ ->
                     ""
-
-        selectedId =
-            model.selectedBatch |> Maybe.map (\d -> d.summary.batchId) |> Maybe.withDefault ""
     in
-    div [ Attr.class "batch-card" ]
-        [ div [ Attr.class "batch-card-header" ]
-            [ div []
-                [ strong [] [ text t.batchQueueTitle ]
-                , if not (String.isEmpty storageNote) then
-                    span [ Attr.class "batch-subtitle" ] [ text storageNote ]
+    div
+        [ Attr.id "drawer-tabpanel-batches"
+        , Attr.class "drawer-batches"
+        , Attr.attribute "role" "tabpanel"
+        , Attr.attribute "aria-labelledby" "drawer-tab-batches"
+        ]
+        [ div [ Attr.class "drawer-batches-head" ]
+            [ span []
+                [ text
+                    (if String.isEmpty storageNote then
+                        t.batchQueueTitle
 
-                  else
-                    text ""
+                     else
+                        "NVMe: " ++ storageNote
+                    )
                 ]
             , button
                 [ Attr.type_ "button"
-                , Attr.class "btn btn-sm"
+                , Attr.class "btn-icon btn-icon-xs"
+                , Attr.title t.refresh
+                , Attr.attribute "aria-label" t.refresh
                 , Attr.disabled model.batchLoading
                 , Events.onClick RefreshBatches
                 ]
-                [ Icons.refresh 14
-                , span [] [ text t.refresh ]
-                ]
+                [ Icons.refresh 13 ]
             ]
         , if List.isEmpty model.batchList then
             div [ Attr.class "batch-empty" ]
@@ -8800,11 +9553,8 @@ viewBatchListCard model =
                         in
                         button
                             [ Attr.type_ "button"
-                            , Attr.classList
-                                [ ( "batch-row", True )
-                                , ( "active", b.batchId == selectedId )
-                                ]
-                            , Events.onClick (SelectBatch b.batchId)
+                            , Attr.class "batch-row"
+                            , Events.onClick (OpenBatchInChat b.batchId)
                             ]
                             [ div [ Attr.class "batch-row-top" ]
                                 [ strong [ Attr.class "batch-row-title" ] [ text displayTitle ]
@@ -8812,21 +9562,7 @@ viewBatchListCard model =
                                 ]
                             , div [ Attr.class "batch-row-meta" ]
                                 [ span [] [ text (t.batchPresetLabel b.preset) ]
-                                , span [] [ text (" · " ++ b.model) ]
-                                , span []
-                                    [ text
-                                        (" · "
-                                            ++ String.fromInt doneCount
-                                            ++ "/"
-                                            ++ String.fromInt b.counts.total
-                                            ++ (if b.counts.failed > 0 then
-                                                    t.batchFailedCountSuffix b.counts.failed
-
-                                                else
-                                                    ""
-                                               )
-                                        )
-                                    ]
+                                , span [] [ text (" · " ++ String.fromInt doneCount ++ "/" ++ String.fromInt b.counts.total) ]
                                 , span [] [ text (" · " ++ I18n.formatBytes lang b.sizeBytes) ]
                                 ]
                             ]
@@ -8836,177 +9572,312 @@ viewBatchListCard model =
         ]
 
 
-viewBatchDetailCard : I18n.Translations -> BatchDetail -> Html Msg
-viewBatchDetailCard t detail =
+viewInlineBatchCard : Model -> String -> Html Msg
+viewInlineBatchCard model batchId =
     let
-        s =
-            detail.summary
+        t =
+            activeTranslations model
 
-        total =
-            max 1 s.counts.total
-
-        doneCount =
-            s.counts.completed + s.counts.failed + s.counts.cancelled
-
-        pct =
-            min 100 ((doneCount * 100) // total)
-
-        isActive =
-            s.status == "queued" || s.status == "running"
-
-        isPaused =
-            s.status == "paused"
-
-        hasFailedOrCancelled =
-            s.counts.failed > 0 || s.counts.cancelled > 0 || s.reduceStatus == "failed"
-
-        displayTitle =
-            if String.isEmpty (String.trim s.title) || s.title == "Batch" then
-                t.batchFallbackTitle
-
-            else
-                s.title
+        apiKeyRequired =
+            isApiKeyRequired model
     in
-    div [ Attr.class "batch-card batch-detail" ]
-        [ div [ Attr.class "batch-card-header" ]
-            [ div []
-                [ strong [] [ text displayTitle ]
-                , span [ Attr.class "batch-subtitle" ] [ text (" · " ++ s.batchId ++ " · " ++ s.model) ]
+    if Set.member batchId model.missingBatchIds then
+        div [ Attr.class "batch-inline-card" ]
+            [ div [ Attr.class "batch-card-header" ]
+                [ strong [] [ text batchId ]
+                , span [ Attr.class "batch-status-pill is-muted" ] [ text "TTL" ]
                 ]
-            , div [ Attr.class "batch-detail-head-right" ]
-                [ span [ Attr.class (batchStatusClass s.status) ] [ text (t.batchStatusLabel s.status) ]
-                , button
-                    [ Attr.type_ "button"
-                    , Attr.class "btn-icon btn-icon-xs"
-                    , Attr.title t.batchCloseDetails
-                    , Attr.attribute "aria-label" t.batchCloseDetails
-                    , Events.onClick CloseBatchDetail
-                    ]
-                    [ Icons.close 14 ]
-                ]
+            , div [ Attr.class "batch-info-box" ] [ text t.batchExpiredMissing ]
             ]
-        , div [ Attr.class "batch-progress-wrap" ]
-            [ div [ Attr.class "batch-progress-bar" ]
-                [ div [ Attr.class "batch-progress-fill", Attr.style "width" (String.fromInt pct ++ "%") ] [] ]
-            , span [ Attr.class "batch-progress-label" ]
-                [ text
-                    (t.batchProgressSummary
-                        { completed = s.counts.completed
-                        , running = s.counts.running
-                        , queued = s.counts.queued
-                        , failed = s.counts.failed
-                        }
-                    )
-                ]
-            ]
-        , div [ Attr.class "batch-actions-bar" ]
-            [ if isActive then
-                button [ Attr.type_ "button", Attr.class "btn btn-sm", Events.onClick (TriggerBatchAction "pause" s.batchId) ]
-                    [ text t.batchPause ]
 
-              else
-                text ""
-            , if isPaused then
-                button [ Attr.type_ "button", Attr.class "btn btn-sm btn-primary", Events.onClick (TriggerBatchAction "resume" s.batchId) ]
-                    [ text t.batchResume ]
-
-              else
-                text ""
-            , if isActive || isPaused then
-                button [ Attr.type_ "button", Attr.class "btn btn-sm", Events.onClick (TriggerBatchAction "cancel" s.batchId) ]
-                    [ text t.batchCancel ]
-
-              else
-                text ""
-            , if hasFailedOrCancelled && not isActive then
-                button [ Attr.type_ "button", Attr.class "btn btn-sm", Events.onClick (TriggerBatchAction "retry-failed" s.batchId) ]
-                    [ Icons.rotateCcw 13, span [] [ text t.batchRetryFailed ] ]
-
-              else
-                text ""
-            , button [ Attr.type_ "button", Attr.class "btn btn-sm btn-danger", Events.onClick (TriggerBatchAction "delete" s.batchId) ]
-                [ Icons.trash 13, span [] [ text t.delete ] ]
-            ]
-        , div [ Attr.class "batch-exports" ]
-            ([ span [ Attr.class "batch-export-label" ] [ text t.batchExportPrefix ]
-             , button [ Attr.type_ "button", Attr.class "btn btn-sm", Events.onClick (ExportBatch s.batchId "markdown") ] [ Icons.download 13, span [] [ text "Markdown" ] ]
-             , button [ Attr.type_ "button", Attr.class "btn btn-sm", Events.onClick (ExportBatch s.batchId "csv") ] [ Icons.download 13, span [] [ text "CSV" ] ]
-             , button [ Attr.type_ "button", Attr.class "btn btn-sm", Events.onClick (ExportBatch s.batchId "json") ] [ Icons.download 13, span [] [ text "JSON" ] ]
-             , button [ Attr.type_ "button", Attr.class "btn btn-sm", Events.onClick (ExportBatch s.batchId "jsonl") ] [ Icons.download 13, span [] [ text "JSONL" ] ]
-             ]
-                ++ (if s.preset == "describe_images" then
-                        [ button [ Attr.type_ "button", Attr.class "btn btn-sm", Events.onClick (ExportBatch s.batchId "xmp-zip") ]
-                            [ Icons.download 13, span [] [ text "XMP ZIP" ] ]
-                        ]
-
-                    else
-                        []
-                   )
-            )
-        , case detail.reduceText of
-            Just rtxt ->
-                div [ Attr.class "batch-reduce-box" ]
-                    [ strong [] [ text t.batchReduceHeading ]
-                    , pre [ Attr.class "batch-item-output" ] [ text rtxt ]
-                    ]
-
+    else
+        case Dict.get batchId model.batchesById of
             Nothing ->
-                case detail.reduceError of
-                    Just rerr ->
-                        div [ Attr.class "batch-reduce-box is-err" ]
-                            [ strong [] [ text t.batchReduceFailedHeading ]
-                            , p [] [ text rerr ]
+                div [ Attr.class "batch-inline-card" ]
+                    [ div [ Attr.class "batch-card-header" ]
+                        [ strong [] [ text batchId ]
+                        , button
+                            [ Attr.type_ "button"
+                            , Attr.class "btn btn-sm"
+                            , Events.onClick (OpenBatchInChat batchId)
                             ]
+                            [ Icons.refresh 13, span [] [ text t.refresh ] ]
+                        ]
+                    , div [ Attr.class "batch-info-box" ] [ text t.batchLoadingCard ]
+                    ]
 
-                    Nothing ->
-                        if s.reduceStatus == "running" || s.reduceStatus == "pending" then
-                            div [ Attr.class "batch-info-box" ]
-                                [ text (t.batchReduceStatusLine (t.batchReduceStatusLabel s.reduceStatus)) ]
+            Just detail ->
+                let
+                    s =
+                        detail.summary
+
+                    total =
+                        max 1 s.counts.total
+
+                    doneCount =
+                        s.counts.completed + s.counts.failed + s.counts.cancelled
+
+                    pct =
+                        min 100 ((doneCount * 100) // total)
+
+                    isActive =
+                        s.status == "queued" || s.status == "running"
+
+                    isPaused =
+                        s.status == "paused"
+
+                    hasFailedOrCancelled =
+                        s.counts.failed > 0 || s.counts.cancelled > 0 || s.reduceStatus == "failed"
+
+                    hasAnyImageItems =
+                        s.preset == "describe_images" || List.any (\it -> it.detectedKind == "image") detail.items
+
+                    hasWritableImage =
+                        List.any .metadataDownloadSupported detail.items
+
+                    displayTitle =
+                        if String.isEmpty (String.trim s.title) || s.title == "Batch" then
+                            t.batchFallbackTitle
 
                         else
-                            text ""
-        , div [ Attr.class "batch-items" ]
-            (List.map
-                (\it ->
-                    details [ Attr.class "batch-item-card", Attr.attribute "open" "" ]
-                        [ summary [ Attr.class "batch-item-summary" ]
-                            [ span [ Attr.class "batch-item-name" ]
-                                [ text
-                                    (case it.sourceUrl of
-                                        Just u ->
-                                            u
+                            s.title
 
-                                        Nothing ->
-                                            it.filename
-                                    )
-                                ]
-                            , span [ Attr.class (batchStatusClass it.status) ] [ text (t.batchStatusLabel it.status) ]
+                    itemCount =
+                        List.length detail.items
+
+                    itemsExpanded =
+                        itemCount <= 8 || Set.member s.batchId model.expandedBatchIds
+
+                    visibleItems =
+                        if itemsExpanded then
+                            detail.items
+
+                        else
+                            List.take 5 detail.items
+                in
+                div [ Attr.class "batch-inline-card" ]
+                    [ div [ Attr.class "batch-card-header" ]
+                        [ div []
+                            [ strong [] [ text displayTitle ]
+                            , span [ Attr.class "batch-subtitle" ]
+                                [ text (" · " ++ t.batchPresetLabel s.preset ++ " · " ++ s.model) ]
                             ]
-                        , case it.error of
-                            Just e ->
-                                div [ Attr.class "batch-item-err" ] [ text e ]
-
-                            Nothing ->
-                                text ""
-                        , if not (List.isEmpty it.parsedFields) then
-                            div [ Attr.class "batch-kv-grid" ]
-                                (List.map
-                                    (\( k, v ) ->
-                                        div [ Attr.class "batch-kv-row" ]
-                                            [ span [ Attr.class "batch-kv-key" ] [ text k ]
-                                            , span [ Attr.class "batch-kv-val" ] [ text v ]
-                                            ]
-                                    )
-                                    it.parsedFields
+                        , span [ Attr.class (batchStatusClass s.status) ] [ text (t.batchStatusLabel s.status) ]
+                        ]
+                    , div [ Attr.class "batch-progress-wrap" ]
+                        [ div [ Attr.class "batch-progress-bar" ]
+                            [ div [ Attr.class "batch-progress-fill", Attr.style "width" (String.fromInt pct ++ "%") ] [] ]
+                        , span [ Attr.class "batch-progress-label" ]
+                            [ text
+                                (t.batchProgressSummary
+                                    { completed = s.counts.completed
+                                    , running = s.counts.running
+                                    , queued = s.counts.queued
+                                    , failed = s.counts.failed
+                                    }
                                 )
-
-                          else if not (String.isEmpty it.rawText) then
-                            pre [ Attr.class "batch-item-output" ] [ text it.rawText ]
+                            ]
+                        ]
+                    , div [ Attr.class "batch-actions-bar" ]
+                        [ if isActive then
+                            button [ Attr.type_ "button", Attr.class "btn btn-sm", Events.onClick (TriggerBatchAction "pause" s.batchId) ]
+                                [ text t.batchPause ]
 
                           else
                             text ""
+                        , if isPaused then
+                            button [ Attr.type_ "button", Attr.class "btn btn-sm btn-primary", Events.onClick (TriggerBatchAction "resume" s.batchId) ]
+                                [ text t.batchResume ]
+
+                          else
+                            text ""
+                        , if isActive || isPaused then
+                            button [ Attr.type_ "button", Attr.class "btn btn-sm", Events.onClick (TriggerBatchAction "cancel" s.batchId) ]
+                                [ text t.batchCancel ]
+
+                          else
+                            text ""
+                        , if hasFailedOrCancelled && not isActive then
+                            button [ Attr.type_ "button", Attr.class "btn btn-sm", Events.onClick (TriggerBatchAction "retry-failed" s.batchId) ]
+                                [ Icons.rotateCcw 13, span [] [ text t.batchRetryFailed ] ]
+
+                          else
+                            text ""
+                        , button [ Attr.type_ "button", Attr.class "btn btn-sm btn-danger", Events.onClick (TriggerBatchAction "delete" s.batchId) ]
+                            [ Icons.trash 13, span [] [ text t.delete ] ]
                         ]
+                    , div [ Attr.class "batch-exports" ]
+                        ([ span [ Attr.class "batch-export-label" ] [ text t.batchExportPrefix ] ]
+                            ++ (if hasWritableImage then
+                                    [ button
+                                        [ Attr.type_ "button"
+                                        , Attr.class "btn btn-sm btn-primary"
+                                        , Attr.title t.batchImagesZipTitle
+                                        , Events.onClick (ExportBatch s.batchId "images-zip")
+                                        ]
+                                        [ Icons.download 13, span [] [ text t.batchImagesZipBtn ] ]
+                                    ]
+
+                                else
+                                    []
+                               )
+                            ++ (if hasAnyImageItems then
+                                    [ button [ Attr.type_ "button", Attr.class "btn btn-sm", Events.onClick (ExportBatch s.batchId "xmp-zip") ]
+                                        [ Icons.download 13, span [] [ text "XMP ZIP" ] ]
+                                    ]
+
+                                else
+                                    []
+                               )
+                            ++ [ button [ Attr.type_ "button", Attr.class "btn btn-sm", Events.onClick (ExportBatch s.batchId "markdown") ] [ Icons.download 13, span [] [ text "MD" ] ]
+                               , button [ Attr.type_ "button", Attr.class "btn btn-sm", Events.onClick (ExportBatch s.batchId "csv") ] [ Icons.download 13, span [] [ text "CSV" ] ]
+                               , button [ Attr.type_ "button", Attr.class "btn btn-sm", Events.onClick (ExportBatch s.batchId "json") ] [ Icons.download 13, span [] [ text "JSON" ] ]
+                               , button [ Attr.type_ "button", Attr.class "btn btn-sm", Events.onClick (ExportBatch s.batchId "jsonl") ] [ Icons.download 13, span [] [ text "JSONL" ] ]
+                               ]
+                        )
+                    , case detail.reduceText of
+                        Just rtxt ->
+                            div [ Attr.class "batch-reduce-box" ]
+                                [ strong [] [ text t.batchReduceHeading ]
+                                , pre [ Attr.class "batch-item-output" ] [ text rtxt ]
+                                ]
+
+                        Nothing ->
+                            case detail.reduceError of
+                                Just rerr ->
+                                    div [ Attr.class "batch-reduce-box is-err" ]
+                                        [ strong [] [ text t.batchReduceFailedHeading ]
+                                        , p [] [ text rerr ]
+                                        ]
+
+                                Nothing ->
+                                    if s.reduceStatus == "running" || s.reduceStatus == "pending" then
+                                        div [ Attr.class "batch-info-box" ]
+                                            [ text (t.batchReduceStatusLine (t.batchReduceStatusLabel s.reduceStatus)) ]
+
+                                    else
+                                        text ""
+                    , div [ Attr.class "batch-items" ]
+                        (List.map (viewBatchInlineItem t s.batchId apiKeyRequired) visibleItems
+                            ++ (if itemCount > 8 then
+                                    [ button
+                                        [ Attr.type_ "button"
+                                        , Attr.class "btn btn-sm"
+                                        , Events.onClick (ToggleBatchItemsExpanded s.batchId)
+                                        ]
+                                        [ text
+                                            (if itemsExpanded then
+                                                t.batchFewerOptions
+
+                                             else
+                                                t.batchMoreFiles (itemCount - 5)
+                                            )
+                                        ]
+                                    ]
+
+                                else
+                                    []
+                               )
+                        )
+                    ]
+
+
+viewBatchInlineItem : I18n.Translations -> String -> Bool -> BatchItemView -> Html Msg
+viewBatchInlineItem t batchId apiKeyRequired it =
+    let
+        showThumb =
+            it.detectedKind == "image"
+                && not apiKeyRequired
+                && List.member it.detectedFormat [ "jpeg", "png", "webp", "gif", "avif", "jxl" ]
+                && it.metadataDownloadReason /= Just "input_deleted"
+
+        thumbUrl =
+            "/v1/batches/" ++ batchId ++ "/items/" ++ it.itemId ++ "/input"
+
+        metaActionHtml =
+            if it.detectedKind /= "image" || it.status /= "completed" then
+                text ""
+
+            else if it.metadataDownloadSupported then
+                div [ Attr.class "batch-item-actions" ]
+                    [ button
+                        [ Attr.type_ "button"
+                        , Attr.class "btn btn-sm"
+                        , Attr.title t.downloadWithMetadataTitle
+                        , Events.onClick (DownloadBatchItemMetadata batchId it.itemId it.filename)
+                        ]
+                        [ Icons.download 13
+                        , span [] [ text t.downloadWithMetadataBtn ]
+                        ]
+                    ]
+
+            else
+                let
+                    hintText =
+                        case it.metadataDownloadReason of
+                            Just "input_deleted" ->
+                                t.metadataDeletedInputHint
+
+                            Just "exiftool_required" ->
+                                t.metadataExiftoolHint
+
+                            Just "format_unsupported" ->
+                                t.metadataUnsupportedHint it.detectedFormat
+
+                            _ ->
+                                ""
+                in
+                if String.isEmpty hintText then
+                    text ""
+
+                else
+                    div [ Attr.class "batch-item-actions" ]
+                        [ span [ Attr.class "batch-item-meta-hint" ] [ text hintText ] ]
+    in
+    details [ Attr.class "batch-item-card", Attr.attribute "open" "" ]
+        [ summary [ Attr.class "batch-item-summary" ]
+            [ span [ Attr.class "batch-item-summary-left" ]
+                [ if showThumb then
+                    img [ Attr.class "batch-item-thumb", Attr.src thumbUrl, Attr.alt it.filename, Attr.attribute "loading" "lazy" ] []
+
+                  else
+                    text ""
+                , span [ Attr.class "batch-item-name" ]
+                    [ text
+                        (case it.sourceUrl of
+                            Just u ->
+                                u
+
+                            Nothing ->
+                                it.filename
+                        )
+                    ]
+                ]
+            , span [ Attr.class (batchStatusClass it.status) ] [ text (t.batchStatusLabel it.status) ]
+            ]
+        , case it.error of
+            Just e ->
+                div [ Attr.class "batch-item-err" ] [ text e ]
+
+            Nothing ->
+                text ""
+        , if not (List.isEmpty it.parsedFields) then
+            div [ Attr.class "batch-kv-grid" ]
+                (List.map
+                    (\( k, v ) ->
+                        div [ Attr.class "batch-kv-row" ]
+                            [ span [ Attr.class "batch-kv-key" ] [ text k ]
+                            , span [ Attr.class "batch-kv-val" ] [ text v ]
+                            ]
+                    )
+                    it.parsedFields
                 )
-                detail.items
-            )
+
+          else if not (String.isEmpty it.rawText) then
+            pre [ Attr.class "batch-item-output" ] [ text it.rawText ]
+
+          else
+            text ""
+        , metaActionHtml
         ]
+

@@ -755,3 +755,90 @@ def test_cli_describe_help_and_workflows(tmp_path, monkeypatch):
     assert len(out_lines) == 2
     assert out_lines[0]["error"] == "boom"
     assert out_lines[1]["description"] == "Description of three.jpg"
+
+
+def test_check_image_metadata_support_and_embed_bytes(tmp_path):
+    from PIL import Image
+    from rkllm.describe import check_image_metadata_support
+    from rkllm.describe import embed_image_metadata_bytes
+
+    # Builtin backend: JPEG, PNG, WebP writable; HEIC/TIFF require exiftool; BMP/DNG/CR2/SVG unsupported
+    assert check_image_metadata_support("jpeg", backend="builtin").supported is True
+    assert check_image_metadata_support("png", backend="builtin").supported is True
+    assert check_image_metadata_support("webp", backend="builtin").supported is True
+
+    heic_builtin = check_image_metadata_support("heic", backend="builtin")
+    assert heic_builtin.supported is False
+    assert heic_builtin.reason == "exiftool_required"
+
+    bmp_builtin = check_image_metadata_support("bmp", backend="builtin")
+    assert bmp_builtin.supported is False
+    assert bmp_builtin.reason == "format_unsupported"
+
+    # All camera RAWs (including DNG) stay XMP-sidecar-only even with exiftool
+    dng_exiftool = check_image_metadata_support(
+        "dng", backend="exiftool", exiftool_bin="/usr/bin/exiftool"
+    )
+    assert dng_exiftool.supported is False
+    assert dng_exiftool.reason == "format_unsupported"
+    cr2_exiftool = check_image_metadata_support(
+        "cr2", backend="exiftool", exiftool_bin="/usr/bin/exiftool"
+    )
+    assert cr2_exiftool.supported is False
+    assert cr2_exiftool.reason == "format_unsupported"
+
+    # ExifTool backend enables TIFF/HEIC/HEIF/AVIF/JXL/GIF/JP2
+    for fmt in ("jpeg", "png", "webp", "tiff", "heic", "heif", "avif", "jxl", "gif", "jp2"):
+        sup = check_image_metadata_support(
+            fmt, backend="exiftool", exiftool_bin="/usr/bin/exiftool"
+        )
+        assert sup.supported is True, f"Expected {fmt} supported under exiftool"
+
+    # Non-images rejected
+    pdf_sup = check_image_metadata_support("pdf", detected_kind="document", backend="builtin")
+    assert pdf_sup.supported is False
+    assert pdf_sup.reason == "not_an_image"
+
+    # Lossless JPEG/PNG/WebP bytes embedding preserves pixel bytes exactly
+    desc_res = ImageDescriptionResult(
+        file="sunset.jpg",
+        title="Golden Harbor",
+        description="Warm sunset glowing over calm harbor water.",
+        keywords=["sunset", "harbor", "water"],
+    )
+    for fmt, suffix in (("JPEG", ".jpg"), ("PNG", ".png"), ("WEBP", ".webp")):
+        img_path = tmp_path / f"sample{suffix}"
+        src_img = Image.new("RGB", (24, 18), (64, 128, 192))
+        src_img.save(img_path, format=fmt)
+        orig_bytes = img_path.read_bytes()
+        with Image.open(io.BytesIO(orig_bytes)) as im_before:
+            pixels_before = im_before.tobytes()
+
+        patched, used_backend, fields, mime = embed_image_metadata_bytes(
+            orig_bytes,
+            filename=img_path.name,
+            result=desc_res,
+            backend="builtin",
+            structured=True,
+        )
+        assert used_backend == "builtin"
+        assert "ImageDescription" in fields
+        assert "UserComment" in fields
+        assert mime.startswith("image/")
+        out_path = tmp_path / f"patched{suffix}"
+        out_path.write_bytes(patched)
+        assert read_existing_exif_description(out_path) == desc_res.description
+        with Image.open(io.BytesIO(patched)) as im_after:
+            assert im_after.tobytes() == pixels_before
+
+    # BMP raises DescribeError with status_code 415
+    bmp_path = tmp_path / "sample.bmp"
+    Image.new("RGB", (12, 12), (10, 20, 30)).save(bmp_path, format="BMP")
+    with pytest.raises(DescribeError) as exc_info:
+        embed_image_metadata_bytes(
+            bmp_path.read_bytes(),
+            filename="sample.bmp",
+            result=desc_res,
+            backend="builtin",
+        )
+    assert exc_info.value.status_code == 415
