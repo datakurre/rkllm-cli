@@ -201,8 +201,17 @@ Because RK3588 shares unified RAM with the NPU, only one model is resident at a 
 
 `rkllm serve` includes a local-first Progressive Web App served at `/` (pre-bundled in the Nix `rkllm-cli` package, or point `--webui-dir` at a built bundle):
 
-- **Private & local-first:** conversations, system prompt, API key, and settings stay in your browser's `localStorage` with zero backend state or telemetry.
-- **Streaming, reasoning & model switching:** streams responses in real time, renders collapsible thinking/reasoning blocks and fenced code blocks with copy buttons, supports stopping generation mid-stream, displays token/speed stats, and lets you switch configured models from the topbar.
+| Home & Mutable Shortcuts | In-Browser Python WASM Charts |
+| :---: | :---: |
+| ![RKLLM WebUI home screen with model capabilities and attachment-gated shortcuts](docs/screenshots/webui-home.png) | ![RKLLM WebUI running Python WASM matplotlib chart inline](docs/screenshots/webui-python-chart.png) |
+
+| Compress Completed Chat into a Shortcut | Drawer Tools, Batches & Settings | Mobile PWA View |
+| :---: | :---: | :---: |
+| ![RKLLM WebUI Save chat as shortcut LLM compression modal](docs/screenshots/webui-shortcut-compress.png) | ![RKLLM WebUI slide-over drawer with tool toggles and settings](docs/screenshots/webui-sidebar.png) | <img src="docs/screenshots/webui-mobile.png" alt="RKLLM WebUI responsive mobile PWA layout" width="220" /> |
+
+- **Private & local-first:** conversations, system prompt, API key, custom shortcuts, and settings stay in your browser's `localStorage` and IndexedDB with zero backend state or telemetry.
+- **Mutable shortcuts & chat compression:** customize per-browser empty-state shortcuts with optional `File` or `Image` attachment requirements (blocking accidental submission until a matching file/image is attached), or click **Save as shortcut** on any completed chat to compress the workflow into a reusable shortcut with the active model.
+- **Streaming, reasoning & model switching:** streams responses in real time with pause-on-scroll-up auto-follow, renders collapsible thinking/reasoning blocks and fenced code blocks with copy/download buttons, implicitly merges multiple queued follow-up prompts for the same discussion, displays token/speed stats, and lets you switch configured models from the drawer.
 - **Safe everyday tools (opt-in toggles in the composer):**
   - **Web Fetch:** fetches public HTTP/HTTPS pages via your server with strict SSRF protection (blocks loopback, LAN, and Tailscale addresses, enforces a 1.5 MB size limit, extracts readable Markdown) and asks for click-to-approve confirmation before fetching model-generated URLs.
   - **JS WASM:** runs JavaScript inside an isolated, network-free browser sandbox (32 MB memory cap, 10s timeout) with zero Mind2 RAM overhead.

@@ -11693,7 +11693,7 @@ inferConversationShortcutRequirement : Model -> Conversation -> ShortcutRequirem
 inferConversationShortcutRequirement model conv =
     let
         hasImages =
-            List.any (\m -> not (List.isEmpty m.images) || not (List.isEmpty m.photoRefs)) conv.messages
+            List.any (\m -> m.role == UserRole && (not (List.isEmpty m.images) || not (List.isEmpty m.photoRefs))) conv.messages
 
         usedDocTools =
             List.any
