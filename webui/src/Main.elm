@@ -162,6 +162,7 @@ type alias Flags =
 
 type ShortcutRequirement
     = RequireNone
+    | RequireText
     | RequireAttachment
     | RequireImage
 
@@ -619,6 +620,8 @@ type alias Model =
     , customShortcuts : Maybe (List Shortcut)
     , shortcutsEditMode : Bool
     , armedShortcut : Maybe Shortcut
+    , armedShortcutInputs : Dict String String
+    , voiceTargetShortcutField : Maybe String
     , shortcutModal : Maybe ShortcutModalState
     }
 
@@ -827,6 +830,8 @@ init rawFlags =
             , customShortcuts = initState.shortcuts
             , shortcutsEditMode = False
             , armedShortcut = Nothing
+            , armedShortcutInputs = Dict.empty
+            , voiceTargetShortcutField = Nothing
             , shortcutModal = Nothing
             }
 
@@ -854,6 +859,9 @@ type Msg
     | SendPrompt
     | ClickShortcut Shortcut
     | ClearArmedShortcut
+    | UpdateArmedShortcutInput String String
+    | ToggleShortcutVoiceInput String
+    | SubmitArmedShortcut
     | ToggleShortcutsEditMode
     | OpenCreateShortcutModal
     | OpenEditShortcutModal Shortcut
@@ -1131,14 +1139,14 @@ update msg model =
 
         UpdateDraft val ->
             let
-                nextArmed =
+                ( nextArmed, nextInputs ) =
                     if String.isEmpty (String.trim val) then
-                        Nothing
+                        ( Nothing, Dict.empty )
 
                     else
-                        model.armedShortcut
+                        ( model.armedShortcut, model.armedShortcutInputs )
             in
-            ( { model | draft = val, armedShortcut = nextArmed }, Cmd.none )
+            ( { model | draft = val, armedShortcut = nextArmed, armedShortcutInputs = nextInputs }, Cmd.none )
 
         ClickShortcut sc ->
             let
@@ -1147,43 +1155,118 @@ update msg model =
 
                 visionBlocked =
                     sc.requirement == RequireImage && not caps.anyVision && not (isBatchesEnabled model)
+
+                inputFields =
+                    shortcutInputFields t sc
+
+                freshModel =
+                    { model | armedShortcutInputs = Dict.empty }
             in
             if visionBlocked then
                 ( { model | errorBanner = Just t.shortcutNeedsVisionHint }, Cmd.none )
 
-            else if isShortcutSatisfied sc.requirement model then
-                submitComposerPrompt { model | draft = sc.prompt, armedShortcut = Nothing, errorBanner = Nothing }
+            else if isShortcutSatisfied t sc freshModel then
+                submitComposerPrompt
+                    { freshModel
+                        | draft = sc.prompt
+                        , armedShortcut = Nothing
+                        , errorBanner = Nothing
+                    }
 
             else
                 let
                     armedModel =
-                        { model
+                        { freshModel
                             | draft = sc.prompt
                             , armedShortcut = Just sc
                             , errorBanner = Nothing
                             , statusNotice = Nothing
                         }
 
-                    pickerCmd =
-                        case sc.requirement of
-                            RequireImage ->
-                                pickPhotos ()
+                    actionCmd =
+                        if not (List.isEmpty inputFields) then
+                            stagedFileAction
+                                (Encode.object
+                                    [ ( "action", Encode.string "focus_element" )
+                                    , ( "id", Encode.string "shortcut-input-0" )
+                                    ]
+                                )
 
-                            RequireAttachment ->
-                                pickFiles ()
+                        else
+                            case sc.requirement of
+                                RequireImage ->
+                                    pickPhotos ()
 
-                            RequireNone ->
-                                Cmd.none
+                                RequireAttachment ->
+                                    pickFiles ()
+
+                                _ ->
+                                    Cmd.none
                 in
                 ( armedModel
                 , Cmd.batch
-                    [ pickerCmd
+                    [ actionCmd
                     , stagedFileAction (Encode.object [ ( "action", Encode.string "reset_composer_height" ) ])
                     ]
                 )
 
         ClearArmedShortcut ->
-            ( { model | armedShortcut = Nothing }, Cmd.none )
+            ( { model
+                | armedShortcut = Nothing
+                , armedShortcutInputs = Dict.empty
+                , voiceTargetShortcutField = Nothing
+              }
+            , Cmd.none
+            )
+
+        UpdateArmedShortcutInput key val ->
+            case model.armedShortcut of
+                Nothing ->
+                    ( model, Cmd.none )
+
+                Just sc ->
+                    let
+                        nextInputs =
+                            Dict.insert key val model.armedShortcutInputs
+
+                        nextDraft =
+                            renderShortcutPrompt t sc nextInputs
+                    in
+                    ( { model
+                        | armedShortcutInputs = nextInputs
+                        , draft = nextDraft
+                        , statusNotice = Nothing
+                      }
+                    , stagedFileAction (Encode.object [ ( "action", Encode.string "reset_composer_height" ) ])
+                    )
+
+        ToggleShortcutVoiceInput fieldName ->
+            case model.audioState of
+                AudioIdle ->
+                    ( { model | voiceTargetShortcutField = Just fieldName }
+                    , audioAction
+                        (Encode.object
+                            [ ( "action", Encode.string "start" )
+                            , ( "apiKey", Encode.string model.settings.apiKey )
+                            ]
+                        )
+                    )
+
+                AudioRecording _ ->
+                    ( { model | audioState = AudioTranscribing, statusNotice = Just t.voiceTranscribingStart }
+                    , audioAction
+                        (Encode.object
+                            [ ( "action", Encode.string "stop" )
+                            , ( "apiKey", Encode.string model.settings.apiKey )
+                            ]
+                        )
+                    )
+
+                AudioTranscribing ->
+                    ( model, Cmd.none )
+
+        SubmitArmedShortcut ->
+            submitComposerPrompt model
 
         ToggleShortcutsEditMode ->
             ( { model | shortcutsEditMode = not model.shortcutsEditMode }, Cmd.none )
@@ -1228,22 +1311,23 @@ update msg model =
                     visibleOrCustomShortcutsForMutation model
                         |> List.filter (\s -> s.id /= targetId)
 
-                nextArmed =
+                ( nextArmed, nextInputs ) =
                     case model.armedShortcut of
                         Just sc ->
                             if sc.id == targetId then
-                                Nothing
+                                ( Nothing, Dict.empty )
 
                             else
-                                Just sc
+                                ( Just sc, model.armedShortcutInputs )
 
                         Nothing ->
-                            Nothing
+                            ( Nothing, Dict.empty )
 
                 updated =
                     { model
                         | customShortcuts = Just nextList
                         , armedShortcut = nextArmed
+                        , armedShortcutInputs = nextInputs
                     }
             in
             ( updated, persist updated )
@@ -1268,6 +1352,7 @@ update msg model =
                         | customShortcuts = Nothing
                         , shortcutsEditMode = False
                         , armedShortcut = Nothing
+                        , armedShortcutInputs = Dict.empty
                     }
             in
             ( updated, persist updated )
@@ -2386,6 +2471,7 @@ update msg model =
                             , nextConvSeq = model.nextConvSeq + 1
                             , draft = ""
                             , armedShortcut = Nothing
+                            , armedShortcutInputs = Dict.empty
                             , errorBanner = Nothing
                             , statusNotice = Nothing
                             , lastDeletedChat = Nothing
@@ -2413,6 +2499,7 @@ update msg model =
                             | activeId = cid
                             , openTabIds = nextTabs
                             , armedShortcut = Nothing
+                            , armedShortcutInputs = Dict.empty
                             , errorBanner = Nothing
                             , statusNotice = Nothing
                             , lastDeletedChat = Nothing
@@ -2491,6 +2578,7 @@ update msg model =
                                         | activeId = nextActive
                                         , openTabIds = remainingTabs
                                         , armedShortcut = Nothing
+                                        , armedShortcutInputs = Dict.empty
                                         , errorBanner = Nothing
                                         , statusNotice = Nothing
                                         , toolRound = 0
@@ -3078,7 +3166,7 @@ update msg model =
         ToggleVoiceInput ->
             case model.audioState of
                 AudioIdle ->
-                    ( model
+                    ( { model | voiceTargetShortcutField = Nothing }
                     , audioAction
                         (Encode.object
                             [ ( "action", Encode.string "start" )
@@ -3143,36 +3231,130 @@ update msg model =
                             Decode.decodeValue (Decode.field "autoSubmit" Decode.bool) rawVal
                                 |> Result.withDefault False
 
-                        nextDraft =
-                            if String.isEmpty txt then
-                                model.draft
+                        shortcutTarget =
+                            case model.armedShortcut of
+                                Just sc ->
+                                    case model.voiceTargetShortcutField of
+                                        Just explicitField ->
+                                            if List.member explicitField (shortcutInputFields t sc) then
+                                                Just ( sc, explicitField )
 
-                            else if String.isEmpty (String.trim model.draft) then
-                                txt
+                                            else
+                                                Nothing
+
+                                        Nothing ->
+                                            case missingShortcutInputs t sc model.armedShortcutInputs of
+                                                firstMissing :: _ ->
+                                                    Just ( sc, firstMissing )
+
+                                                [] ->
+                                                    Nothing
+
+                                Nothing ->
+                                    Nothing
+                    in
+                    case shortcutTarget of
+                        Just ( sc, targetField ) ->
+                            if String.isEmpty txt then
+                                ( { model
+                                    | audioState = AudioIdle
+                                    , voiceTargetShortcutField = Nothing
+                                    , statusNotice = Just t.voiceNoSpeech
+                                  }
+                                , Cmd.none
+                                )
 
                             else
-                                model.draft ++ " " ++ txt
+                                let
+                                    nextInputs =
+                                        Dict.insert targetField txt model.armedShortcutInputs
 
-                        readyModel =
-                            { model
-                                | audioState = AudioIdle
-                                , draft = nextDraft
-                                , statusNotice =
+                                    nextDraft =
+                                        renderShortcutPrompt t sc nextInputs
+
+                                    readyModel =
+                                        { model
+                                            | audioState = AudioIdle
+                                            , voiceTargetShortcutField = Nothing
+                                            , armedShortcutInputs = nextInputs
+                                            , draft = nextDraft
+                                            , statusNotice = Just t.voiceTranscribedNotice
+                                        }
+
+                                    stillMissing =
+                                        missingShortcutInputs t sc nextInputs
+                                in
+                                if autoSubmitFlag && isShortcutSatisfied t sc readyModel then
+                                    submitComposerPrompt readyModel
+
+                                else
+                                    let
+                                        focusNextCmd =
+                                            case stillMissing of
+                                                nextField :: _ ->
+                                                    let
+                                                        nextIdx =
+                                                            shortcutInputFields t sc
+                                                                |> List.indexedMap Tuple.pair
+                                                                |> List.filter (\( _, f ) -> f == nextField)
+                                                                |> List.head
+                                                                |> Maybe.map Tuple.first
+                                                    in
+                                                    case nextIdx of
+                                                        Just idx ->
+                                                            stagedFileAction
+                                                                (Encode.object
+                                                                    [ ( "action", Encode.string "focus_element" )
+                                                                    , ( "id", Encode.string ("shortcut-input-" ++ String.fromInt idx) )
+                                                                    ]
+                                                                )
+
+                                                        Nothing ->
+                                                            Cmd.none
+
+                                                [] ->
+                                                    Cmd.none
+                                    in
+                                    ( readyModel
+                                    , Cmd.batch
+                                        [ focusNextCmd
+                                        , stagedFileAction (Encode.object [ ( "action", Encode.string "reset_composer_height" ) ])
+                                        ]
+                                    )
+
+                        Nothing ->
+                            let
+                                nextDraft =
                                     if String.isEmpty txt then
-                                        Just t.voiceNoSpeech
+                                        model.draft
+
+                                    else if String.isEmpty (String.trim model.draft) then
+                                        txt
 
                                     else
-                                        Just t.voiceTranscribedNotice
-                            }
-                    in
-                    if autoSubmitFlag && not (String.isEmpty (String.trim nextDraft)) then
-                        submitComposerPrompt readyModel
+                                        model.draft ++ " " ++ txt
 
-                    else
-                        ( readyModel, Cmd.none )
+                                readyModel =
+                                    { model
+                                        | audioState = AudioIdle
+                                        , voiceTargetShortcutField = Nothing
+                                        , draft = nextDraft
+                                        , statusNotice =
+                                            if String.isEmpty txt then
+                                                Just t.voiceNoSpeech
+
+                                            else
+                                                Just t.voiceTranscribedNotice
+                                    }
+                            in
+                            if autoSubmitFlag && not (String.isEmpty (String.trim nextDraft)) then
+                                submitComposerPrompt readyModel
+
+                            else
+                                ( readyModel, Cmd.none )
 
                 Ok "cancelled" ->
-                    ( { model | audioState = AudioIdle, statusNotice = Nothing }, Cmd.none )
+                    ( { model | audioState = AudioIdle, voiceTargetShortcutField = Nothing, statusNotice = Nothing }, Cmd.none )
 
                 Ok "error" ->
                     let
@@ -3196,6 +3378,7 @@ update msg model =
                     in
                     ( { model
                         | audioState = AudioIdle
+                        , voiceTargetShortcutField = Nothing
                         , errorBanner = Just errMsg
                         , statusNotice = Nothing
                       }
@@ -3272,7 +3455,11 @@ submitComposerPrompt model =
             Nothing ->
                 let
                     clearedModel =
-                        { model | armedShortcut = Nothing }
+                        { model
+                            | armedShortcut = Nothing
+                            , armedShortcutInputs = Dict.empty
+                            , voiceTargetShortcutField = Nothing
+                        }
                 in
                 if isBatchModeActive clearedModel then
                     submitStagedBatch clearedModel
@@ -3511,7 +3698,7 @@ launchAssistantStream forceScroll placeholderId model =
 
         rawActiveMessages =
             conv.messages
-                |> List.filter (\m -> m.id /= placeholderId)
+                |> List.filter (\m -> m.id /= placeholderId && not (isEmptyAbortedAssistant m))
                 |> List.map (hydrateBatchMessageForPrompt model.batchesById)
 
         healthCtx =
@@ -4412,6 +4599,69 @@ lastAssistantToolCalls model =
     lastAssistantToolCallsFor (activeConversation model)
 
 
+isEmptyAbortedAssistant : ChatMessage -> Bool
+isEmptyAbortedAssistant m =
+    m.role
+        == AssistantRole
+        && String.isEmpty (String.trim m.content)
+        && String.isEmpty (String.trim m.reasoning)
+        && List.isEmpty m.toolCalls
+
+
+toolCallSignature : ToolCall -> String
+toolCallSignature tc =
+    let
+        normName =
+            String.toLower (String.trim tc.name)
+    in
+    if normName == "web_fetch" then
+        let
+            u =
+                String.trim (extractUrlArg tc.arguments)
+
+            acts =
+                String.join "|" (extractActionsSummary tc.arguments)
+        in
+        "web_fetch:" ++ u ++ "::" ++ acts
+
+    else if normName == "web_search" then
+        "web_search:" ++ String.toLower (String.trim (extractQueryArg tc.arguments))
+
+    else
+        normName ++ ":" ++ String.trim tc.arguments
+
+
+hasDuplicateToolCallInTurn : ToolCall -> Conversation -> Bool
+hasDuplicateToolCallInTurn target conv =
+    let
+        targetSig =
+            toolCallSignature target
+
+        collectPriorCalls msgs acc =
+            case msgs of
+                [] ->
+                    acc
+
+                m :: rest ->
+                    if m.role == UserRole then
+                        acc
+
+                    else if m.role == AssistantRole then
+                        let
+                            earlierCalls =
+                                List.filter (\tc -> tc.id /= target.id) m.toolCalls
+                        in
+                        collectPriorCalls rest (earlierCalls ++ acc)
+
+                    else
+                        collectPriorCalls rest acc
+
+        priorCalls =
+            collectPriorCalls (List.reverse conv.messages) []
+    in
+    List.any (\tc -> toolCallSignature tc == targetSig) priorCalls
+
+
 processNextToolCall : Model -> ( Model, Cmd Msg )
 processNextToolCall model =
     case model.toolQueue of
@@ -4450,8 +4700,83 @@ processNextToolCall model =
 
                 mRest =
                     { model | toolQueue = rest }
+
+                enabledNames =
+                    buildEnabledToolNames model
+
+                rejectImmediately errText =
+                    let
+                        isSame =
+                            mRest.lastToolError == Just ( nextCall.name, errText )
+
+                        cnt =
+                            if isSame then
+                                mRest.consecutiveSameToolError + 1
+
+                            else
+                                1
+
+                        withResult =
+                            appendToolResultMessage
+                                { callId = nextCall.id
+                                , name = nextCall.name
+                                , ok = False
+                                , output = errText
+                                , images = []
+                                , generatedFiles = []
+                                }
+                                { mRest
+                                    | runningTool = Nothing
+                                    , lastToolError = Just ( nextCall.name, errText )
+                                    , consecutiveSameToolError = cnt
+                                }
+                    in
+                    if cnt >= 3 then
+                        let
+                            stoppedModel =
+                                { withResult
+                                    | toolQueue = []
+                                    , statusNotice = Just (t.stoppedRepeatedToolErrors 3)
+                                }
+                        in
+                        maybeRunNextQueued stoppedModel
+                            (Cmd.batch [ persist stoppedModel, fetchHealth, scrollBottom False ])
+
+                    else
+                        continueAfterToolResult withResult
             in
-            if nextCall.name == "web_search" then
+            if not (List.member nextCall.name enabledNames) then
+                let
+                    availSuffix =
+                        if List.isEmpty enabledNames then
+                            ". No tools are currently enabled."
+
+                        else
+                            ". Available tools: " ++ String.join ", " enabledNames
+                in
+                rejectImmediately ("Tool '" ++ nextCall.name ++ "' is disabled or unavailable" ++ availSuffix)
+
+            else if hasDuplicateToolCallInTurn nextCall (activeConversation model) then
+                let
+                    dupMsg =
+                        if nextCall.name == "web_fetch" then
+                            "Duplicate web_fetch blocked: you already fetched '"
+                                ++ extractUrlArg nextCall.arguments
+                                ++ "' with the same actions in this turn (see result above). Copy a different URL verbatim from web_search, add a 'click' or 'press' action using [Interactive elements], or answer with the data you already have."
+
+                        else if nextCall.name == "web_search" then
+                            "Duplicate web_search blocked: you already searched for \""
+                                ++ extractQueryArg nextCall.arguments
+                                ++ "\" in this turn (see results above). Refine the query or call web_fetch on one of the returned URLs verbatim."
+
+                        else
+                            "Duplicate tool call blocked: you already ran '"
+                                ++ nextCall.name
+                                ++ "' with identical arguments in this turn. Change your approach or answer with the existing result."
+                in
+                rejectImmediately dupMsg
+
+            else if nextCall.name == "web_search" then
                 let
                     queryText =
                         extractQueryArg nextCall.arguments
@@ -4905,7 +5230,7 @@ buildEnabledTools model =
                     , ( "function"
                       , Encode.object
                             [ ( "name", Encode.string "web_search" )
-                            , ( "description", Encode.string "Search the public web and return ranked titles, URLs, and snippets. Use this first when you need current information or need to find the right website URL, then call web_fetch on the most relevant result URL(s)." )
+                            , ( "description", Encode.string "Search the public web and return ranked titles, URLs, and snippets. Use this first when you need current information or need to find the right website URL, then copy the most relevant result URL(s) verbatim into web_fetch (never guess, translate, or alter URL paths)." )
                             , ( "parameters"
                               , Encode.object
                                     [ ( "type", Encode.string "object" )
@@ -4948,13 +5273,21 @@ buildEnabledTools model =
                   , Encode.object
                         [ ( "type", Encode.string "string" )
                         , ( "enum", Encode.list Encode.string [ "auto", "http", "browser" ] )
-                        , ( "description", Encode.string "Optional fetch backend. Omit ('auto') by default; pass 'browser' to force headless Chromium rendering and inspect [Interactive elements]." )
+                        , ( "description"
+                          , Encode.string
+                                (if model.settings.webFetchMode == "browser" then
+                                    "Optional fetch backend. Headless Chromium ('browser') is currently the active default and automatically returns [Interactive elements]."
+
+                                 else
+                                    "Optional fetch backend. Omit ('auto') by default; pass 'browser' to force headless Chromium rendering and inspect [Interactive elements]."
+                                )
+                          )
                         ]
                   )
                 , ( "actions"
                   , Encode.object
                         [ ( "type", Encode.string "array" )
-                        , ( "description", Encode.string "Optional ordered UI steps (max 6) executed in headless Chromium after page load: fill {type:'fill', target, value}, click {type:'click', target}, press {type:'press', key, target?}, select {type:'select', target, value}, wait {type:'wait', ms}. Match target to labels/placeholders shown in [Interactive elements]." )
+                        , ( "description", Encode.string "Optional ordered UI steps (max 6) executed in headless Chromium after page load: fill {type:'fill', target, value}, click {type:'click', target}, press {type:'press', key, target?}, select {type:'select', target, value}, wait {type:'wait', ms}. Match target to labels, placeholders, links, or items shown in [Interactive elements]. To submit or pick an autocomplete result, chain fill + click (or press Enter) in one call rather than repeating fill + wait." )
                         , ( "items"
                           , Encode.object
                                 [ ( "type", Encode.string "object" )
@@ -4989,11 +5322,14 @@ buildEnabledTools model =
                 ]
 
         webFetchDesc =
-            if allowBrowserMode then
-                "Fetch a public HTTP/HTTPS web page and return extracted readable Markdown. Uses fast HTTP first and automatically escalates JS/SPA pages to headless Chromium. For interactive pages requiring input or clicking (e.g. station/timetable lookup), fetch with mode='browser' first to see [Interactive elements], then call again with declarative actions."
+            if allowBrowserMode && model.settings.webFetchMode == "browser" then
+                "Fetch a public HTTP/HTTPS web page using headless Chromium and return extracted readable Markdown plus [Interactive elements]. Always copy URLs verbatim from web_search results or links (never invent or translate paths). For interactive pages (e.g. search/timetable lookup), if 'fill' reveals suggestions or links in [Interactive elements], chain 'fill' + 'click' (or 'press' Enter) in one actions array instead of repeating 'fill' + 'wait'."
+
+            else if allowBrowserMode then
+                "Fetch a public HTTP/HTTPS web page and return extracted readable Markdown. Uses fast HTTP first and automatically escalates JS/SPA pages to headless Chromium. Always copy URLs verbatim from web_search results or links (never invent or translate paths). For interactive pages (e.g. station/timetable lookup), fetch with mode='browser' first to see [Interactive elements], then chain 'fill' + 'click' (or 'press' Enter) in one actions array instead of repeating 'fill' + 'wait'."
 
             else
-                "Fetch a public HTTP/HTTPS web page and return extracted readable text/Markdown."
+                "Fetch a public HTTP/HTTPS web page and return extracted readable text/Markdown. Always copy URLs verbatim from web_search results."
 
         webFetchTool =
             if model.settings.enableWebFetch && srv.fetch then
@@ -7203,19 +7539,47 @@ viewShortcutCard t caps batchesEnabled editMode idx total sc =
         visionMissing =
             sc.requirement == RequireImage && not caps.anyVision && not batchesEnabled
 
-        reqBadge =
-            case sc.requirement of
-                RequireNone ->
-                    text ""
+        placeholders =
+            extractShortcutPlaceholders sc.prompt
 
+        textBadge =
+            if not (List.isEmpty placeholders) then
+                let
+                    labelText =
+                        case placeholders of
+                            [ single ] ->
+                                single
+
+                            many ->
+                                t.shortcutInputsCount (List.length many)
+                in
+                [ span [ Attr.class "shortcut-req-badge" ]
+                    [ Icons.pencil 11
+                    , span [] [ text labelText ]
+                    ]
+                ]
+
+            else if sc.requirement == RequireText then
+                [ span [ Attr.class "shortcut-req-badge" ]
+                    [ Icons.pencil 11
+                    , span [] [ text t.shortcutReqText ]
+                    ]
+                ]
+
+            else
+                []
+
+        attachBadge =
+            case sc.requirement of
                 RequireAttachment ->
-                    span [ Attr.class "shortcut-req-badge" ]
+                    [ span [ Attr.class "shortcut-req-badge" ]
                         [ Icons.paperclip 11
                         , span [] [ text t.shortcutReqAttachment ]
                         ]
+                    ]
 
                 RequireImage ->
-                    span [ Attr.classList [ ( "shortcut-req-badge", True ), ( "is-warn", visionMissing ) ] ]
+                    [ span [ Attr.classList [ ( "shortcut-req-badge", True ), ( "is-warn", visionMissing ) ] ]
                         [ Icons.camera 11
                         , span []
                             [ text
@@ -7227,6 +7591,20 @@ viewShortcutCard t caps batchesEnabled editMode idx total sc =
                                 )
                             ]
                         ]
+                    ]
+
+                _ ->
+                    []
+
+        allBadges =
+            textBadge ++ attachBadge
+
+        reqBadge =
+            if List.isEmpty allBadges then
+                text ""
+
+            else
+                span [ Attr.class "shortcut-req-badges" ] allBadges
     in
     if editMode then
         div [ Attr.class "starter starter-editing" ]
@@ -10176,6 +10554,7 @@ encodeTranscriptExport fmt model =
                 , ( "enableJsSandbox", Encode.bool s.enableJsSandbox )
                 , ( "enablePySandbox", Encode.bool s.enablePySandbox )
                 , ( "confirmWebFetch", Encode.bool s.confirmWebFetch )
+                , ( "webFetchMode", Encode.string s.webFetchMode )
                 ]
           )
         , ( "health", encodeHealthVal )
@@ -10429,8 +10808,10 @@ encodeStreamRequest req =
                 ]
 
         historyMessages =
-            List.map
-                (\m ->
+            req.messages
+                |> List.filter (not << isEmptyAbortedAssistant)
+                |> List.map
+                    (\m ->
                     case m.role of
                         UserRole ->
                             let
@@ -10525,8 +10906,7 @@ encodeStreamRequest req =
                                 , ( "tool_call_id", Encode.string (Maybe.withDefault "call_0" m.toolCallId) )
                                 , ( "content", Encode.string m.content )
                                 ]
-                )
-                req.messages
+                    )
 
         maybeTemp =
             if String.isEmpty (String.trim req.settings.temperature) then
@@ -11992,6 +12372,12 @@ viewBatchInlineItem t copiedBlockId batchId preset apiKeyRequired it =
 shortcutRequirementFromString : String -> ShortcutRequirement
 shortcutRequirementFromString raw =
     case String.toLower (String.trim raw) of
+        "text" ->
+            RequireText
+
+        "input" ->
+            RequireText
+
         "attachment" ->
             RequireAttachment
 
@@ -12013,6 +12399,9 @@ shortcutRequirementToString req =
     case req of
         RequireNone ->
             "none"
+
+        RequireText ->
+            "text"
 
         RequireAttachment ->
             "attachment"
@@ -12153,10 +12542,182 @@ hasAnyImageAttachment model =
         || List.any (\f -> f.category == "image") model.stagedFiles
 
 
-isShortcutSatisfied : ShortcutRequirement -> Model -> Bool
-isShortcutSatisfied req model =
+extractShortcutPlaceholders : String -> List String
+extractShortcutPlaceholders prompt =
+    let
+        go remaining seen acc =
+            case String.indexes "{{" remaining of
+                [] ->
+                    List.reverse acc
+
+                openIdx :: _ ->
+                    let
+                        afterOpen =
+                            String.dropLeft (openIdx + 2) remaining
+                    in
+                    case String.indexes "}}" afterOpen of
+                        [] ->
+                            List.reverse acc
+
+                        closeIdx :: _ ->
+                            let
+                                inner =
+                                    String.left closeIdx afterOpen
+
+                                rest =
+                                    String.dropLeft (closeIdx + 2) afterOpen
+
+                                cleanName =
+                                    String.trim inner
+
+                                isValid =
+                                    not (String.isEmpty cleanName)
+                                        && String.length cleanName
+                                        <= 60
+                                        && not (String.contains "{" inner)
+                                        && not (String.contains "}" inner)
+                                        && not (String.contains "\n" inner)
+
+                                normKey =
+                                    String.toLower cleanName
+                            in
+                            if isValid && not (Set.member normKey seen) then
+                                go rest (Set.insert normKey seen) (cleanName :: acc)
+
+                            else
+                                go rest seen acc
+    in
+    go prompt Set.empty []
+
+
+shortcutInputFields : I18n.Translations -> Shortcut -> List String
+shortcutInputFields t sc =
+    let
+        placeholders =
+            extractShortcutPlaceholders sc.prompt
+    in
+    if not (List.isEmpty placeholders) then
+        placeholders
+
+    else if sc.requirement == RequireText then
+        [ t.shortcutDefaultInputLabel ]
+
+    else
+        []
+
+
+renderShortcutPrompt : I18n.Translations -> Shortcut -> Dict String String -> String
+renderShortcutPrompt t sc inputs =
+    let
+        placeholders =
+            extractShortcutPlaceholders sc.prompt
+    in
+    if not (List.isEmpty placeholders) then
+        let
+            lookupValue name =
+                let
+                    norm =
+                        String.toLower (String.trim name)
+                in
+                Dict.toList inputs
+                    |> List.filter (\( k, _ ) -> String.toLower (String.trim k) == norm)
+                    |> List.head
+                    |> Maybe.map (Tuple.second >> String.trim)
+                    |> Maybe.withDefault ""
+
+            replaceAll remaining acc =
+                case String.indexes "{{" remaining of
+                    [] ->
+                        acc ++ remaining
+
+                    openIdx :: _ ->
+                        let
+                            prefix =
+                                String.left openIdx remaining
+
+                            afterOpen =
+                                String.dropLeft (openIdx + 2) remaining
+                        in
+                        case String.indexes "}}" afterOpen of
+                            [] ->
+                                acc ++ remaining
+
+                            closeIdx :: _ ->
+                                let
+                                    inner =
+                                        String.left closeIdx afterOpen
+
+                                    rest =
+                                        String.dropLeft (closeIdx + 2) afterOpen
+
+                                    cleanName =
+                                        String.trim inner
+
+                                    isValid =
+                                        not (String.isEmpty cleanName)
+                                            && String.length cleanName
+                                            <= 60
+                                            && not (String.contains "{" inner)
+                                            && not (String.contains "}" inner)
+                                            && not (String.contains "\n" inner)
+
+                                    val =
+                                        if isValid then
+                                            lookupValue cleanName
+
+                                        else
+                                            ""
+                                in
+                                if not (String.isEmpty val) then
+                                    replaceAll rest (acc ++ prefix ++ val)
+
+                                else
+                                    replaceAll rest (acc ++ prefix ++ "{{" ++ inner ++ "}}")
+        in
+        replaceAll sc.prompt ""
+
+    else if sc.requirement == RequireText then
+        let
+            val =
+                Dict.get t.shortcutDefaultInputLabel inputs
+                    |> Maybe.withDefault ""
+                    |> String.trim
+
+            base =
+                String.trim sc.prompt
+        in
+        if String.isEmpty val then
+            sc.prompt
+
+        else if String.endsWith ":" base || String.endsWith "?" base then
+            base ++ " " ++ val
+
+        else
+            base ++ "\n" ++ val
+
+    else
+        sc.prompt
+
+
+missingShortcutInputs : I18n.Translations -> Shortcut -> Dict String String -> List String
+missingShortcutInputs t sc inputs =
+    shortcutInputFields t sc
+        |> List.filter
+            (\field ->
+                Dict.get field inputs
+                    |> Maybe.withDefault ""
+                    |> String.trim
+                    |> String.isEmpty
+            )
+
+
+isShortcutAttachmentSatisfied : ShortcutRequirement -> Model -> Bool
+isShortcutAttachmentSatisfied req model =
     case req of
         RequireNone ->
+            True
+
+        RequireText ->
             True
 
         RequireAttachment ->
@@ -12166,6 +12727,12 @@ isShortcutSatisfied req model =
             hasAnyImageAttachment model
 
 
+isShortcutSatisfied : I18n.Translations -> Shortcut -> Model -> Bool
+isShortcutSatisfied t sc model =
+    isShortcutAttachmentSatisfied sc.requirement model
+        && List.isEmpty (missingShortcutInputs t sc model.armedShortcutInputs)
+
+
 armedShortcutBlockedReason : Model -> Maybe String
 armedShortcutBlockedReason model =
     case model.armedShortcut of
@@ -12173,23 +12740,29 @@ armedShortcutBlockedReason model =
             Nothing
 
         Just sc ->
-            if isShortcutSatisfied sc.requirement model then
-                Nothing
+            let
+                t =
+                    activeTranslations model
 
-            else
-                let
-                    t =
-                        activeTranslations model
-                in
+                missingInputs =
+                    missingShortcutInputs t sc model.armedShortcutInputs
+            in
+            if not (List.isEmpty missingInputs) then
+                Just (t.shortcutSendBlockedText missingInputs)
+
+            else if not (isShortcutAttachmentSatisfied sc.requirement model) then
                 case sc.requirement of
-                    RequireNone ->
-                        Nothing
-
                     RequireAttachment ->
                         Just t.shortcutSendBlockedFile
 
                     RequireImage ->
                         Just t.shortcutSendBlockedImage
+
+                    _ ->
+                        Nothing
+
+            else
+                Nothing
 
 
 updateShortcutModal : (ShortcutModalState -> ShortcutModalState) -> Model -> Model
@@ -12413,22 +12986,26 @@ viewArmedShortcutBar model =
                 t =
                     activeTranslations model
 
-                satisfied =
-                    isShortcutSatisfied sc.requirement model
+                inputFields =
+                    shortcutInputFields t sc
 
-                ( iconEl, msgText, actionBtn ) =
-                    if satisfied then
-                        ( Icons.check 14
-                        , t.shortcutArmedReadyHint sc.title
-                        , text ""
-                        )
+                missingInputs =
+                    missingShortcutInputs t sc model.armedShortcutInputs
+
+                attachSatisfied =
+                    isShortcutAttachmentSatisfied sc.requirement model
+
+                satisfied =
+                    attachSatisfied && List.isEmpty missingInputs
+
+                attachBtn =
+                    if attachSatisfied then
+                        text ""
 
                     else
                         case sc.requirement of
                             RequireImage ->
-                                ( Icons.camera 14
-                                , t.shortcutArmedImageHint sc.title
-                                , button
+                                button
                                     [ Attr.type_ "button"
                                     , Attr.class "btn btn-sm btn-primary"
                                     , Events.onClick PickPhotos
@@ -12436,12 +13013,9 @@ viewArmedShortcutBar model =
                                     [ Icons.camera 13
                                     , span [] [ text t.shortcutAttachImageBtn ]
                                     ]
-                                )
 
                             RequireAttachment ->
-                                ( Icons.paperclip 14
-                                , t.shortcutArmedFileHint sc.title
-                                , button
+                                button
                                     [ Attr.type_ "button"
                                     , Attr.class "btn btn-sm btn-primary"
                                     , Events.onClick PickFiles
@@ -12449,30 +13023,156 @@ viewArmedShortcutBar model =
                                     [ Icons.paperclip 13
                                     , span [] [ text t.shortcutAttachFileBtn ]
                                     ]
-                                )
 
-                            RequireNone ->
-                                ( Icons.check 14
-                                , t.shortcutArmedReadyHint sc.title
-                                , text ""
+                            _ ->
+                                text ""
+
+                ( iconEl, msgText ) =
+                    if satisfied then
+                        ( Icons.check 14, t.shortcutArmedReadyHint sc.title )
+
+                    else if not (List.isEmpty missingInputs) then
+                        ( Icons.pencil 14, t.shortcutArmedTextHint sc.title )
+
+                    else
+                        case sc.requirement of
+                            RequireImage ->
+                                ( Icons.camera 14, t.shortcutArmedImageHint sc.title )
+
+                            RequireAttachment ->
+                                ( Icons.paperclip 14, t.shortcutArmedFileHint sc.title )
+
+                            _ ->
+                                ( Icons.check 14, t.shortcutArmedReadyHint sc.title )
+
+                onEnterSubmit =
+                    Events.preventDefaultOn "keydown"
+                        (Decode.field "key" Decode.string
+                            |> Decode.andThen
+                                (\k ->
+                                    if k == "Enter" then
+                                        Decode.succeed ( SubmitArmedShortcut, True )
+
+                                    else
+                                        Decode.fail "not enter"
                                 )
+                        )
+
+                inputsRow =
+                    if List.isEmpty inputFields then
+                        text ""
+
+                    else
+                        let
+                            asrAvailable =
+                                (serverCaps model).asr
+
+                            isAudioBusy =
+                                model.audioState /= AudioIdle
+                        in
+                        div [ Attr.class "armed-shortcut-inputs" ]
+                            (List.indexedMap
+                                (\idx fieldName ->
+                                    let
+                                        fieldId =
+                                            "shortcut-input-" ++ String.fromInt idx
+
+                                        curVal =
+                                            Dict.get fieldName model.armedShortcutInputs
+                                                |> Maybe.withDefault ""
+
+                                        isTarget =
+                                            model.voiceTargetShortcutField == Just fieldName
+
+                                        isRecThis =
+                                            isTarget && (model.audioState == AudioRecording False || model.audioState == AudioRecording True)
+
+                                        isTransThis =
+                                            isTarget && model.audioState == AudioTranscribing
+
+                                        micTitle =
+                                            if isRecThis then
+                                                t.voiceRecordingTitle
+
+                                            else if isTransThis then
+                                                t.voiceTranscribingTitle
+
+                                            else
+                                                t.shortcutVoiceInputAria fieldName
+
+                                        micBtn =
+                                            if not asrAvailable then
+                                                text ""
+
+                                            else
+                                                button
+                                                    [ Attr.type_ "button"
+                                                    , Attr.classList
+                                                        [ ( "armed-shortcut-mic-btn", True )
+                                                        , ( "composer-mic-btn", True )
+                                                        , ( "recording", isRecThis )
+                                                        , ( "transcribing", isTransThis )
+                                                        ]
+                                                    , Attr.title micTitle
+                                                    , Attr.attribute "aria-label" micTitle
+                                                    , Attr.disabled ((isAudioBusy && not isRecThis) || model.preparingChatFiles)
+                                                    , Events.onClick (ToggleShortcutVoiceInput fieldName)
+                                                    ]
+                                                    [ if isRecThis then
+                                                        Icons.stopSquare 12
+
+                                                      else
+                                                        Icons.mic 14
+                                                    ]
+                                    in
+                                    div [ Attr.class "armed-shortcut-input-field" ]
+                                        [ label [ Attr.for fieldId ] [ text fieldName ]
+                                        , div [ Attr.class "armed-shortcut-input-wrap" ]
+                                            [ input
+                                                [ Attr.id fieldId
+                                                , Attr.type_ "text"
+                                                , Attr.placeholder (t.shortcutInputPlaceholder fieldName)
+                                                , Attr.value curVal
+                                                , Events.onInput (UpdateArmedShortcutInput fieldName)
+                                                , onEnterSubmit
+                                                ]
+                                                []
+                                            , micBtn
+                                            ]
+                                        ]
+                                )
+                                inputFields
+                                ++ [ button
+                                        [ Attr.type_ "button"
+                                        , Attr.class "btn btn-sm btn-primary"
+                                        , Attr.disabled (not satisfied || model.preparingChatFiles || model.batchForm.uploading)
+                                        , Events.onClick SubmitArmedShortcut
+                                        ]
+                                        [ Icons.arrowUp 13
+                                        , span [] [ text t.shortcutRunBtn ]
+                                        ]
+                                   ]
+                            )
             in
             div [ Attr.classList [ ( "armed-shortcut-bar", True ), ( "is-ready", satisfied ) ] ]
-                [ span [ Attr.class "armed-shortcut-text" ]
-                    [ iconEl
-                    , span [] [ text msgText ]
-                    ]
-                , div [ Attr.class "armed-shortcut-actions" ]
-                    [ actionBtn
-                    , button
-                        [ Attr.type_ "button"
-                        , Attr.class "btn-icon btn-icon-xs"
-                        , Attr.title t.shortcutDismissArmedAria
-                        , Attr.attribute "aria-label" t.shortcutDismissArmedAria
-                        , Events.onClick ClearArmedShortcut
+                [ div [ Attr.class "armed-shortcut-top" ]
+                    [ span [ Attr.class "armed-shortcut-text" ]
+                        [ iconEl
+                        , span [] [ text msgText ]
                         ]
-                        [ Icons.close 13 ]
+                    , div [ Attr.class "armed-shortcut-actions" ]
+                        [ attachBtn
+                        , button
+                            [ Attr.type_ "button"
+                            , Attr.class "btn-icon btn-icon-xs"
+                            , Attr.title t.shortcutDismissArmedAria
+                            , Attr.attribute "aria-label" t.shortcutDismissArmedAria
+                            , Events.onClick ClearArmedShortcut
+                            ]
+                            [ Icons.close 13 ]
+                        ]
                     ]
+                , inputsRow
                 ]
 
 
@@ -12573,11 +13273,25 @@ viewShortcutModal model =
                                 , Events.onInput UpdateShortcutModalPrompt
                                 ]
                                 []
+                            , div [ Attr.class "shortcut-modal-hint" ] [ text t.shortcutPlaceholdersHint ]
+                            , let
+                                detected =
+                                    extractShortcutPlaceholders modal.prompt
+                              in
+                              if List.isEmpty detected then
+                                text ""
+
+                              else
+                                div [ Attr.class "shortcut-detected-inputs" ]
+                                    [ Icons.pencil 12
+                                    , span [] [ text (t.shortcutDetectedInputs detected) ]
+                                    ]
                             ]
                         , div [ Attr.class "field" ]
                             [ label [] [ text t.shortcutRequirementField ]
                             , div [ Attr.class "theme-seg" ]
                                 [ reqBtn RequireNone t.shortcutReqNone
+                                , reqBtn RequireText t.shortcutReqText
                                 , reqBtn RequireAttachment t.shortcutReqAttachment
                                 , reqBtn RequireImage t.shortcutReqImage
                                 ]

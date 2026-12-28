@@ -175,17 +175,23 @@ type alias Translations =
     , shortcutDoneEditingBtn : String
     , shortcutResetDefaultsBtn : String
     , shortcutReqNone : String
+    , shortcutReqText : String
     , shortcutReqAttachment : String
     , shortcutReqImage : String
+    , shortcutInputsCount : Int -> String
+    , shortcutDefaultInputLabel : String
     , shortcutBadgeFile : String
     , shortcutBadgeImage : String
     , shortcutNeedsVisionHint : String
+    , shortcutArmedTextHint : String -> String
     , shortcutArmedFileHint : String -> String
     , shortcutArmedImageHint : String -> String
     , shortcutArmedReadyHint : String -> String
     , shortcutAttachFileBtn : String
     , shortcutAttachImageBtn : String
+    , shortcutRunBtn : String
     , shortcutDismissArmedAria : String
+    , shortcutSendBlockedText : List String -> String
     , shortcutSendBlockedFile : String
     , shortcutSendBlockedImage : String
     , shortcutMoveEarlier : String
@@ -197,6 +203,10 @@ type alias Translations =
     , shortcutTitlePlaceholder : String
     , shortcutPromptField : String
     , shortcutPromptPlaceholder : String
+    , shortcutPlaceholdersHint : String
+    , shortcutDetectedInputs : List String -> String
+    , shortcutInputPlaceholder : String -> String
+    , shortcutVoiceInputAria : String -> String
     , shortcutRequirementField : String
     , shortcutSaveBtn : String
     , shortcutCancelBtn : String

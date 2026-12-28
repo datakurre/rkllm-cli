@@ -2479,3 +2479,72 @@ def test_server_web_search_endpoint_and_health(tmp_path):
         assert s_dis == 403
 
     run_with_engine(engine_off, scenario_off)
+
+
+def test_playwright_interactive_elements_and_webui_tool_guards(tmp_path):
+    from pathlib import Path
+    from rkllm.web_fetch import fetch_with_playwright
+    import stat
+    import sys
+
+    def fake_resolver(host, port, type=0):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    # fetch_with_playwright retains up to 30 interactive elements (including items & links)
+    items = [f'item "Train {i}"' for i in range(1, 33)]
+    items[0] = 'input "Search station"'
+    items[1] = 'link "Tampere Tpe" (/tampere)'
+    helper = tmp_path / "fake-pw-many"
+    helper.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "req = json.loads(sys.stdin.read())\n"
+        f"els = {items!r}\n"
+        "print(json.dumps({\n"
+        "    'ok': True,\n"
+        "    'final_url': req['url'],\n"
+        "    'status': 200,\n"
+        "    'content_type': 'text/html',\n"
+        "    'title': 'Trains',\n"
+        "    'html': '<main><p>Station results</p></main>',\n"
+        "    'inner_text': 'Station results',\n"
+        "    'interactive_elements': els,\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+    helper.chmod(helper.stat().st_mode | stat.S_IXUSR)
+
+    res = fetch_with_playwright(
+        "https://public.example/trains",
+        resolver=fake_resolver,
+        playwright_bin=str(helper),
+    )
+    assert len(res.interactive_elements) == 30
+    assert res.interactive_elements[0] == 'input "Search station"'
+    assert res.interactive_elements[1] == 'link "Tampere Tpe" (/tampere)'
+    assert 'link "Tampere Tpe" (/tampere)' in res.content
+
+    repo_root = Path(__file__).resolve().parent.parent
+    pw_src = (repo_root / "scripts" / "playwright-fetch.mjs").read_text(
+        encoding="utf-8"
+    )
+    assert 'getByRole("listitem"' in pw_src
+    assert "preActionTexts" in pw_src
+    assert "formatLinkHref" in pw_src
+
+    index_html = (repo_root / "webui" / "index.html").read_text(encoding="utf-8")
+    assert "!availList.includes(name)" in index_html
+    assert "s.webFetchMode" in index_html
+    # Guard check must appear before dispatching web_search / run_js
+    assert index_html.index("!availList.includes(name)") < index_html.index(
+        'if (name === "web_search")'
+    )
+
+    main_elm = (repo_root / "webui" / "src" / "Main.elm").read_text(encoding="utf-8")
+    assert "hasDuplicateToolCallInTurn" in main_elm
+    assert "isEmptyAbortedAssistant" in main_elm
+    assert '( "webFetchMode", Encode.string s.webFetchMode )' in main_elm
+    assert "extractShortcutPlaceholders" in main_elm
+    assert "renderShortcutPrompt" in main_elm
+    assert "RequireText" in main_elm
+    assert "ToggleShortcutVoiceInput" in main_elm

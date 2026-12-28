@@ -130,6 +130,7 @@ async function resolveAccessibleLocator(page, target, kind, timeoutMs) {
     candidates.push(page.getByRole("menuitem", { name: clean, exact: false }));
     candidates.push(page.getByRole("checkbox", { name: clean, exact: false }));
     candidates.push(page.getByRole("radio", { name: clean, exact: false }));
+    candidates.push(page.getByRole("listitem", { name: clean, exact: false }));
     candidates.push(page.getByLabel(clean, { exact: false }));
     candidates.push(page.getByText(clean, { exact: false }));
   }
@@ -434,9 +435,28 @@ async function run() {
     }
 
     // Wait briefly for SPA hydration / XHR bursts without stalling on long-polls.
+    let preActionTexts = [];
     if (mime === "text/html" || mime === "application/xhtml+xml") {
       await settleAfterAction(page, deadline, 2500);
       if (actions.length > 0) {
+        preActionTexts = await page
+          .evaluate(() => {
+            const seen = new Set();
+            const body = document.body;
+            if (!body) return [];
+            const nodes = body.querySelectorAll("a,button,li,div,span,p,[role]");
+            for (const el of nodes) {
+              if (seen.size >= 400) break;
+              const txt = String(el.innerText || el.textContent || "")
+                .replace(/\s+/g, " ")
+                .trim();
+              if (txt.length >= 2 && txt.length <= 100) {
+                seen.add(txt);
+              }
+            }
+            return Array.from(seen);
+          })
+          .catch(() => []);
         await runDeclarativeActions(page, actions, deadline);
       }
     }
@@ -466,85 +486,155 @@ async function run() {
       return;
     }
 
-    const extracted = await page.evaluate((maxBytes) => {
-      const title = (document.title || "").replace(/\s+/g, " ").trim();
-      const body = document.body;
-      if (!body) {
-        return { title, html: "", innerText: "", interactiveElements: [] };
-      }
+    const extracted = await page.evaluate(
+      ({ maxBytes, hadActions, baselineTexts }) => {
+        const title = (document.title || "").replace(/\s+/g, " ").trim();
+        const body = document.body;
+        if (!body) {
+          return { title, html: "", innerText: "", interactiveElements: [] };
+        }
 
-      function normText(s) {
-        return String(s || "").replace(/\s+/g, " ").trim();
-      }
+        function normText(s) {
+          return String(s || "").replace(/\s+/g, " ").trim();
+        }
 
-      function isVisible(el) {
-        if (!el || el.hidden || el.getAttribute("aria-hidden") === "true") {
-          return false;
+        function isVisible(el) {
+          if (!el || el.hidden || el.getAttribute("aria-hidden") === "true") {
+            return false;
+          }
+          const style = window.getComputedStyle
+            ? window.getComputedStyle(el)
+            : null;
+          if (
+            style &&
+            (style.display === "none" || style.visibility === "hidden")
+          ) {
+            return false;
+          }
+          const rect = el.getBoundingClientRect
+            ? el.getBoundingClientRect()
+            : null;
+          if (rect && rect.width === 0 && rect.height === 0) {
+            return false;
+          }
+          return true;
         }
-        const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
-        if (style && (style.display === "none" || style.visibility === "hidden")) {
-          return false;
-        }
-        const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-        if (rect && rect.width === 0 && rect.height === 0) {
-          return false;
-        }
-        return true;
-      }
 
-      function labelFor(el) {
-        const aria = normText(el.getAttribute("aria-label"));
-        if (aria) return aria;
-        const labelledBy = normText(el.getAttribute("aria-labelledby"));
-        if (labelledBy) {
-          const parts = labelledBy
-            .split(/\s+/)
-            .map((id) => {
-              const ref = document.getElementById(id);
-              return ref ? normText(ref.innerText || ref.textContent) : "";
-            })
-            .filter(Boolean);
-          if (parts.length > 0) return parts.join(" ");
+        function isChrome(el) {
+          if (!el || !el.closest) return false;
+          if (el.closest('[role="listbox"],[role="menu"],[role="dialog"]')) {
+            return false;
+          }
+          return Boolean(el.closest("nav,footer,aside"));
         }
-        if (el.id) {
-          try {
-            const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-            if (lbl) {
-              const txt = normText(lbl.innerText || lbl.textContent);
-              if (txt) return txt;
+
+        function pickRoot() {
+          const candidates = [
+            document.querySelector("main"),
+            document.querySelector("article"),
+            document.querySelector("[role='main']"),
+          ].filter(Boolean);
+          for (const el of candidates) {
+            const txt = (el.innerText || "").trim();
+            if (txt.length >= 200) {
+              return el;
             }
-          } catch {}
+          }
+          return body;
         }
-        const wrapLabel = el.closest ? el.closest("label") : null;
-        if (wrapLabel) {
-          const txt = normText(wrapLabel.innerText || wrapLabel.textContent);
-          if (txt && txt.length <= 80) return txt;
-        }
-        const ph = normText(el.getAttribute("placeholder"));
-        if (ph) return ph;
-        const titleAttr = normText(el.getAttribute("title"));
-        if (titleAttr) return titleAttr;
-        const txt = normText(el.innerText || el.textContent);
-        if (txt) return txt;
-        const val = normText(el.getAttribute("value"));
-        if (val && el.tagName.toLowerCase() === "input") return val;
-        return normText(el.getAttribute("name"));
-      }
 
-      const interactiveElements = [];
-      const seenControls = new Set();
-      const controlSelector =
-        'input:not([type="hidden"]):not([type="password"]):not([type="file"]),textarea,select,button,[role="button"],[role="combobox"],[role="searchbox"],[role="textbox"],[role="option"],[role="tab"]';
-      try {
-        const nodes = document.querySelectorAll(controlSelector);
-        for (const el of nodes) {
-          if (interactiveElements.length >= 25) break;
-          if (!isVisible(el)) continue;
+        function labelFor(el) {
+          const aria = normText(el.getAttribute("aria-label"));
+          if (aria) return aria;
+          const labelledBy = normText(el.getAttribute("aria-labelledby"));
+          if (labelledBy) {
+            const parts = labelledBy
+              .split(/\s+/)
+              .map((id) => {
+                const ref = document.getElementById(id);
+                return ref ? normText(ref.innerText || ref.textContent) : "";
+              })
+              .filter(Boolean);
+            if (parts.length > 0) return parts.join(" ");
+          }
+          if (el.id) {
+            try {
+              const lbl = document.querySelector(
+                `label[for="${CSS.escape(el.id)}"]`
+              );
+              if (lbl) {
+                const txt = normText(lbl.innerText || lbl.textContent);
+                if (txt) return txt;
+              }
+            } catch {}
+          }
+          const wrapLabel = el.closest ? el.closest("label") : null;
+          if (wrapLabel) {
+            const txt = normText(wrapLabel.innerText || wrapLabel.textContent);
+            if (txt && txt.length <= 80) return txt;
+          }
+          const ph = normText(el.getAttribute("placeholder"));
+          if (ph) return ph;
+          const titleAttr = normText(el.getAttribute("title"));
+          if (titleAttr) return titleAttr;
+          const txt = normText(el.innerText || el.textContent);
+          if (txt) return txt;
+          const val = normText(el.getAttribute("value"));
+          if (val && el.tagName.toLowerCase() === "input") return val;
+          return normText(el.getAttribute("name"));
+        }
+
+        function formatLinkHref(el) {
+          const rawHref = normText(el.getAttribute("href"));
+          if (
+            !rawHref ||
+            rawHref === "#" ||
+            rawHref.toLowerCase().startsWith("javascript:") ||
+            rawHref.toLowerCase().startsWith("mailto:") ||
+            rawHref.toLowerCase().startsWith("tel:")
+          ) {
+            return null;
+          }
+          try {
+            const u = new URL(rawHref, window.location.href);
+            if (u.protocol !== "http:" && u.protocol !== "https:") {
+              return null;
+            }
+            if (u.origin === window.location.origin) {
+              const rel = `${u.pathname}${u.search}`;
+              const cur = `${window.location.pathname}${window.location.search}`;
+              if (!rel || rel === cur) return "";
+              return rel.slice(0, 80);
+            }
+            return `${u.origin}${u.pathname}${u.search}`.slice(0, 80);
+          } catch {
+            return null;
+          }
+        }
+
+        const root = pickRoot();
+        const MAX_INTERACTIVE = 30;
+        const interactiveElements = [];
+        const seenControls = new Set();
+        const seenNames = new Set();
+
+        function addControlDesc(desc, dedupeKey) {
+          if (interactiveElements.length >= MAX_INTERACTIVE) return;
+          if (seenControls.has(desc)) return;
+          if (dedupeKey && seenNames.has(dedupeKey)) return;
+          seenControls.add(desc);
+          if (dedupeKey) seenNames.add(dedupeKey);
+          interactiveElements.push(desc);
+        }
+
+        function collectControl(el) {
+          if (interactiveElements.length >= MAX_INTERACTIVE) return;
+          if (!isVisible(el)) return;
           const tag = (el.tagName || "").toLowerCase();
           const role = normText(el.getAttribute("role")).toLowerCase();
           const itype = normText(el.getAttribute("type")).toLowerCase();
           const name = labelFor(el).slice(0, 80);
-          if (!name) continue;
+          if (!name) return;
           let kind = role || tag;
           if (tag === "input" && (itype === "submit" || itype === "button")) {
             kind = "button";
@@ -565,49 +655,180 @@ async function run() {
               desc += ` [options: ${opts.join(", ")}]`;
             }
           }
-          if (!seenControls.has(desc)) {
-            seenControls.add(desc);
-            interactiveElements.push(desc);
+          addControlDesc(desc, `${kind}:${name.toLowerCase()}`);
+        }
+
+        // Tier 1: Core form controls, buttons, and explicit ARIA interactive roles
+        const controlSelector =
+          'input:not([type="hidden"]):not([type="password"]):not([type="file"]),textarea,select,button,[role="button"],[role="combobox"],[role="searchbox"],[role="textbox"],[role="option"],[role="tab"],[role="menuitem"],[role="link"]';
+        try {
+          const allControls = Array.from(
+            document.querySelectorAll(controlSelector)
+          );
+          for (const el of allControls) {
+            if (!isChrome(el)) collectControl(el);
+          }
+          for (const el of allControls) {
+            if (isChrome(el)) collectControl(el);
+          }
+        } catch {}
+
+        // Tier 2: Dynamic autocomplete / dropdown / suggestion items (incl. newly appeared items after actions)
+        const preSet = new Set(
+          Array.isArray(baselineTexts) ? baselineTexts : []
+        );
+        const hintRe =
+          /suggest|autocomplete|dropdown|result|option|station|train|search|list|menu|picker|item/i;
+        try {
+          const suggestionSelector =
+            '[role="listitem"],[tabindex]:not([tabindex="-1"]),[onclick],ul > li,ol > li,[role="listbox"] > *,[role="menu"] > *,[class*="suggest" i] > *,[class*="autocomplete" i] > *,[class*="dropdown" i] > *,[class*="result" i] > *,[class*="option" i] > *';
+          const candidates = Array.from(
+            document.querySelectorAll(suggestionSelector)
+          );
+          for (const el of candidates) {
+            if (interactiveElements.length >= MAX_INTERACTIVE) break;
+            if (!isVisible(el) || isChrome(el)) continue;
+            const tag = (el.tagName || "").toLowerCase();
+            if (
+              tag === "input" ||
+              tag === "button" ||
+              tag === "select" ||
+              tag === "textarea" ||
+              tag === "a" ||
+              tag === "nav" ||
+              tag === "header" ||
+              tag === "footer" ||
+              tag === "main" ||
+              tag === "form"
+            ) {
+              continue;
+            }
+            if (
+              el.querySelector &&
+              el.querySelector("ul,ol,table,form,article,section,input,select")
+            ) {
+              continue;
+            }
+            // If this item directly wraps a single anchor/button, let Tier 1 or Tier 3 represent it cleanly
+            const innerInteractive = el.querySelector
+              ? el.querySelector("a[href],button,[role='button'],[role='option']")
+              : null;
+            if (innerInteractive) {
+              const innerText = normText(
+                innerInteractive.innerText || innerInteractive.textContent
+              );
+              const ownText = normText(el.innerText || el.textContent);
+              if (innerText && innerText === ownText) continue;
+            }
+            const name = normText(el.innerText || el.textContent).slice(0, 80);
+            if (name.length < 2 || name.length > 80) continue;
+            const isNew = hadActions && !preSet.has(name);
+            const hasExplicitAttr =
+              el.hasAttribute("onclick") ||
+              el.hasAttribute("tabindex") ||
+              el.getAttribute("role") === "listitem";
+            const clsContext = `${el.className || ""} ${
+              el.parentElement ? el.parentElement.className || "" : ""
+            } ${
+              el.parentElement
+                ? el.parentElement.getAttribute("role") || ""
+                : ""
+            }`;
+            const style = window.getComputedStyle
+              ? window.getComputedStyle(el)
+              : null;
+            const hasPointer = Boolean(style && style.cursor === "pointer");
+            if (
+              !isNew &&
+              !hasExplicitAttr &&
+              !hasPointer &&
+              !hintRe.test(clsContext)
+            ) {
+              continue;
+            }
+            addControlDesc(`item "${name}"`, `click:${name.toLowerCase()}`);
+          }
+
+          // When actions ran (e.g. fill in an autocomplete input), also surface newly appeared
+          // compact leaf/row elements inside root even if the SPA uses plain divs with hashed classes.
+          if (hadActions && interactiveElements.length < MAX_INTERACTIVE) {
+            const postNodes = Array.from(
+              root.querySelectorAll("div,li,a,span,p")
+            );
+            for (const el of postNodes) {
+              if (interactiveElements.length >= MAX_INTERACTIVE) break;
+              if (!isVisible(el) || isChrome(el)) continue;
+              const tag = (el.tagName || "").toLowerCase();
+              if (
+                el.querySelector &&
+                el.querySelector("div,ul,ol,li,table,form,input,button,a")
+              ) {
+                continue;
+              }
+              const name = normText(el.innerText || el.textContent).slice(
+                0,
+                80
+              );
+              if (name.length < 2 || name.length > 80) continue;
+              if (preSet.has(name)) continue;
+              if (tag === "a" && el.getAttribute("href")) {
+                const hrefHint = formatLinkHref(el);
+                if (hrefHint !== null) {
+                  const desc = hrefHint
+                    ? `link "${name}" (${hrefHint})`
+                    : `link "${name}"`;
+                  addControlDesc(desc, `click:${name.toLowerCase()}`);
+                  continue;
+                }
+              }
+              addControlDesc(`item "${name}"`, `click:${name.toLowerCase()}`);
+            }
+          }
+        } catch {}
+
+        // Tier 3: Main-content links (a[href]) outside nav/footer/aside
+        try {
+          const links = Array.from(root.querySelectorAll("a[href]"));
+          for (const el of links) {
+            if (interactiveElements.length >= MAX_INTERACTIVE) break;
+            if (!isVisible(el) || isChrome(el)) continue;
+            const hrefHint = formatLinkHref(el);
+            if (hrefHint === null) continue;
+            const name = labelFor(el).slice(0, 80);
+            if (name.length < 2) continue;
+            const desc = hrefHint
+              ? `link "${name}" (${hrefHint})`
+              : `link "${name}"`;
+            addControlDesc(desc, `click:${name.toLowerCase()}`);
+          }
+        } catch {}
+
+        const skipSelector =
+          "script,style,noscript,svg,nav,footer,aside,iframe,template,canvas,form,[hidden],[aria-hidden='true']";
+
+        const clone = root.cloneNode(true);
+        if (clone.querySelectorAll) {
+          for (const node of clone.querySelectorAll(skipSelector)) {
+            node.remove();
           }
         }
-      } catch {}
 
-      const skipSelector =
-        "script,style,noscript,svg,nav,footer,aside,iframe,template,canvas,form,[hidden],[aria-hidden='true']";
-
-      function pickRoot() {
-        const candidates = [
-          document.querySelector("main"),
-          document.querySelector("article"),
-          document.querySelector("[role='main']"),
-        ].filter(Boolean);
-        for (const el of candidates) {
-          const txt = (el.innerText || "").trim();
-          if (txt.length >= 200) {
-            return el;
-          }
+        let html = clone.innerHTML || "";
+        if (html.length > maxBytes) {
+          html = html.slice(0, maxBytes);
         }
-        return body;
-      }
-
-      const root = pickRoot();
-      const clone = root.cloneNode(true);
-      if (clone.querySelectorAll) {
-        for (const node of clone.querySelectorAll(skipSelector)) {
-          node.remove();
+        let innerText = (root.innerText || body.innerText || "").trim();
+        if (innerText.length > maxBytes) {
+          innerText = innerText.slice(0, maxBytes);
         }
+        return { title, html, innerText, interactiveElements };
+      },
+      {
+        maxBytes: maxHtmlBytes,
+        hadActions: actions.length > 0,
+        baselineTexts: preActionTexts,
       }
-
-      let html = clone.innerHTML || "";
-      if (html.length > maxBytes) {
-        html = html.slice(0, maxBytes);
-      }
-      let innerText = (root.innerText || body.innerText || "").trim();
-      if (innerText.length > maxBytes) {
-        innerText = innerText.slice(0, maxBytes);
-      }
-      return { title, html, innerText, interactiveElements };
-    }, maxHtmlBytes);
+    );
 
     emit({
       ok: true,

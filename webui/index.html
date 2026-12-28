@@ -1271,6 +1271,13 @@
       min-width: 0;
     }
 
+    .shortcut-req-badges {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
     .shortcut-req-badge {
       display: inline-flex;
       align-items: center;
@@ -1325,11 +1332,106 @@
       border: 1px solid rgba(56, 189, 248, 0.35);
       background: rgba(56, 189, 248, 0.09);
       display: flex;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 12.5px;
+      color: var(--text);
+    }
+
+    .armed-shortcut-top {
+      display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 10px;
-      font-size: 12.5px;
+      width: 100%;
+    }
+
+    .armed-shortcut-inputs {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      gap: 8px;
+      width: 100%;
+    }
+
+    .armed-shortcut-input-field {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      flex: 1 1 160px;
+      min-width: 0;
+    }
+
+    .armed-shortcut-input-field label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+
+    .armed-shortcut-input-wrap {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      width: 100%;
+    }
+
+    .armed-shortcut-input-field input[type="text"] {
+      flex: 1 1 auto;
+      min-width: 0;
+      width: 100%;
+      background: var(--bg);
       color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 6px 9px;
+      font: inherit;
+      font-size: 13px;
+      outline: none;
+    }
+
+    .armed-shortcut-mic-btn {
+      flex-shrink: 0;
+      width: 30px;
+      height: 30px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text-muted);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+    }
+
+    .armed-shortcut-mic-btn:hover:not(:disabled) {
+      color: var(--text);
+      border-color: var(--accent);
+    }
+
+    .armed-shortcut-mic-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .armed-shortcut-input-field input[type="text"]:focus {
+      border-color: var(--accent);
+    }
+
+    .shortcut-modal-hint {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      margin-top: 4px;
+      line-height: 1.4;
+    }
+
+    .shortcut-detected-inputs {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      margin-top: 5px;
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--accent);
     }
 
     .armed-shortcut-bar.is-ready {
@@ -4452,6 +4554,13 @@
             setTimeout(autoResizeComposer, 0);
             return;
           }
+          if (req.action === "focus_element" && typeof req.id === "string" && req.id) {
+            requestAnimationFrame(() => {
+              const el = document.getElementById(req.id);
+              if (el && typeof el.focus === "function") el.focus();
+            });
+            return;
+          }
           if (req.action === "embed_chat_image_metadata") {
             const key = req.storageKey || "";
             const apiKey = typeof req.apiKey === "string" ? req.apiKey : "";
@@ -4712,7 +4821,13 @@
           lines.push("- **" + (L.capabilities || "Server Capabilities") + ":** " + (caps.join(", ") || (L.none || "(none)")));
         }
         const enabledTools = [];
-        if (s.enableWebFetch) enabledTools.push("web_fetch (" + (s.confirmWebFetch ? (L.confirm || "confirm") : (L.auto || "auto")) + ")");
+        if (s.enableWebFetch) {
+          const approveLabel = s.confirmWebFetch ? (L.confirm || "confirm") : (L.auto || "auto");
+          const modeLabel = (typeof s.webFetchMode === "string" && s.webFetchMode.trim()) ? s.webFetchMode.trim() : "";
+          enabledTools.push(
+            "web_fetch (" + approveLabel + (modeLabel ? (", mode=" + modeLabel) : "") + ")"
+          );
+        }
         if (s.enableJsSandbox) enabledTools.push("run_js");
         if (s.enablePySandbox) enabledTools.push("run_python");
         lines.push(
@@ -5111,6 +5226,7 @@
           if (typeof val !== "string") return null;
           const v = val.trim().toLowerCase();
           if (v === "none") return "none";
+          if (v === "text" || v === "input") return "text";
           if (v === "attachment" || v === "file") return "attachment";
           if (v === "image" || v === "photo") return "image";
           return null;
@@ -5164,8 +5280,8 @@
             "You compress a completed chat conversation into a single reusable prompt shortcut.\n" +
             "Return ONLY a JSON object with keys: title, prompt, requirement.\n" +
             "- title: concise 2-5 word label.\n" +
-            "- prompt: self-contained, generalized instruction that reproduces the successful workflow on future inputs (omit one-off personal values, file contents, or specific names from the example chat).\n" +
-            "- requirement: one of \"none\", \"attachment\", or \"image\" (use \"image\" if the workflow needs a photo/image, \"attachment\" if it needs an attached file/document, otherwise \"none\"; heuristic hint from this chat: \"" + fallbackReq + "\").\n" +
+            "- prompt: self-contained, generalized instruction that reproduces the successful workflow on future inputs. Replace variable user parameters (e.g. a train ID, station, city, URL, or topic) with {{Placeholder}} variables such as {{Train}} or {{Station}} so the user can fill them in each time.\n" +
+            "- requirement: one of \"none\", \"text\", \"attachment\", or \"image\" (use \"image\" if the workflow needs a photo/image, \"attachment\" if it needs an attached file/document, \"text\" if the prompt uses {{Placeholder}} inputs or needs a variable text parameter, otherwise \"none\"; heuristic hint from this chat: \"" + fallbackReq + "\").\n" +
             "- Language: " + langHint + ".\n" +
             "Output strictly valid JSON with no extra prose.";
 
@@ -5317,6 +5433,18 @@
             if (val === undefined || val === null) return "";
             return JSON.stringify(val);
           };
+
+          const availList = Array.isArray(availableTools)
+            ? availableTools.filter((t) => typeof t === "string" && t)
+            : null;
+          if (availList !== null && !availList.includes(name)) {
+            const availSuffix = availList.length > 0
+              ? (". Available tools: " + availList.join(", "))
+              : ". No tools are currently enabled.";
+            warn("disabled tool requested", { name, availableTools: availList });
+            sendToolResult(false, "Tool '" + name + "' is disabled or unavailable" + availSuffix, []);
+            return;
+          }
 
           try {
             if (name === "web_search") {

@@ -1581,7 +1581,7 @@ def fetch_with_playwright(
             raw_interactive = parsed.get("interactive_elements")
             interactive_elements: list[str] = []
             if isinstance(raw_interactive, list):
-                for item in raw_interactive[:25]:
+                for item in raw_interactive[:30]:
                     cleaned_item = re.sub(r"\s+", " ", str(item or "")).strip()
                     if cleaned_item:
                         interactive_elements.append(cleaned_item[:160])
