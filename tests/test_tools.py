@@ -1415,3 +1415,497 @@ def test_cli_prefetch_local_no_pyodide(tmp_path):
     assert data["models"][0]["model_path"] == str(mfile)
     assert data["models"][0]["vision_model_path"] == str(vfile)
     assert data["pyodide"] is None
+
+
+# --- Hybrid Playwright web_fetch & _SSRFGuardProxy tests ---
+
+
+def test_needs_browser_render_heuristics():
+    from rkllm.web_fetch import _needs_browser_render
+
+    static_html = (
+        "<html><body><main><h1>Article</h1>"
+        "<p>" + ("Detailed content. " * 30) + "</p></main>"
+        "<script src='/analytics.js'></script></body></html>"
+    )
+    assert _needs_browser_render(static_html, "Detailed content. " * 30) is False
+
+    no_script_html = "<html><body><p>Short.</p></body></html>"
+    assert _needs_browser_render(no_script_html, "Short.") is False
+
+    spa_shell = (
+        "<html><head><title>App</title></head>"
+        "<body><div id='root'></div><script src='/bundle.js'></script></body></html>"
+    )
+    assert _needs_browser_render(spa_shell, "") is True
+
+    noscript_shell = (
+        "<html><body><noscript>Please enable JavaScript to view this app.</noscript>"
+        "<div id='app'>Loading...</div><script src='/app.js'></script></body></html>"
+    )
+    assert _needs_browser_render(noscript_shell, "Loading...") is True
+
+
+def test_ssrf_guard_proxy_auth_blocks_and_dns_pinned_relay():
+    from rkllm.web_fetch import _SSRFGuardProxy
+    import threading
+
+    # Local loopback upstream server pretending to be 93.184.216.34:80 / :443
+    upstream_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    upstream_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    upstream_srv.bind(("127.0.0.1", 0))
+    upstream_srv.listen(8)
+    upstream_port = upstream_srv.getsockname()[1]
+    stop_upstream = threading.Event()
+    received_requests: list[bytes] = []
+
+    def _serve_upstream():
+        upstream_srv.settimeout(0.2)
+        while not stop_upstream.is_set():
+            try:
+                conn, _ = upstream_srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                conn.settimeout(2.0)
+                req = conn.recv(4096)
+                received_requests.append(req)
+                if req.startswith(b"PING"):
+                    conn.sendall(b"PONG-TUNNEL")
+                else:
+                    body = b"<html><body><h1>Pinned OK</h1></body></html>"
+                    resp = (
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: text/html\r\n"
+                        + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                        + b"Connection: close\r\n\r\n"
+                        + body
+                    )
+                    conn.sendall(resp)
+            finally:
+                conn.close()
+
+    t = threading.Thread(target=_serve_upstream, daemon=True)
+    t.start()
+
+    pinned_connects: list[tuple[str, int]] = []
+
+    def fake_resolver(host, port, type=0):
+        if host == "public.example":
+            return [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))
+            ]
+        if host == "tailnet.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("100.64.1.9", port))]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+    def fake_connect(ip, port, timeout):
+        pinned_connects.append((ip, port))
+        return socket.create_connection(("127.0.0.1", upstream_port), timeout)
+
+    def _send_raw(port: int, payload: bytes) -> bytes:
+        with socket.create_connection(("127.0.0.1", port), timeout=5.0) as s:
+            s.settimeout(5.0)
+            s.sendall(payload)
+            chunks = []
+            while True:
+                data = s.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+            return b"".join(chunks)
+
+    try:
+        with _SSRFGuardProxy(
+            resolver=fake_resolver,
+            deadline=time.monotonic() + 10.0,
+            max_total_bytes=1_000_000,
+            block_plain_http=False,
+            connect_fn=fake_connect,
+        ) as proxy:
+            auth_b64 = base64.b64encode(
+                f"{proxy.username}:{proxy.password}".encode("utf-8")
+            ).decode("ascii")
+
+            # 1. Missing Proxy-Authorization -> 407
+            r_unauth = _send_raw(
+                proxy.port,
+                b"GET http://public.example/ HTTP/1.1\r\nHost: public.example\r\n\r\n",
+            )
+            assert r_unauth.startswith(b"HTTP/1.1 407 ")
+
+            # 2. Wrong Proxy-Authorization -> 407
+            bad_b64 = base64.b64encode(b"rkllm:wrong").decode("ascii")
+            r_bad = _send_raw(
+                proxy.port,
+                f"GET http://public.example/ HTTP/1.1\r\nHost: public.example\r\nProxy-Authorization: Basic {bad_b64}\r\n\r\n".encode(
+                    "ascii"
+                ),
+            )
+            assert r_bad.startswith(b"HTTP/1.1 407 ")
+
+            # 3. Direct IP, Tailscale DNS, and disallowed port -> 403
+            for req_line in (
+                "GET http://127.0.0.1/secret HTTP/1.1",
+                "GET http://tailnet.example/api HTTP/1.1",
+                "CONNECT 100.64.0.1:443 HTTP/1.1",
+                "CONNECT public.example:8080 HTTP/1.1",
+                "CONNECT mind2.local:443 HTTP/1.1",
+            ):
+                resp = _send_raw(
+                    proxy.port,
+                    f"{req_line}\r\nHost: x\r\nProxy-Authorization: Basic {auth_b64}\r\n\r\n".encode(
+                        "ascii"
+                    ),
+                )
+                assert resp.startswith(b"HTTP/1.1 403 "), (req_line, resp)
+            assert len(proxy.blocked_errors) == 5
+
+            # 4. Valid HTTP GET relays via pinned IP and strips Proxy-Authorization
+            r_ok = _send_raw(
+                proxy.port,
+                (
+                    "GET http://public.example/hello?a=1 HTTP/1.1\r\n"
+                    "Host: public.example\r\n"
+                    f"Proxy-Authorization: Basic {auth_b64}\r\n\r\n"
+                ).encode("ascii"),
+            )
+            assert b"HTTP/1.1 200 OK" in r_ok
+            assert b"Pinned OK" in r_ok
+            assert ("93.184.216.34", 80) in pinned_connects
+            assert b"Proxy-Authorization" not in received_requests[-1]
+            assert received_requests[-1].startswith(b"GET /hello?a=1 HTTP/1.1\r\n")
+
+            # 5. Valid CONNECT tunnel relays bidirectionally via pinned IP
+            with socket.create_connection(("127.0.0.1", proxy.port), timeout=5.0) as s:
+                s.settimeout(5.0)
+                s.sendall(
+                    (
+                        "CONNECT public.example:443 HTTP/1.1\r\n"
+                        "Host: public.example:443\r\n"
+                        f"Proxy-Authorization: Basic {auth_b64}\r\n\r\n"
+                    ).encode("ascii")
+                )
+                head = s.recv(4096)
+                assert head.startswith(b"HTTP/1.1 200 Connection Established")
+                s.sendall(b"PING")
+                assert s.recv(4096) == b"PONG-TUNNEL"
+            assert ("93.184.216.34", 443) in pinned_connects
+
+        # 6. block_plain_http=True rejects plain HTTP downgrade
+        with _SSRFGuardProxy(
+            resolver=fake_resolver,
+            deadline=time.monotonic() + 10.0,
+            block_plain_http=True,
+            connect_fn=fake_connect,
+        ) as https_proxy:
+            auth2 = base64.b64encode(
+                f"{https_proxy.username}:{https_proxy.password}".encode("utf-8")
+            ).decode("ascii")
+            r_down = _send_raw(
+                https_proxy.port,
+                (
+                    "GET http://public.example/downgrade HTTP/1.1\r\n"
+                    "Host: public.example\r\n"
+                    f"Proxy-Authorization: Basic {auth2}\r\n\r\n"
+                ).encode("ascii"),
+            )
+            assert r_down.startswith(b"HTTP/1.1 403 ")
+    finally:
+        stop_upstream.set()
+        upstream_srv.close()
+        t.join(timeout=1.0)
+
+
+def test_safe_web_fetch_hybrid_auto_http_and_browser_modes(monkeypatch):
+    from rkllm.web_fetch import WebFetchResult
+
+    def fake_resolver(host, port, type=0):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    spa_html = (
+        b"<html><head><title>SPA</title></head>"
+        b"<body><div id='root'></div><script src='/app.js'></script></body></html>"
+    )
+    ssr_html = (
+        b"<html><head><title>SSR</title></head>"
+        b"<body><main><h1>Static Page</h1><p>"
+        + (b"Server rendered paragraph content. " * 15)
+        + b"</p></main><script src='/analytics.js'></script></body></html>"
+    )
+
+    def make_factory(body: bytes):
+        def _factory(scheme, host, pinned_ip, port, timeout):
+            return _FakeConn(
+                _FakeHTTPResponse(
+                    200, {"Content-Type": "text/html; charset=utf-8"}, body
+                ),
+                [],
+            )
+
+        return _factory
+
+    browser_calls: list[str] = []
+
+    def fake_browser(url, *, max_chars, max_bytes, timeout, resolver):
+        browser_calls.append(url)
+        return WebFetchResult(
+            url=url,
+            final_url=url,
+            status=200,
+            content_type="text/html",
+            title="SPA Rendered",
+            content="# Hydrated Dashboard\n\nLive data loaded.",
+            truncated=False,
+            rendered_with="browser",
+        )
+
+    # 1. Static SSR HTML in auto mode does NOT invoke browser
+    r_ssr = safe_web_fetch(
+        "https://public.example/article",
+        mode="auto",
+        resolver=fake_resolver,
+        connection_factory=make_factory(ssr_html),
+        browser_fetcher=fake_browser,
+    )
+    assert r_ssr.rendered_with == "http"
+    assert browser_calls == []
+
+    # 2. SPA shell in http mode does NOT invoke browser
+    r_http = safe_web_fetch(
+        "https://public.example/app",
+        mode="http",
+        resolver=fake_resolver,
+        connection_factory=make_factory(spa_html),
+        browser_fetcher=fake_browser,
+    )
+    assert r_http.rendered_with == "http"
+    assert browser_calls == []
+
+    # 3. SPA shell in auto mode escalates to browser
+    r_auto = safe_web_fetch(
+        "https://public.example/app",
+        mode="auto",
+        resolver=fake_resolver,
+        connection_factory=make_factory(spa_html),
+        browser_fetcher=fake_browser,
+    )
+    assert r_auto.rendered_with == "browser"
+    assert r_auto.title == "SPA Rendered"
+    assert "Hydrated Dashboard" in r_auto.content
+    assert browser_calls == ["https://public.example/app"]
+
+    # 4. Explicit browser mode skips HTTP client and calls browser directly
+    r_browser = safe_web_fetch(
+        "https://public.example/direct",
+        mode="browser",
+        resolver=fake_resolver,
+        browser_fetcher=fake_browser,
+    )
+    assert r_browser.rendered_with == "browser"
+    assert browser_calls[-1] == "https://public.example/direct"
+
+    # 5. Browser SSRF 403 error is never swallowed in auto mode
+    def ssrf_browser(url, **kwargs):
+        raise WebFetchError("Blocked loopback redirect.", status_code=403)
+
+    with pytest.raises(WebFetchError) as exc_403:
+        safe_web_fetch(
+            "https://public.example/evil-spa",
+            mode="auto",
+            resolver=fake_resolver,
+            connection_factory=make_factory(spa_html),
+            browser_fetcher=ssrf_browser,
+        )
+    assert exc_403.value.status_code == 403
+
+    # 6. Missing browser binary in explicit browser mode returns 503
+    monkeypatch.setattr("rkllm.web_fetch.find_playwright_fetch_binary", lambda: None)
+    with pytest.raises(WebFetchError) as exc_503:
+        safe_web_fetch(
+            "https://public.example/app",
+            mode="browser",
+            resolver=fake_resolver,
+        )
+    assert exc_503.value.status_code == 503
+
+    # 7. Invalid mode raises 400
+    with pytest.raises(WebFetchError) as exc_400:
+        safe_web_fetch("https://public.example/app", mode="invalid")
+    assert exc_400.value.status_code == 400
+
+
+def test_fetch_with_playwright_subprocess_env_scrubbing_and_ssrf(tmp_path, monkeypatch):
+    from rkllm.web_fetch import fetch_with_playwright
+    import os
+    import stat
+    import sys
+
+    helper = tmp_path / "fake-playwright-fetch"
+    helper.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys, urllib.request\n"
+        "req = json.loads(sys.stdin.read())\n"
+        "leaked = [k for k in ('RKLLM_API_KEY', 'HF_TOKEN') if k in os.environ]\n"
+        "if leaked:\n"
+        "    print(json.dumps({'ok': False, 'status_code': 500, 'error': f'Leaked: {leaked}'}))\n"
+        "    sys.exit(1)\n"
+        "if req['url'].endswith('/downgrade'):\n"
+        "    print(json.dumps({'ok': True, 'final_url': 'http://public.example/downgrade', 'status': 200, 'content_type': 'text/html', 'title': 'Down', 'html': '<p>oops</p>', 'inner_text': 'oops'}))\n"
+        "    sys.exit(0)\n"
+        "if req['url'].endswith('/ssrf'):\n"
+        "    # Hit the proxy with a forbidden target so proxy records 403\n"
+        "    import base64, socket\n"
+        "    host_port = req['proxy_server'].replace('http://', '')\n"
+        "    h, p = host_port.split(':')\n"
+        "    auth = base64.b64encode((req['proxy_username'] + ':' + req['proxy_password']).encode()).decode()\n"
+        "    with socket.create_connection((h, int(p)), timeout=5) as s:\n"
+        "        s.sendall(f'GET http://127.0.0.1/secret HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nProxy-Authorization: Basic {auth}\\r\\n\\r\\n'.encode())\n"
+        "        s.recv(1024)\n"
+        "    print(json.dumps({'ok': False, 'status_code': 502, 'error': 'Navigation failed'}))\n"
+        "    sys.exit(1)\n"
+        "print(json.dumps({\n"
+        "    'ok': True,\n"
+        "    'final_url': req['url'],\n"
+        "    'status': 200,\n"
+        "    'content_type': 'text/html; charset=utf-8',\n"
+        "    'title': 'JS App',\n"
+        "    'html': '<h1>Rendered Title</h1><p>Hydrated body text.</p>',\n"
+        "    'inner_text': 'Rendered Title\\nHydrated body text.'\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+    helper.chmod(helper.stat().st_mode | stat.S_IXUSR)
+
+    monkeypatch.setenv("RKLLM_API_KEY", "super-secret-api-key")
+    monkeypatch.setenv("HF_TOKEN", "hf_super_secret")
+
+    def fake_resolver(host, port, type=0):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    res = fetch_with_playwright(
+        "https://public.example/app",
+        resolver=fake_resolver,
+        playwright_bin=str(helper),
+    )
+    assert res.rendered_with == "browser"
+    assert res.title == "JS App"
+    assert "# Rendered Title" in res.content
+    assert "Hydrated body text." in res.content
+
+    # HTTPS -> HTTP downgrade on final_url is rejected with 403
+    with pytest.raises(WebFetchError) as exc_down:
+        fetch_with_playwright(
+            "https://public.example/downgrade",
+            resolver=fake_resolver,
+            playwright_bin=str(helper),
+        )
+    assert exc_down.value.status_code == 403
+
+    # Proxy 403 SSRF block surfaces as 403 even though browser reported 502
+    with pytest.raises(WebFetchError) as exc_ssrf:
+        fetch_with_playwright(
+            "http://public.example/ssrf",
+            resolver=fake_resolver,
+            playwright_bin=str(helper),
+        )
+    assert exc_ssrf.value.status_code == 403
+
+
+def test_server_web_fetch_backend_config_and_endpoint(tmp_path):
+    from rkllm.config import ConfigError
+    from rkllm.config import load_serve_config
+    from rkllm.web_fetch import WebFetchResult
+
+    mfile = tmp_path / "m.rkllm"
+    mfile.write_bytes(b"rkllm")
+
+    cfg_path = tmp_path / "rkllm.toml"
+    cfg_path.write_text(
+        "[server]\nweb_fetch = true\nweb_fetch_backend = 'browser'\n\n"
+        "[models.m]\nmodel = 'm.rkllm'\n",
+        encoding="utf-8",
+    )
+    loaded = load_serve_config(cfg_path)
+    assert loaded.web_fetch is True
+    assert loaded.web_fetch_backend == "browser"
+
+    bad_cfg = tmp_path / "bad.toml"
+    bad_cfg.write_text(
+        "[server]\nweb_fetch_backend = 'bogus'\n\n[models.m]\nmodel = 'm.rkllm'\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError):
+        load_serve_config(bad_cfg)
+
+    seen_modes: list[str] = []
+
+    def stub_fetcher(url: str, *, max_chars: int = 12000, mode: str = "auto"):
+        seen_modes.append(mode)
+        return WebFetchResult(
+            url=url,
+            final_url=url,
+            status=200,
+            content_type="text/html",
+            title="Mode Test",
+            content=f"Fetched via {mode}",
+            truncated=False,
+            rendered_with="browser" if mode == "browser" else "http",
+        )
+
+    lib = MockStreamingRKLLMLib()
+    cfg = ServerConfig(
+        model_path=str(mfile),
+        model_name="m",
+        api_key="tok",
+        enable_web_fetch=True,
+        web_fetch_backend="http",
+    )
+    engine = RKLLMServerEngine(cfg, rkllm_lib=lib)
+    app = create_app(engine, web_fetcher=stub_fetcher)
+    hdr = {"Authorization": "Bearer tok"}
+
+    async def scenario(_unused):
+        s_h, _, b_h = await asgi_request(app, "GET", "/health")
+        assert s_h == 200
+        h = json.loads(b_h)
+        assert h["web_fetch"] is True
+        assert h["web_fetch_backend"] == "http"
+        assert "web_fetch_browser" in h
+
+        # Uses server default backend ("http") when request omits mode
+        s1, _, b1 = await asgi_request(
+            app,
+            "POST",
+            "/v1/tools/fetch",
+            headers=hdr,
+            json_body={"url": "https://example.com"},
+        )
+        assert s1 == 200
+        assert json.loads(b1)["rendered_with"] == "http"
+
+        # Request-level mode overrides server default
+        s2, _, b2 = await asgi_request(
+            app,
+            "POST",
+            "/v1/tools/fetch",
+            headers=hdr,
+            json_body={"url": "https://example.com", "mode": "browser"},
+        )
+        assert s2 == 200
+        assert json.loads(b2)["rendered_with"] == "browser"
+
+        # Invalid mode returns 400
+        s3, _, _ = await asgi_request(
+            app,
+            "POST",
+            "/v1/tools/fetch",
+            headers=hdr,
+            json_body={"url": "https://example.com", "mode": "nope"},
+        )
+        assert s3 == 400
+
+    run_with_engine(engine, scenario)
+    assert seen_modes == ["http", "browser"]

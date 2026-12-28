@@ -34,7 +34,7 @@ src/rkllm/
   config.py         # TOML/JSON multi-model serve config loader (ModelProfile, ServeFileConfig, models-dir discovery)
   prompt_cache.py   # Bounded LRU disk prompt cache manager & longest-prefix matcher
   server.py         # RKLLMServerEngine (FIFO NPU lock, CPU ASR semaphore, batch worker, model switching) & FastAPI app/routes
-  web_fetch.py      # SSRF-hardened HTTP(S) fetcher (domain-only, DNS-pinned, safe_web_fetch) + HTML-to-Markdown extractor
+  web_fetch.py      # Hybrid SSRF-hardened HTTP(S) + Playwright headless Chromium fetcher (DNS-pinned proxy) & HTML-to-Markdown extractor
   file_convert.py   # Tiered bwrap/firejail/tini/rlimit sandbox runner, magic-byte sniffer, hardened ImageMagick & LibreOffice converters
   pdf_extract.py    # Server-side PDF text extractor (pdftotext or pure-Python fallback + SSRF-checked URL fetch)
   pyodide_cache.py  # SHA-256 verified /vendor/pyodide/* pull-through disk cache & offline prefetch
@@ -52,6 +52,7 @@ webui/
   sw.js             # Offline-shell service worker (bypasses /v1/*, /health, Authorization)
   elm.json, elm-srcs.nix, registry.dat  # Elm dependencies and Nix lock metadata
 pkgs/
+  playwright-fetch.nix # Nix-packaged Node + playwright-driver + chromium-headless-shell helper (`rkllm-playwright-fetch`)
   webui.nix         # Reproducible Nix build of Elm PWA + QuickJS/Docs bundles + PWA icons + pyodide-lock.json
   tonttu.nix        # Lightweight client CLI package (x86_64 + aarch64)
   librkllmrt.nix    # Pinned RKLLM Runtime v2.0.0 aarch64 shared library
@@ -110,7 +111,7 @@ overrides.nix       # uv2nix package build overrides (torch/cuda/hatchling/trans
 
 ### 4. Server-Side Tools & Asset Caching (`web_fetch.py`, `pdf_extract.py`, `pyodide_cache.py`)
 
-- **`web_fetch.py` (`POST /v1/tools/fetch`)**: requires a valid public DNS domain name (rejecting direct IPv4/IPv6 literals, decimal/hex/octal/shorthand IPs, single-label hostnames, `localhost`, `.local`, `.lan`, `.home.arpa`, `.internal`, `.corp`, `.arpa`, `.ts.net`, cloud metadata), blocks non-HTTP(S) schemes, embedded credentials, ports other than 80/443, and any resolved non-global IP (unwrapping IPv4-mapped IPv6 and explicitly blocking Tailscale CGNAT `100.64.0.0/10` and ULA `fd7a:115c:a1e0::/48`). Connects via DNS-pinned sockets with TLS SNI hostname verification, re-validates every redirect hop (max 4), enforces a total wall-clock deadline and 1.5 MB wire/decompressed gzip cap, extracts HTML to Markdown, and wraps output in `<untrusted_web_content url="...">` (escaping closing tags).
+- **`web_fetch.py` (`POST /v1/tools/fetch`)**: requires a valid public DNS domain name (rejecting direct IPv4/IPv6 literals, decimal/hex/octal/shorthand IPs, single-label hostnames, `localhost`, `.local`, `.lan`, `.home.arpa`, `.internal`, `.corp`, `.arpa`, `.ts.net`, cloud metadata), blocks non-HTTP(S) schemes, embedded credentials, ports other than 80/443, and any resolved non-global IP (unwrapping IPv4-mapped IPv6 and explicitly blocking Tailscale CGNAT `100.64.0.0/10` and ULA `fd7a:115c:a1e0::/48`). Connects via DNS-pinned sockets with TLS SNI hostname verification, re-validates every redirect hop (max 4), enforces a total wall-clock deadline and 1.5 MB wire/decompressed gzip cap, extracts HTML to Markdown, and wraps output in `<untrusted_web_content url="...">` (escaping closing tags). Supports hybrid `auto` (default), `http`, and `browser` modes (`--web-fetch-backend` / per-request `mode`): when rendering JS/SPA shells with `rkllm-playwright-fetch` (`scripts/playwright-fetch.mjs` + `pkgs/playwright-fetch.nix`, omitted from `rkllm-cli-offline`), Chromium is serialized behind `_BROWSER_FETCH_SEMAPHORE`, run under `tini` with scrubbed env, and forced through an ephemeral authenticated loopback `_SSRFGuardProxy` enforcing the exact same domain-only, DNS-pinned, port, and byte-budget rules on every navigation and subresource.
 - **`pdf_extract.py` (`POST /v1/tools/pdf`)**: extracts text from base64 PDFs or SSRF-checked public HTTP(S) PDF URLs (via `fetch_public_bytes`, blocked in `--offline` mode) with page range selection using `pdftotext` when available or a pure-Python fallback.
 - **`pyodide_cache.py` (`/vendor/pyodide/{filename}`)**: pull-through disk cache for pinned Pyodide `314.0.8` (cache-only in `--offline` mode). Every core asset is checked against hardcoded `PYODIDE_CORE_SHA256`, and every wheel is checked against the verified `pyodide-lock.json` manifest (preferring the Nix-bundled lockfile in `webui/vendor/pyodide/`). Uses per-file locks, atomic temp-file renames, and mtime-based eviction under `--pyodide-max-cache-mb` (default 500 MiB, preserving core files).
 

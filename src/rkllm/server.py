@@ -94,6 +94,8 @@ from rkllm.vision import MultiModalImageBatch
 from rkllm.vision import RKNNImageEncoder
 from rkllm.vision import VisionError
 from rkllm.web_fetch import DEFAULT_MAX_CHARS
+from rkllm.web_fetch import find_playwright_fetch_binary
+from rkllm.web_fetch import normalize_web_fetch_backend
 from rkllm.web_fetch import safe_web_fetch
 from rkllm.web_fetch import WebFetchError
 from starlette.background import BackgroundTask
@@ -104,6 +106,7 @@ import asyncio
 import base64
 import hmac
 import html
+import inspect
 import json
 import logging
 import numpy as np
@@ -183,6 +186,7 @@ class ServerConfig:
     webui_dir: str | None = None
     webui_title: str | None = None
     enable_web_fetch: bool = True
+    web_fetch_backend: str = "auto"
     enable_pdf_extract: bool = True
     enable_pyodide_cache: bool = True
     pyodide_cache_dir: str | None = None
@@ -352,6 +356,7 @@ class WebFetchRequest(BaseModel):
 
     url: str = Field(..., min_length=1, max_length=4096)
     max_chars: int = DEFAULT_MAX_CHARS
+    mode: str | None = None
 
 
 class PdfExtractRequest(BaseModel):
@@ -1524,7 +1529,19 @@ class RKLLMServerEngine:
                 raise BatchError("URL item is empty.")
             if not self.config.enable_web_fetch:
                 raise BatchError("web_fetch is disabled on this server (offline mode).")
-            fetched = await asyncio.to_thread(safe_web_fetch, url_str)
+            batch_fetch_kwargs: dict[str, Any] = {}
+            try:
+                sig = inspect.signature(safe_web_fetch)
+                if "mode" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                ):
+                    batch_fetch_kwargs["mode"] = self.config.web_fetch_backend
+            except (TypeError, ValueError):
+                pass
+            fetched = await asyncio.to_thread(
+                safe_web_fetch, url_str, **batch_fetch_kwargs
+            )
             if len(fetched.content) > 11500:
                 doc_text = _wrap_untrusted_batch_text(
                     "untrusted_web_content",
@@ -3556,6 +3573,11 @@ def create_app(
             "api_key_required": bool(engine.config.api_key),
             "offline": engine.config.offline,
             "web_fetch": engine.config.enable_web_fetch,
+            "web_fetch_backend": engine.config.web_fetch_backend,
+            "web_fetch_browser": bool(
+                engine.config.enable_web_fetch
+                and find_playwright_fetch_binary() is not None
+            ),
             "pdf_extract": engine.config.enable_pdf_extract,
             "quickjs": quickjs_available,
             "pyodide": resolved_pyodide_cache is not None,
@@ -4435,9 +4457,20 @@ def create_app(
         if not engine.config.enable_web_fetch:
             return _openai_error(403, "web_fetch tool is disabled on this server.")
         try:
-            result = await asyncio.to_thread(
-                web_fetcher, req.url, max_chars=req.max_chars
+            eff_mode = normalize_web_fetch_backend(
+                req.mode if req.mode is not None else engine.config.web_fetch_backend
             )
+            fetch_kwargs: dict[str, Any] = {"max_chars": req.max_chars}
+            try:
+                sig = inspect.signature(web_fetcher)
+                if "mode" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                ):
+                    fetch_kwargs["mode"] = eff_mode
+            except (TypeError, ValueError):
+                pass
+            result = await asyncio.to_thread(web_fetcher, req.url, **fetch_kwargs)
         except WebFetchError as exc:
             return _openai_error(exc.status_code, exc.message)
         return result.to_dict()

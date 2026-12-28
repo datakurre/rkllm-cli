@@ -643,6 +643,13 @@ def serve(
             help="Enable SSRF-hardened POST /v1/tools/fetch endpoint for WebUI web_fetch tool.",
         ),
     ] = True,
+    web_fetch_backend: Annotated[
+        str,
+        typer.Option(
+            envvar="RKLLM_WEB_FETCH_BACKEND",
+            help="web_fetch backend mode: auto (fast HTTP + headless Chromium fallback), http, or browser.",
+        ),
+    ] = "auto",
     pdf_extract: Annotated[
         bool,
         typer.Option(
@@ -958,6 +965,18 @@ def serve(
             if (_from_cli("web_fetch") or file_cfg.web_fetch is None)
             else file_cfg.web_fetch
         )
+        eff_web_fetch_backend = (
+            web_fetch_backend
+            if (_from_cli("web_fetch_backend") or file_cfg.web_fetch_backend is None)
+            else file_cfg.web_fetch_backend
+        )
+        from rkllm.web_fetch import normalize_web_fetch_backend
+        from rkllm.web_fetch import WebFetchError
+
+        try:
+            eff_web_fetch_backend = normalize_web_fetch_backend(eff_web_fetch_backend)
+        except WebFetchError as exc:
+            raise typer.BadParameter(exc.message) from exc
         eff_pdf_extract = (
             pdf_extract
             if (_from_cli("pdf_extract") or file_cfg.pdf_extract is None)
@@ -1207,6 +1226,7 @@ def serve(
             webui_dir=eff_webui_dir if eff_webui else None,
             webui_title=eff_webui_title,
             enable_web_fetch=eff_web_fetch,
+            web_fetch_backend=eff_web_fetch_backend,
             enable_pdf_extract=eff_pdf_extract,
             enable_pyodide_cache=eff_pyodide_cache,
             pyodide_cache_dir=eff_pyodide_cache_dir,
@@ -1238,6 +1258,14 @@ def serve(
 
     if offline:
         enable_hf_offline_env()
+
+    from rkllm.web_fetch import normalize_web_fetch_backend
+    from rkllm.web_fetch import WebFetchError
+
+    try:
+        eff_cli_web_fetch_backend = normalize_web_fetch_backend(web_fetch_backend)
+    except WebFetchError as exc:
+        raise typer.BadParameter(exc.message) from exc
 
     if not model and models_dir:
         try:
@@ -1308,6 +1336,7 @@ def serve(
             webui_dir=webui_dir if webui else None,
             webui_title=webui_title,
             enable_web_fetch=False if offline else web_fetch,
+            web_fetch_backend=eff_cli_web_fetch_backend,
             enable_pdf_extract=pdf_extract,
             enable_pyodide_cache=pyodide_cache,
             pyodide_cache_dir=pyodide_cache_dir,
@@ -1415,6 +1444,7 @@ def serve(
         webui_dir=webui_dir if webui else None,
         webui_title=webui_title,
         enable_web_fetch=False if offline else web_fetch,
+        web_fetch_backend=eff_cli_web_fetch_backend,
         enable_pdf_extract=pdf_extract,
         enable_pyodide_cache=pyodide_cache,
         pyodide_cache_dir=pyodide_cache_dir,
@@ -1852,6 +1882,14 @@ def cache_save(
 
     if offline:
         enable_hf_offline_env()
+
+    from rkllm.web_fetch import normalize_web_fetch_backend
+    from rkllm.web_fetch import WebFetchError
+
+    try:
+        eff_cli_web_fetch_backend = normalize_web_fetch_backend(web_fetch_backend)
+    except WebFetchError as exc:
+        raise typer.BadParameter(exc.message) from exc
 
     raw_prompt = prompt
     if prompt_file:

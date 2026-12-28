@@ -1,4 +1,7 @@
 { pkgs, config, ... }:
+let
+  playwrightFetch = pkgs.callPackage ./pkgs/playwright-fetch.nix { };
+in
 {
   imports = [
     ./devenv-airockchip.nix
@@ -18,6 +21,7 @@
     pkgs.exiftool
     pkgs.imagemagick
     pkgs.libreoffice
+    playwrightFetch
     (pkgs.buildFHSEnv {
       name = "rkllm-dev-shell";
       targetPkgs = pkgs: [
@@ -31,6 +35,7 @@
         pkgs.exiftool
         pkgs.imagemagick
         pkgs.libreoffice
+        playwrightFetch
       ];
       multiArch = true;
       runScript = "bash";
@@ -50,6 +55,7 @@
       pkgs.exiftool
       pkgs.imagemagick
       pkgs.libreoffice
+      playwrightFetch
     ];
     multiArch = true;
     runScript = "rkllm";

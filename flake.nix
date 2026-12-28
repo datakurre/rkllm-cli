@@ -38,72 +38,77 @@
       webuiX86_64 = pkgsX86_64.callPackage ./pkgs/webui.nix { };
       tonttuAarch64 = pkgsAarch64.callPackage ./pkgs/tonttu.nix { };
       tonttuX86_64 = pkgsX86_64.callPackage ./pkgs/tonttu.nix { };
+      playwrightFetchAarch64 = pkgsAarch64.callPackage ./pkgs/playwright-fetch.nix { };
+      playwrightFetchX86_64 = pkgsX86_64.callPackage ./pkgs/playwright-fetch.nix { };
+      mkRkllmCli =
+        {
+          offline ? false,
+        }:
+        let
+          workspace = uv2nix.lib.workspace.loadWorkspace {
+            workspaceRoot = ./.;
+          };
+          overlay = workspace.mkPyprojectOverlay {
+            sourcePreference = "wheel";
+          };
+          pythonSet =
+            (pkgsAarch64.callPackage pyproject-nix.build.packages {
+              python = pkgsAarch64.python312;
+            }).overrideScope
+              (
+                pkgsAarch64.lib.composeManyExtensions [
+                  pyproject-build-systems.overlays.wheel
+                  overlay
+                  (import ./overrides.nix { pkgs = pkgsAarch64; })
+                ]
+              );
+          librkllmrt = pkgsAarch64.callPackage ./pkgs/librkllmrt.nix { };
+          librknnrt = pkgsAarch64.callPackage ./pkgs/librknnrt.nix { };
+          runtimeTools = [
+            pkgsAarch64.bubblewrap
+            pkgsAarch64.tini
+            pkgsAarch64.ffmpeg-headless
+            pkgsAarch64.poppler-utils
+            pkgsAarch64.exiftool
+            pkgsAarch64.imagemagick
+            pkgsAarch64.libreoffice
+          ]
+          ++ pkgsAarch64.lib.optionals (!offline) [ playwrightFetchAarch64 ];
+          inherit (pkgsAarch64.callPackages pyproject-nix.build.util { }) mkApplication;
+        in
+        (mkApplication {
+          venv = pythonSet.mkVirtualEnv "rkllm-cli" workspace.deps.default;
+          package = pythonSet.rkllm-cli;
+        }).overrideAttrs
+          (old: {
+            pname = if offline then "rkllm-cli-offline" else (old.pname or "rkllm-cli");
+            nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgsAarch64.makeWrapper ];
+            propagatedBuildInputs = (old.propagatedBuildInputs or [ ]) ++ runtimeTools;
+            postInstall = (old.postInstall or "") + ''
+              wrapProgram $out/bin/rkllm \
+                --prefix PATH : ${pkgsAarch64.lib.makeBinPath runtimeTools} \
+                --set-default LIBRKLLMRT_PATH ${librkllmrt}/lib/librkllmrt.so \
+                --set-default LIBRKNNRT_PATH ${librknnrt}/lib/librknnrt.so \
+                --set-default RKLLM_WEBUI_DIR ${webuiAarch64} \
+                ${pkgsAarch64.lib.optionalString offline "--set-default RKLLM_OFFLINE 1"}
+            '';
+            meta = (old.meta or { }) // {
+              mainProgram = "rkllm";
+            };
+          });
     in
     {
       packages.x86_64-linux = {
         webui = webuiX86_64;
         tonttu = tonttuX86_64;
+        playwright-fetch = playwrightFetchX86_64;
       };
       packages.aarch64-linux = {
         webui = webuiAarch64;
         tonttu = tonttuAarch64;
-        rkllm-cli =
-          let
-            workspace = uv2nix.lib.workspace.loadWorkspace {
-              workspaceRoot = ./.;
-            };
-            overlay = workspace.mkPyprojectOverlay {
-              sourcePreference = "wheel";
-            };
-            pythonSet =
-              (pkgsAarch64.callPackage pyproject-nix.build.packages {
-                python = pkgsAarch64.python312;
-              }).overrideScope
-                (
-                  pkgsAarch64.lib.composeManyExtensions [
-                    pyproject-build-systems.overlays.wheel
-                    overlay
-                    (import ./overrides.nix { pkgs = pkgsAarch64; })
-                  ]
-                );
-            librkllmrt = pkgsAarch64.callPackage ./pkgs/librkllmrt.nix { };
-            librknnrt = pkgsAarch64.callPackage ./pkgs/librknnrt.nix { };
-            runtimeTools = [
-              pkgsAarch64.bubblewrap
-              pkgsAarch64.tini
-              pkgsAarch64.ffmpeg-headless
-              pkgsAarch64.poppler-utils
-              pkgsAarch64.exiftool
-              pkgsAarch64.imagemagick
-              pkgsAarch64.libreoffice
-            ];
-            inherit (pkgsAarch64.callPackages pyproject-nix.build.util { }) mkApplication;
-          in
-          (mkApplication {
-            venv = pythonSet.mkVirtualEnv "rkllm-cli" workspace.deps.default;
-            package = pythonSet.rkllm-cli;
-          }).overrideAttrs
-            (old: {
-              nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgsAarch64.makeWrapper ];
-              propagatedBuildInputs = (old.propagatedBuildInputs or [ ]) ++ runtimeTools;
-              postInstall = (old.postInstall or "") + ''
-                wrapProgram $out/bin/rkllm \
-                  --prefix PATH : ${pkgsAarch64.lib.makeBinPath runtimeTools} \
-                  --set-default LIBRKLLMRT_PATH ${librkllmrt}/lib/librkllmrt.so \
-                  --set-default LIBRKNNRT_PATH ${librknnrt}/lib/librknnrt.so \
-                  --set-default RKLLM_WEBUI_DIR ${webuiAarch64}
-              '';
-              meta = (old.meta or { }) // {
-                mainProgram = "rkllm";
-              };
-            });
-        rkllm-cli-offline = self.packages.aarch64-linux.rkllm-cli.overrideAttrs (old: {
-          pname = "rkllm-cli-offline";
-          postInstall = (old.postInstall or "") + ''
-            wrapProgram $out/bin/rkllm \
-              --set-default RKLLM_OFFLINE 1
-          '';
-        });
+        playwright-fetch = playwrightFetchAarch64;
+        rkllm-cli = mkRkllmCli { offline = false; };
+        rkllm-cli-offline = mkRkllmCli { offline = true; };
         default = self.packages.aarch64-linux.rkllm-cli;
       };
 

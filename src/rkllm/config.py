@@ -3,6 +3,7 @@ from dataclasses import field
 from pathlib import Path
 from rkllm.chat import is_qwen3_5_model
 from rkllm.chat import resolve_chat_template
+from rkllm.web_fetch import ALLOWED_WEB_FETCH_BACKENDS
 from typing import Any
 import json
 import os
@@ -195,6 +196,7 @@ class ServeFileConfig:
     webui_dir: str | None = None
     webui_title: str | None = None
     web_fetch: bool | None = None
+    web_fetch_backend: str | None = None
     pdf_extract: bool | None = None
     pyodide_cache: bool | None = None
     pyodide_cache_dir: str | None = None
@@ -449,6 +451,16 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
     else:
         default_model = next(iter(models.keys()))
 
+    raw_web_fetch_backend = server_sec.get("web_fetch_backend")
+    eff_web_fetch_backend: str | None = None
+    if raw_web_fetch_backend is not None and str(raw_web_fetch_backend).strip():
+        eff_web_fetch_backend = str(raw_web_fetch_backend).strip().lower()
+        if eff_web_fetch_backend not in ALLOWED_WEB_FETCH_BACKENDS:
+            raise ConfigError(
+                f"Invalid server.web_fetch_backend '{raw_web_fetch_backend}'; "
+                f"expected one of: {', '.join(ALLOWED_WEB_FETCH_BACKENDS)}."
+            )
+
     return ServeFileConfig(
         config_path=cfg_path,
         models=models,
@@ -465,6 +477,7 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
             else None
         ),
         web_fetch=bool(server_sec["web_fetch"]) if "web_fetch" in server_sec else None,
+        web_fetch_backend=eff_web_fetch_backend,
         pdf_extract=(
             bool(server_sec["pdf_extract"]) if "pdf_extract" in server_sec else None
         ),

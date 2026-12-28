@@ -1,18 +1,34 @@
 from dataclasses import dataclass
 from html.parser import HTMLParser
+from rkllm.file_convert import FileConvertError
+from rkllm.file_convert import run_isolated_subprocess
 from urllib.parse import quote
 from urllib.parse import urljoin
 from urllib.parse import urlparse
+import base64
+import hmac
 import http.client
 import ipaddress
+import json
+import logging
+import os
 import re
+import secrets
+import select
+import shutil
 import socket
 import ssl
+import tempfile
+import threading
 import time
 import zlib
 
+
+logger = logging.getLogger("rkllm.web_fetch")
+
 ALLOWED_SCHEMES = ("http", "https")
 ALLOWED_PORTS = {80, 443}
+ALLOWED_WEB_FETCH_BACKENDS = ("auto", "http", "browser")
 ALLOWED_CONTENT_TYPES = (
     "text/html",
     "application/xhtml+xml",
@@ -57,11 +73,49 @@ _MAX_GZIP_MEMBERS = 64
 _UNTRUSTED_WEB_TAG_RE = re.compile(
     r"<(/?)untrusted_web_content\b([^>]*)>", flags=re.IGNORECASE
 )
+_SCRIPT_TAG_RE = re.compile(r"<script\b", flags=re.IGNORECASE)
+_NOSCRIPT_JS_RE = re.compile(
+    r"<noscript\b[^>]*>.*?(?:javascript|enable\s+js|browser\s+does\s+not\s+support).*?</noscript>",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+_SPA_ROOT_RE = re.compile(
+    r"""(?:id\s*=\s*["'](?:root|app|__next|__nuxt|svelte|ember-application)["']|data-reactroot|ng-app\b|window\.__INITIAL_STATE__|__NEXT_DATA__)""",
+    flags=re.IGNORECASE,
+)
 DEFAULT_TIMEOUT_S = 10.0
+DEFAULT_BROWSER_TIMEOUT_S = 20.0
 DEFAULT_MAX_BYTES = 1_500_000
+DEFAULT_BROWSER_MAX_TOTAL_BYTES = 8_000_000
 DEFAULT_MAX_CHARS = 12_000
 DEFAULT_MAX_REDIRECTS = 4
 USER_AGENT = "rkllm-cli/2.0 (+local-web-fetch)"
+BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+)
+
+_BROWSER_FETCH_SEMAPHORE = threading.Semaphore(1)
+_PROXY_HEADER_MAX_BYTES = 65_536
+_PROXY_MAX_CONNECTIONS = 64
+
+
+def normalize_web_fetch_backend(backend: str | None) -> str:
+    val = (backend or "auto").strip().lower()
+    if val not in ALLOWED_WEB_FETCH_BACKENDS:
+        raise WebFetchError(
+            f"Unsupported web_fetch backend '{backend}'; expected one of: {', '.join(ALLOWED_WEB_FETCH_BACKENDS)}.",
+            status_code=400,
+        )
+    return val
+
+
+def find_playwright_fetch_binary() -> str | None:
+    override = (os.environ.get("RKLLM_PLAYWRIGHT_FETCH_BIN") or "").strip()
+    if override:
+        if os.path.isfile(override) and os.access(override, os.X_OK):
+            return override
+        return shutil.which(override)
+    return shutil.which("rkllm-playwright-fetch")
 
 
 class WebFetchError(Exception):
@@ -80,6 +134,7 @@ class WebFetchResult:
     title: str
     content: str
     truncated: bool
+    rendered_with: str = "http"
 
     @property
     def wrapped_content(self) -> str:
@@ -113,6 +168,7 @@ class WebFetchResult:
             "content_type": self.content_type,
             "title": self.title,
             "truncated": self.truncated,
+            "rendered_with": self.rendered_with,
             "content": self.content,
             "wrapped_content": self.wrapped_content,
         }
@@ -209,9 +265,7 @@ def _validate_public_domain_hostname(hostname: str) -> str:
 
     for label in labels:
         if not _DNS_LABEL_RE.fullmatch(label):
-            raise WebFetchError(
-                f"Invalid domain name '{ascii_host}'.", status_code=400
-            )
+            raise WebFetchError(f"Invalid domain name '{ascii_host}'.", status_code=400)
 
     # RFC 1123 / ICANN TLDs are alphabetic or xn-- punycode; rejecting numeric/hex
     # final labels also blocks dotted-octal, dotted-hex, and shorthand IPv4 literals.
@@ -515,16 +569,19 @@ class _ReadableHTMLParser(HTMLParser):
         return cleaned.strip()
 
 
-def extract_readable_text(body: bytes, content_type: str) -> tuple[str, str]:
+def _decode_body_text(body: bytes, content_type: str) -> str:
     charset = "utf-8"
     m = re.search(r"charset=([^\s;]+)", content_type, flags=re.IGNORECASE)
     if m:
         charset = m.group(1).strip("\"'")
     try:
-        text = body.decode(charset, errors="replace")
+        return body.decode(charset, errors="replace")
     except LookupError:
-        text = body.decode("utf-8", errors="replace")
+        return body.decode("utf-8", errors="replace")
 
+
+def extract_readable_text(body: bytes, content_type: str) -> tuple[str, str]:
+    text = _decode_body_text(body, content_type)
     mime = content_type.split(";", 1)[0].strip().lower()
     if mime in ("text/html", "application/xhtml+xml"):
         parser = _ReadableHTMLParser()
@@ -663,6 +720,643 @@ def fetch_public_bytes(
     )
 
 
+def _needs_browser_render(raw_html: str, extracted_text: str) -> bool:
+    """Return True when a 200 OK HTML response looks like an unrendered JS/SPA shell."""
+    text_len = len((extracted_text or "").strip())
+    html_len = len(raw_html or "")
+    if html_len == 0:
+        return False
+    has_script = bool(_SCRIPT_TAG_RE.search(raw_html))
+    if not has_script:
+        return False
+    if _NOSCRIPT_JS_RE.search(raw_html) and text_len < 600:
+        return True
+    if text_len < 240 and (_SPA_ROOT_RE.search(raw_html) or html_len >= 512):
+        return True
+    return False
+
+
+class _SSRFGuardProxy:
+    """Ephemeral loopback HTTP/CONNECT proxy enforcing domain-only, DNS-pinned SSRF checks."""
+
+    def __init__(
+        self,
+        *,
+        resolver=socket.getaddrinfo,
+        deadline: float | None = None,
+        max_total_bytes: int = DEFAULT_BROWSER_MAX_TOTAL_BYTES,
+        block_plain_http: bool = False,
+        connect_fn=None,
+    ) -> None:
+        self._resolver = resolver
+        self._deadline = (
+            deadline
+            if deadline is not None
+            else (time.monotonic() + DEFAULT_BROWSER_TIMEOUT_S)
+        )
+        self._max_total_bytes = max(65_536, int(max_total_bytes))
+        self._block_plain_http = bool(block_plain_http)
+        self._connect_fn = connect_fn or (
+            lambda ip, port, timeout: socket.create_connection((ip, port), timeout)
+        )
+        self.username = "rkllm"
+        self.password = secrets.token_urlsafe(24)
+        expected_raw = f"{self.username}:{self.password}".encode("utf-8")
+        self._expected_auth = "Basic " + base64.b64encode(expected_raw).decode("ascii")
+
+        self._lock = threading.Lock()
+        self._bytes_transferred = 0
+        self._blocked_errors: list[tuple[int, str]] = []
+        self._active_sockets: set[socket.socket] = set()
+        self._closed = threading.Event()
+        self._conn_sem = threading.BoundedSemaphore(_PROXY_MAX_CONNECTIONS)
+
+        self._server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._server_sock.bind(("127.0.0.1", 0))
+        self._server_sock.listen(32)
+        self._server_sock.settimeout(0.25)
+        self.port = int(self._server_sock.getsockname()[1])
+        self._accept_thread = threading.Thread(
+            target=self._accept_loop,
+            name=f"rkllm-ssrf-proxy-{self.port}",
+            daemon=True,
+        )
+        self._accept_thread.start()
+
+    @property
+    def server_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    @property
+    def blocked_errors(self) -> list[tuple[int, str]]:
+        with self._lock:
+            return list(self._blocked_errors)
+
+    def _record_block(self, status_code: int, message: str) -> None:
+        with self._lock:
+            self._blocked_errors.append((int(status_code), str(message)))
+
+    def _consume_bytes(self, count: int) -> bool:
+        if count <= 0:
+            return True
+        with self._lock:
+            if self._bytes_transferred + count > self._max_total_bytes:
+                return False
+            self._bytes_transferred += count
+            return True
+
+    def _remaining_timeout(self) -> float:
+        return max(0.0, self._deadline - time.monotonic())
+
+    def _register_sock(self, sock: socket.socket) -> None:
+        with self._lock:
+            self._active_sockets.add(sock)
+
+    def _unregister_sock(self, sock: socket.socket) -> None:
+        with self._lock:
+            self._active_sockets.discard(sock)
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        if self._closed.is_set():
+            return
+        self._closed.set()
+        try:
+            self._server_sock.close()
+        except OSError:
+            pass
+        with self._lock:
+            socks = list(self._active_sockets)
+            self._active_sockets.clear()
+        for s in socks:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                s.close()
+            except OSError:
+                pass
+        if self._accept_thread.is_alive():
+            self._accept_thread.join(timeout=1.0)
+
+    def __enter__(self) -> "_SSRFGuardProxy":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def _accept_loop(self) -> None:
+        while not self._closed.is_set():
+            try:
+                client_sock, _addr = self._server_sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if not self._conn_sem.acquire(blocking=False):
+                try:
+                    self._send_error(client_sock, 503, "Too many proxy connections.")
+                finally:
+                    try:
+                        client_sock.close()
+                    except OSError:
+                        pass
+                continue
+            self._register_sock(client_sock)
+            t = threading.Thread(
+                target=self._handle_client_wrapper,
+                args=(client_sock,),
+                daemon=True,
+            )
+            t.start()
+
+    def _handle_client_wrapper(self, client_sock: socket.socket) -> None:
+        try:
+            self._handle_client(client_sock)
+        except Exception:
+            pass
+        finally:
+            self._unregister_sock(client_sock)
+            self._conn_sem.release()
+
+    @staticmethod
+    def _send_error(
+        sock: socket.socket,
+        status: int,
+        message: str,
+        *,
+        extra_headers: str = "",
+    ) -> None:
+        reason = {
+            400: "Bad Request",
+            403: "Forbidden",
+            407: "Proxy Authentication Required",
+            413: "Payload Too Large",
+            502: "Bad Gateway",
+            503: "Service Unavailable",
+            504: "Gateway Timeout",
+        }.get(status, "Error")
+        body = (message or reason).encode("utf-8", errors="replace")
+        raw = (
+            f"HTTP/1.1 {status} {reason}\r\n"
+            f"Content-Type: text/plain; charset=utf-8\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            f"{extra_headers}"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii") + body
+        try:
+            sock.sendall(raw)
+        except OSError:
+            pass
+
+    def _read_header_block(self, sock: socket.socket) -> tuple[bytes, bytes] | None:
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            rem = self._remaining_timeout()
+            if rem <= 0 or self._closed.is_set():
+                self._send_error(sock, 504, "Proxy request timed out.")
+                return None
+            sock.settimeout(min(rem, 5.0))
+            chunk = sock.recv(4096)
+            if not chunk:
+                return None
+            buf.extend(chunk)
+            if len(buf) > _PROXY_HEADER_MAX_BYTES:
+                self._send_error(sock, 400, "Proxy request headers too large.")
+                return None
+        sep = buf.index(b"\r\n\r\n")
+        return bytes(buf[:sep]), bytes(buf[sep + 4 :])
+
+    def _connect_pinned(
+        self, resolved_ips: list[str], port: int
+    ) -> socket.socket | None:
+        last_exc: Exception | None = None
+        for idx, pinned_ip in enumerate(resolved_ips):
+            rem = self._remaining_timeout()
+            if rem <= 0 or self._closed.is_set():
+                raise WebFetchError("Upstream connection timed out.", status_code=504)
+            try:
+                sock = self._connect_fn(pinned_ip, port, rem)
+                self._register_sock(sock)
+                return sock
+            except (TimeoutError, socket.timeout) as exc:
+                last_exc = exc
+                if idx + 1 < len(resolved_ips) and self._remaining_timeout() > 0:
+                    continue
+                raise WebFetchError(
+                    f"Upstream connection timed out: {exc}", status_code=504
+                ) from exc
+            except OSError as exc:
+                last_exc = exc
+                if idx + 1 < len(resolved_ips):
+                    continue
+                raise WebFetchError(
+                    f"Upstream connection failed: {exc}", status_code=502
+                ) from exc
+        if last_exc is not None:
+            raise WebFetchError(
+                f"Upstream connection failed: {last_exc}", status_code=502
+            ) from last_exc
+        return None
+
+    def _relay_bidirectional(
+        self, client_sock: socket.socket, upstream_sock: socket.socket
+    ) -> None:
+        client_sock.setblocking(False)
+        upstream_sock.setblocking(False)
+        sockets = [client_sock, upstream_sock]
+        while not self._closed.is_set():
+            rem = self._remaining_timeout()
+            if rem <= 0:
+                break
+            try:
+                readable, _, exceptional = select.select(
+                    sockets, [], sockets, min(rem, 0.25)
+                )
+            except (OSError, ValueError):
+                break
+            if exceptional:
+                break
+            for src in readable:
+                dst = upstream_sock if src is client_sock else client_sock
+                try:
+                    data = src.recv(16384)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    return
+                if not data:
+                    return
+                if not self._consume_bytes(len(data)):
+                    self._record_block(
+                        413,
+                        f"Browser session exceeded total transfer limit ({self._max_total_bytes} bytes).",
+                    )
+                    return
+                try:
+                    dst.setblocking(True)
+                    dst.settimeout(max(0.1, self._remaining_timeout()))
+                    dst.sendall(data)
+                    dst.setblocking(False)
+                except OSError:
+                    return
+
+    def _handle_client(self, client_sock: socket.socket) -> None:
+        parsed_block = self._read_header_block(client_sock)
+        if parsed_block is None:
+            return
+        header_bytes, trailing = parsed_block
+        try:
+            header_text = header_bytes.decode("iso-8859-1")
+        except UnicodeDecodeError:
+            self._send_error(client_sock, 400, "Malformed proxy headers.")
+            return
+
+        lines = header_text.split("\r\n")
+        if not lines or not lines[0].strip():
+            self._send_error(client_sock, 400, "Missing request line.")
+            return
+
+        parts = lines[0].split(" ")
+        if len(parts) < 3:
+            self._send_error(client_sock, 400, "Malformed request line.")
+            return
+        method, target, version = parts[0].upper(), parts[1], parts[2]
+
+        headers: list[tuple[str, str]] = []
+        proxy_auth = ""
+        for raw_line in lines[1:]:
+            if ":" not in raw_line:
+                continue
+            k, v = raw_line.split(":", 1)
+            k_clean = k.strip()
+            v_clean = v.strip()
+            if k_clean.lower() == "proxy-authorization":
+                proxy_auth = v_clean
+            headers.append((k_clean, v_clean))
+
+        if not hmac.compare_digest(proxy_auth, self._expected_auth):
+            self._send_error(
+                client_sock,
+                407,
+                "Proxy authentication required.",
+                extra_headers='Proxy-Authenticate: Basic realm="rkllm"\r\n',
+            )
+            return
+
+        if method == "CONNECT":
+            self._handle_connect(client_sock, target, trailing)
+        else:
+            self._handle_http_forward(
+                client_sock, method, target, version, headers, trailing
+            )
+
+    def _handle_connect(
+        self, client_sock: socket.socket, target: str, trailing: bytes
+    ) -> None:
+        if ":" not in target:
+            self._record_block(400, f"Malformed CONNECT target '{target}'.")
+            self._send_error(client_sock, 400, "Malformed CONNECT target.")
+            return
+        host_part, port_str = target.rsplit(":", 1)
+        try:
+            port = int(port_str)
+        except ValueError:
+            self._record_block(400, f"Invalid CONNECT port '{port_str}'.")
+            self._send_error(client_sock, 400, "Invalid CONNECT port.")
+            return
+        if self._block_plain_http and port == 80:
+            msg = "Blocked insecure HTTPS-to-HTTP downgrade tunnel."
+            self._record_block(403, msg)
+            self._send_error(client_sock, 403, msg)
+            return
+
+        synthetic_url = f"https://{host_part}:{port}/"
+        try:
+            _scheme, _hostname, valid_port, _pq, resolved_ips = (
+                validate_url_and_resolve_all(synthetic_url, resolver=self._resolver)
+            )
+            upstream_sock = self._connect_pinned(resolved_ips, valid_port)
+        except WebFetchError as exc:
+            if exc.status_code in (400, 403, 413):
+                self._record_block(exc.status_code, exc.message)
+            self._send_error(client_sock, exc.status_code, exc.message)
+            return
+
+        if upstream_sock is None:
+            self._send_error(client_sock, 502, "Failed to connect upstream.")
+            return
+
+        try:
+            client_sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            if trailing:
+                if not self._consume_bytes(len(trailing)):
+                    self._record_block(
+                        413,
+                        f"Browser session exceeded total transfer limit ({self._max_total_bytes} bytes).",
+                    )
+                    return
+                upstream_sock.sendall(trailing)
+            self._relay_bidirectional(client_sock, upstream_sock)
+        finally:
+            self._unregister_sock(upstream_sock)
+
+    def _handle_http_forward(
+        self,
+        client_sock: socket.socket,
+        method: str,
+        target: str,
+        version: str,
+        headers: list[tuple[str, str]],
+        trailing: bytes,
+    ) -> None:
+        if self._block_plain_http and target.lower().startswith("http://"):
+            msg = "Blocked insecure HTTPS-to-HTTP redirect downgrade."
+            self._record_block(403, msg)
+            self._send_error(client_sock, 403, msg)
+            return
+        try:
+            scheme, hostname, port, path_and_query, resolved_ips = (
+                validate_url_and_resolve_all(target, resolver=self._resolver)
+            )
+            if scheme != "http":
+                raise WebFetchError(
+                    f"Blocked non-HTTP proxy forward scheme '{scheme}'.",
+                    status_code=403,
+                )
+            upstream_sock = self._connect_pinned(resolved_ips, port)
+        except WebFetchError as exc:
+            if exc.status_code in (400, 403, 413):
+                self._record_block(exc.status_code, exc.message)
+            self._send_error(client_sock, exc.status_code, exc.message)
+            return
+
+        if upstream_sock is None:
+            self._send_error(client_sock, 502, "Failed to connect upstream.")
+            return
+
+        try:
+            host_header = _format_host_header(scheme, hostname, port)
+            fwd_lines = [f"{method} {path_and_query} {version}"]
+            has_host = False
+            for k, v in headers:
+                kl = k.lower()
+                if kl in ("proxy-authorization", "proxy-connection", "connection"):
+                    continue
+                if kl == "host":
+                    has_host = True
+                    fwd_lines.append(f"Host: {host_header}")
+                else:
+                    fwd_lines.append(f"{k}: {v}")
+            if not has_host:
+                fwd_lines.append(f"Host: {host_header}")
+            fwd_lines.append("Connection: close")
+            fwd_payload = ("\r\n".join(fwd_lines) + "\r\n\r\n").encode(
+                "iso-8859-1", errors="replace"
+            ) + trailing
+            if not self._consume_bytes(len(fwd_payload)):
+                self._record_block(
+                    413,
+                    f"Browser session exceeded total transfer limit ({self._max_total_bytes} bytes).",
+                )
+                self._send_error(client_sock, 413, "Transfer limit exceeded.")
+                return
+            upstream_sock.settimeout(max(0.1, self._remaining_timeout()))
+            upstream_sock.sendall(fwd_payload)
+            self._relay_bidirectional(client_sock, upstream_sock)
+        finally:
+            self._unregister_sock(upstream_sock)
+
+
+def fetch_with_playwright(
+    url: str,
+    *,
+    max_chars: int = DEFAULT_MAX_CHARS,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    timeout: float = DEFAULT_BROWSER_TIMEOUT_S,
+    resolver=socket.getaddrinfo,
+    playwright_bin: str | None = None,
+    proxy_connect_fn=None,
+) -> WebFetchResult:
+    """Render a public HTTP/HTTPS URL via headless Chromium routed through _SSRFGuardProxy."""
+    clamped_chars = max(500, min(32_000, int(max_chars)))
+    clean_url = url.strip()
+    initial_scheme, _host, _port, _pq, _ips = validate_url_and_resolve_all(
+        clean_url, resolver=resolver
+    )
+
+    helper_bin = playwright_bin or find_playwright_fetch_binary()
+    if not helper_bin:
+        raise WebFetchError(
+            "Headless browser backend ('rkllm-playwright-fetch') is not available on this server.",
+            status_code=503,
+        )
+
+    eff_timeout = max(2.0, float(timeout))
+    deadline = time.monotonic() + eff_timeout
+    acquired = _BROWSER_FETCH_SEMAPHORE.acquire(timeout=eff_timeout)
+    if not acquired:
+        raise WebFetchError(
+            "Timed out waiting for headless browser slot.", status_code=504
+        )
+
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.5:
+            raise WebFetchError(f"Timed out fetching '{clean_url}'.", status_code=504)
+
+        max_total_bytes = max(DEFAULT_BROWSER_MAX_TOTAL_BYTES, int(max_bytes) * 4)
+        with (
+            _SSRFGuardProxy(
+                resolver=resolver,
+                deadline=deadline,
+                max_total_bytes=max_total_bytes,
+                block_plain_http=(initial_scheme == "https"),
+                connect_fn=proxy_connect_fn,
+            ) as proxy,
+            tempfile.TemporaryDirectory(prefix="rkllm-pw-") as work_dir,
+        ):
+            extra_env: dict[str, str] = {
+                "HOME": work_dir,
+                "XDG_CONFIG_HOME": os.path.join(work_dir, "config"),
+                "XDG_CACHE_HOME": os.path.join(work_dir, "cache"),
+                "TMPDIR": work_dir,
+            }
+            for passthrough_key in (
+                "RKLLM_PLAYWRIGHT_CORE_PATH",
+                "PLAYWRIGHT_BROWSERS_PATH",
+                "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD",
+                "RKLLM_CHROMIUM_NO_SANDBOX",
+            ):
+                val = os.environ.get(passthrough_key)
+                if val is not None:
+                    extra_env[passthrough_key] = val
+
+            req_payload = {
+                "url": clean_url,
+                "proxy_server": proxy.server_url,
+                "proxy_username": proxy.username,
+                "proxy_password": proxy.password,
+                "timeout_ms": int(max(2000.0, remaining * 1000.0)),
+                "max_html_bytes": max(65_536, min(3_000_000, int(max_bytes) * 2)),
+                "user_agent": BROWSER_USER_AGENT,
+                "block_resource_types": ["image", "media", "font", "stylesheet"],
+            }
+            try:
+                proc = run_isolated_subprocess(
+                    [helper_bin],
+                    input_bytes=json.dumps(req_payload).encode("utf-8"),
+                    timeout=remaining + 2.0,
+                    env=extra_env,
+                    cwd=work_dir,
+                    isolation_mode="tini",
+                    use_tini=True,
+                    max_fsize_bytes=64 * 1024 * 1024,
+                    max_nofile=4096,
+                    memory_limit_bytes=None,
+                    max_stdout_bytes=6 * 1024 * 1024,
+                )
+            except FileConvertError as exc:
+                raise WebFetchError(exc.message, status_code=exc.status_code) from exc
+
+            blocked = proxy.blocked_errors
+            if proc.timed_out:
+                if blocked:
+                    code, msg = blocked[0]
+                    raise WebFetchError(msg, status_code=code)
+                raise WebFetchError(
+                    f"Timed out rendering '{clean_url}' in headless browser.",
+                    status_code=504,
+                )
+
+            raw_out = proc.stdout.decode("utf-8", errors="replace").strip()
+            parsed: dict | None = None
+            if raw_out:
+                for line in reversed(raw_out.splitlines()):
+                    line = line.strip()
+                    if line.startswith("{") and line.endswith("}"):
+                        try:
+                            parsed = json.loads(line)
+                            break
+                        except json.JSONDecodeError:
+                            continue
+
+            if not parsed or not parsed.get("ok"):
+                if blocked:
+                    for code, msg in blocked:
+                        if code == 403:
+                            raise WebFetchError(msg, status_code=403)
+                    code, msg = blocked[0]
+                    raise WebFetchError(msg, status_code=code)
+                if parsed and parsed.get("error"):
+                    err_code = int(parsed.get("status_code") or 502)
+                    raise WebFetchError(str(parsed["error"]), status_code=err_code)
+                stderr_snip = proc.stderr.decode("utf-8", errors="replace").strip()[
+                    :400
+                ]
+                raise WebFetchError(
+                    f"Headless browser fetch failed (exit {proc.returncode}): {stderr_snip or 'unknown error'}",
+                    status_code=502,
+                )
+
+            final_url = str(parsed.get("final_url") or clean_url).strip()
+            final_scheme, _fhost, _fport, _fpq, _fips = validate_url_and_resolve_all(
+                final_url, resolver=resolver
+            )
+            if initial_scheme == "https" and final_scheme == "http":
+                raise WebFetchError(
+                    "Blocked insecure HTTPS-to-HTTP redirect downgrade.",
+                    status_code=403,
+                )
+
+            content_type = str(parsed.get("content_type") or "text/html")
+            mime = content_type.split(";", 1)[0].strip().lower()
+            if mime not in ALLOWED_CONTENT_TYPES:
+                raise WebFetchError(
+                    f"Unsupported content type '{mime}'.",
+                    status_code=415,
+                )
+
+            title = str(parsed.get("title") or "").strip()
+            html_str = str(parsed.get("html") or "")
+            inner_text = str(parsed.get("inner_text") or "").strip()
+
+            if mime in ("text/html", "application/xhtml+xml"):
+                parsed_title = ""
+                parsed_md = ""
+                if html_str:
+                    parser = _ReadableHTMLParser()
+                    parser.feed(html_str)
+                    parser.close()
+                    parsed_title = parser.title
+                    parsed_md = parser.markdown
+                title = title or parsed_title
+                text = parsed_md if parsed_md else inner_text
+            else:
+                text = inner_text
+
+            truncated = len(text) > clamped_chars
+            if truncated:
+                text = text[:clamped_chars]
+            return WebFetchResult(
+                url=url,
+                final_url=final_url,
+                status=int(parsed.get("status") or 200),
+                content_type=mime,
+                title=title,
+                content=text,
+                truncated=truncated,
+                rendered_with="browser",
+            )
+    finally:
+        _BROWSER_FETCH_SEMAPHORE.release()
+
+
 def safe_web_fetch(
     url: str,
     *,
@@ -670,11 +1364,39 @@ def safe_web_fetch(
     max_bytes: int = DEFAULT_MAX_BYTES,
     timeout: float = DEFAULT_TIMEOUT_S,
     max_redirects: int = DEFAULT_MAX_REDIRECTS,
+    mode: str = "auto",
     resolver=socket.getaddrinfo,
     connection_factory=None,
+    browser_fetcher=None,
 ) -> WebFetchResult:
-    """Fetch a public HTTP/HTTPS URL with strict SSRF, DNS-pinning, and size guardrails."""
+    """Fetch a public HTTP/HTTPS URL with strict SSRF, DNS-pinning, and size guardrails.
+
+    Modes:
+      - 'http': fast DNS-pinned stdlib HTTP(S) client only.
+      - 'browser': headless Chromium via Playwright routed through _SSRFGuardProxy.
+      - 'auto': fast HTTP(S) first; escalates to headless Chromium only when an HTML
+        response looks like an unrendered JS/SPA shell and the browser helper is available.
+    """
+    eff_mode = normalize_web_fetch_backend(mode)
     clamped_chars = max(500, min(32_000, int(max_chars)))
+
+    if eff_mode == "browser":
+        if browser_fetcher is not None:
+            return browser_fetcher(
+                url,
+                max_chars=clamped_chars,
+                max_bytes=max_bytes,
+                timeout=max(timeout, DEFAULT_BROWSER_TIMEOUT_S),
+                resolver=resolver,
+            )
+        return fetch_with_playwright(
+            url,
+            max_chars=clamped_chars,
+            max_bytes=max_bytes,
+            timeout=max(timeout, DEFAULT_BROWSER_TIMEOUT_S),
+            resolver=resolver,
+        )
+
     final_url, status, content_type, body = fetch_public_bytes(
         url,
         allowed_content_types=ALLOWED_CONTENT_TYPES,
@@ -685,7 +1407,63 @@ def safe_web_fetch(
         connection_factory=connection_factory,
     )
     mime = content_type.split(";", 1)[0].strip().lower()
-    title, text = extract_readable_text(body, content_type)
+    raw_text = _decode_body_text(body, content_type)
+    if mime in ("text/html", "application/xhtml+xml"):
+        parser = _ReadableHTMLParser()
+        parser.feed(raw_text)
+        parser.close()
+        title, text = parser.title, parser.markdown
+    else:
+        title, text = "", raw_text.strip()
+
+    if (
+        eff_mode == "auto"
+        and mime in ("text/html", "application/xhtml+xml")
+        and _needs_browser_render(raw_text, text)
+    ):
+        can_use_browser = browser_fetcher is not None or (
+            connection_factory is None and find_playwright_fetch_binary() is not None
+        )
+        if can_use_browser:
+            try:
+                if browser_fetcher is not None:
+                    browser_res = browser_fetcher(
+                        final_url,
+                        max_chars=clamped_chars,
+                        max_bytes=max_bytes,
+                        timeout=max(timeout, DEFAULT_BROWSER_TIMEOUT_S),
+                        resolver=resolver,
+                    )
+                else:
+                    browser_res = fetch_with_playwright(
+                        final_url,
+                        max_chars=clamped_chars,
+                        max_bytes=max_bytes,
+                        timeout=max(timeout, DEFAULT_BROWSER_TIMEOUT_S),
+                        resolver=resolver,
+                    )
+                if len(browser_res.content.strip()) > len(text.strip()):
+                    return WebFetchResult(
+                        url=url,
+                        final_url=browser_res.final_url,
+                        status=browser_res.status,
+                        content_type=browser_res.content_type,
+                        title=browser_res.title or title,
+                        content=browser_res.content,
+                        truncated=browser_res.truncated,
+                        rendered_with=browser_res.rendered_with or "browser",
+                    )
+            except WebFetchError as exc:
+                if exc.status_code == 403:
+                    raise
+                if not text.strip():
+                    raise
+                logger.warning(
+                    "Browser fallback failed for %s (%s); returning static HTTP extraction.",
+                    final_url,
+                    exc.message,
+                )
+
     truncated = len(text) > clamped_chars
     if truncated:
         text = text[:clamped_chars]
@@ -697,4 +1475,5 @@ def safe_web_fetch(
         title=title,
         content=text,
         truncated=truncated,
+        rendered_with="http",
     )
