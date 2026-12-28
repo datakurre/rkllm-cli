@@ -202,8 +202,8 @@
     }
 
     .drawer-toggles {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
+      display: flex;
+      align-items: center;
       gap: 6px;
       padding: 10px 12px;
       border-bottom: 1px solid var(--border);
@@ -211,12 +211,15 @@
     }
 
     .toggle-chip {
+      flex: 1 1 0;
+      min-width: 0;
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      gap: 6px;
+      gap: 5px;
       height: 34px;
-      padding: 0 10px;
+      padding: 0 8px;
+      white-space: nowrap;
       border-radius: 9px;
       border: 1px solid var(--border);
       background: var(--bg-card);

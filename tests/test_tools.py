@@ -1202,6 +1202,116 @@ def test_server_multimodal_chat_completion_and_domain_id():
         "<|image|>",
     )
 
+    # 3. Multi-model server:
+    #    - Turn 1 with image while a non-vision model is active automatically switches
+    #      to the first interactive vision-enabled model.
+    #    - Turn 2 text-only follow-up targeting a non-vision model strips already-processed
+    #      historical images and continues seamlessly on the non-vision model.
+    from rkllm.config import ModelProfile
+
+    fake_llm_sw = MockStreamingRKLLMLib(
+        responses=[
+            [b"Auto-switched vision reply."],
+            [b"Continued on text-only model."],
+        ]
+    )
+    fake_rknn_sw = MockRKNNLib(width=32, height=32, tokens=4, channels=2, n_outputs=1)
+    profiles = {
+        "text-only": ModelProfile(
+            model_name="text-only",
+            model_path="/models/text-only.rkllm",
+            interactive=True,
+        ),
+        "batch-vl": ModelProfile(
+            model_name="batch-vl",
+            model_path="/models/batch-vl.rkllm",
+            vision_model_path="/models/batch_vl.rknn",
+            interactive=False,
+        ),
+        "chat-vl": ModelProfile(
+            model_name="chat-vl",
+            model_path="/models/chat-vl.rkllm",
+            vision_model_path="/models/chat_vl.rknn",
+            interactive=True,
+        ),
+    }
+    cfg_sw = ServerConfig(
+        model_path="/models/text-only.rkllm",
+        model_name="text-only",
+        models=profiles,
+    )
+    eng_sw = RKLLMServerEngine(cfg_sw, rkllm_lib=fake_llm_sw, rknn_lib=fake_rknn_sw)
+    app_sw = create_app(eng_sw)
+
+    async def switch_scenario(_unused):
+        assert eng_sw.active_model_name == "text-only"
+        assert eng_sw.has_vision is False
+
+        # Turn 1: prompt with image routes to first interactive vision model ("chat-vl")
+        s_sw, _, b_sw = await asgi_request(
+            app_sw,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "text-only",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": data_url}},
+                            {"type": "text", "text": "Describe this."},
+                        ],
+                    }
+                ],
+            },
+        )
+        assert s_sw == 200
+        payload = json.loads(b_sw)
+        assert payload["model"] == "chat-vl"
+        assert (
+            payload["choices"][0]["message"]["content"] == "Auto-switched vision reply."
+        )
+        assert eng_sw.active_model_name == "chat-vl"
+        assert eng_sw.has_vision is True
+
+        # Turn 2: once image is processed, chat can continue on "text-only" model
+        s_cont, _, b_cont = await asgi_request(
+            app_sw,
+            "POST",
+            "/v1/chat/completions",
+            json_body={
+                "model": "text-only",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": data_url}},
+                            {"type": "text", "text": "Describe this."},
+                        ],
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "Auto-switched vision reply.",
+                    },
+                    {
+                        "role": "user",
+                        "content": "Summarize that in one sentence.",
+                    },
+                ],
+            },
+        )
+        assert s_cont == 200
+        payload_cont = json.loads(b_cont)
+        assert payload_cont["model"] == "text-only"
+        assert (
+            payload_cont["choices"][0]["message"]["content"]
+            == "Continued on text-only model."
+        )
+        assert eng_sw.active_model_name == "text-only"
+        assert eng_sw.has_vision is False
+
+    run_with_engine(eng_sw, switch_scenario)
+
 
 # --- Phase 0 & 1: Offline mode, read-only Pyodide cache, prefetch, models-dir ---
 

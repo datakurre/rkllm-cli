@@ -796,6 +796,36 @@ class RKLLMServerEngine:
     def has_vision(self) -> bool:
         return self.vision_encoder is not None or bool(self.config.vision_model_path)
 
+    def _profile_has_vision(self, model_id: str) -> bool:
+        prof = self.model_profiles.get(model_id)
+        if prof is None:
+            return False
+        if prof.vision_model_path:
+            return True
+        return (
+            model_id == self.active_model_name
+            and self._external_vision
+            and self.vision_encoder is not None
+        )
+
+    def resolve_vision_model(
+        self,
+        preferred: str | None = None,
+        *,
+        prefer_interactive: bool = True,
+    ) -> str | None:
+        """Return a configured model ID with vision enabled, preferring `preferred`."""
+        if preferred and self._profile_has_vision(preferred):
+            return preferred
+        if prefer_interactive:
+            for mid, prof in self.model_profiles.items():
+                if prof.interactive and self._profile_has_vision(mid):
+                    return mid
+        for mid in self.model_profiles:
+            if self._profile_has_vision(mid):
+                return mid
+        return None
+
     @property
     def has_audio(self) -> bool:
         return self.audio_encoder is not None or bool(self.config.audio_model_path)
@@ -1071,6 +1101,17 @@ class RKLLMServerEngine:
         """Run a single non-streaming chat turn under the FIFO NPU slot with full cancellation safety."""
         if model_name not in self.model_profiles:
             raise RuntimeError(f"Unknown model '{model_name}'.")
+        if raw_images and not self._profile_has_vision(model_name):
+            vision_model = self.resolve_vision_model(
+                model_name, prefer_interactive=False
+            )
+            if vision_model is not None:
+                logger.info(
+                    "Auto-switching batch image turn from non-vision model '%s' to vision model '%s'",
+                    model_name,
+                    vision_model,
+                )
+                model_name = vision_model
         async with self.acquire_slot(kind=slot_kind, model=model_name, is_async=True):
             await self._ensure_active_model_locked(model_name)
             prepared = prepare_chat_prompt(
@@ -4737,32 +4778,71 @@ def create_app(
         # Pre-validate images before acquiring the NPU lock or starting SSE stream
         from rkllm.chat import extract_message_parts
 
+        last_user_idx: int | None = None
+        for idx, m in enumerate(raw_messages):
+            if m.get("role") == "user":
+                last_user_idx = idx
+
+        latest_user_images: list[str] = []
+        historical_image_indices: list[int] = []
         req_images: list[str] = []
-        for m in raw_messages:
+        for idx, m in enumerate(raw_messages):
             if m.get("role") == "user":
                 _, imgs = extract_message_parts(m.get("content"))
                 if imgs:
                     req_images.extend(imgs)
+                    if idx == last_user_idx:
+                        latest_user_images.extend(imgs)
+                    else:
+                        historical_image_indices.append(idx)
 
         raw_images: list[bytes] = []
         if req_images:
-            target_has_vision = bool(target_profile.vision_model_path) or (
-                engine._external_vision and engine.vision_encoder is not None
-            )
+            target_has_vision = engine._profile_has_vision(target_model)
             if not target_has_vision:
-                return _openai_error(
-                    400,
-                    "Multimodal image input requires starting the server with --vision-model <path.rknn>.",
-                )
-            if len(req_images) > DEFAULT_MAX_IMAGES_PER_REQUEST:
-                return _openai_error(
-                    400,
-                    f"Too many images ({len(req_images)}); maximum is {DEFAULT_MAX_IMAGES_PER_REQUEST} per request.",
-                )
-            try:
-                raw_images = [decode_data_image_url(u) for u in req_images]
-            except VisionError as exc:
-                return _openai_error(exc.status_code, exc.message)
+                if latest_user_images:
+                    vision_fallback = engine.resolve_vision_model(
+                        prefer_interactive=True
+                    )
+                    if vision_fallback is not None:
+                        logger.info(
+                            "Auto-switching chat request with image(s) from non-vision model '%s' to vision model '%s'",
+                            target_model,
+                            vision_fallback,
+                        )
+                        target_model = vision_fallback
+                        target_profile = engine.model_profiles[target_model]
+                        target_has_vision = True
+                elif historical_image_indices:
+                    # Earlier image turns were already processed; strip raw image parts
+                    # so the conversation can continue on the selected non-vision model.
+                    for h_idx in historical_image_indices:
+                        txt, _ = extract_message_parts(
+                            raw_messages[h_idx].get("content")
+                        )
+                        cleaned_txt = txt.replace("<image>", "").strip()
+                        raw_messages[h_idx]["content"] = (
+                            f"[Attached image]\n{cleaned_txt}"
+                            if cleaned_txt
+                            else "[Attached image]"
+                        )
+                    req_images = []
+
+            if req_images:
+                if not target_has_vision:
+                    return _openai_error(
+                        400,
+                        "Multimodal image input requires starting the server with --vision-model <path.rknn>.",
+                    )
+                if len(req_images) > DEFAULT_MAX_IMAGES_PER_REQUEST:
+                    return _openai_error(
+                        400,
+                        f"Too many images ({len(req_images)}); maximum is {DEFAULT_MAX_IMAGES_PER_REQUEST} per request.",
+                    )
+                try:
+                    raw_images = [decode_data_image_url(u) for u in req_images]
+                except VisionError as exc:
+                    return _openai_error(exc.status_code, exc.message)
 
         max_new_tokens = (
             req.max_completion_tokens

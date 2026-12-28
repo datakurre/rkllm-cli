@@ -634,7 +634,7 @@ defaultSettings =
     , enableJsSandbox = False
     , enablePySandbox = True
     , confirmWebFetch = False
-    , webFetchMode = "auto"
+    , webFetchMode = "browser"
     , autoTrimContext = True
     , theme = "auto"
     , language = "auto"
@@ -1146,7 +1146,7 @@ update msg model =
                     serverCaps model
 
                 visionBlocked =
-                    sc.requirement == RequireImage && not caps.vision && not (isBatchesEnabled model)
+                    sc.requirement == RequireImage && not caps.anyVision && not (isBatchesEnabled model)
             in
             if visionBlocked then
                 ( { model | errorBanner = Just t.shortcutNeedsVisionHint }, Cmd.none )
@@ -2060,13 +2060,16 @@ update msg model =
             case Decode.decodeValue (Decode.list attachedPhotoDecoder) rawVal of
                 Ok newPhotos ->
                     let
-                        visionReady =
+                        activeModel =
                             case model.health of
                                 HealthOk h ->
-                                    h.vision
+                                    h.model
 
                                 _ ->
-                                    False
+                                    ""
+
+                        maybeVisionModel =
+                            preferredVisionModel model
 
                         safePhotos =
                             List.filter (\p -> isSafeDataImageUrl p.dataUrl) newPhotos
@@ -2074,23 +2077,36 @@ update msg model =
                         merged =
                             List.take 4 (model.pendingPhotos ++ safePhotos)
                     in
-                    if not visionReady then
-                        ( { model
-                            | errorBanner = Just t.visionUnavailableError
-                          }
-                        , Cmd.none
-                        )
+                    case maybeVisionModel of
+                        Nothing ->
+                            ( { model
+                                | errorBanner = Just t.visionUnavailableError
+                              }
+                            , Cmd.none
+                            )
 
-                    else if List.isEmpty safePhotos then
-                        ( model, Cmd.none )
+                        Just visionModelId ->
+                            if List.isEmpty safePhotos then
+                                ( model, Cmd.none )
 
-                    else
-                        ( { model
-                            | pendingPhotos = merged
-                            , statusNotice = Just (t.attachedPhotosNotice (List.length merged))
-                          }
-                        , Cmd.none
-                        )
+                            else if visionModelId /= activeModel && not (isBusy model) && model.switchingModel == Nothing then
+                                ( { model
+                                    | pendingPhotos = merged
+                                    , switchingModel = Just visionModelId
+                                    , errorBanner = Nothing
+                                    , statusNotice = Just (t.loadingModelOnNpu visionModelId)
+                                  }
+                                , postSelectModel (effectiveApiKey model) visionModelId
+                                )
+
+                            else
+                                ( { model
+                                    | pendingPhotos = merged
+                                    , errorBanner = Nothing
+                                    , statusNotice = Just (t.attachedPhotosNotice (List.length merged))
+                                  }
+                                , Cmd.none
+                                )
 
                 Err _ ->
                     ( model, Cmd.none )
@@ -2147,12 +2163,7 @@ update msg model =
                 Ok res ->
                     let
                         visionReady =
-                            case model.health of
-                                HealthOk h ->
-                                    h.vision
-
-                                _ ->
-                                    False
+                            preferredVisionModel model /= Nothing
 
                         safePhotos =
                             if visionReady then
@@ -3507,6 +3518,7 @@ launchAssistantStream forceScroll placeholderId model =
             case model.health of
                 HealthOk h ->
                     { modelName = h.model
+                    , hasVision = h.vision
                     , useAsyncJobs = h.asyncJobs
                     , currentQDepth = h.queue.depth
                     , maybeMaxCtx = Just h.maxContextLen
@@ -3514,13 +3526,11 @@ launchAssistantStream forceScroll placeholderId model =
 
                 _ ->
                     { modelName = "rkllm"
+                    , hasVision = False
                     , useAsyncJobs = False
                     , currentQDepth = 0
                     , maybeMaxCtx = Nothing
                     }
-
-        modelName =
-            healthCtx.modelName
 
         useAsyncJobs =
             healthCtx.useAsyncJobs
@@ -3571,6 +3581,40 @@ launchAssistantStream forceScroll placeholderId model =
         activeMessages =
             packedResult.messages
 
+        latestUserMsg =
+            activeMessages
+                |> List.reverse
+                |> List.filter (\m -> m.role == UserRole)
+                |> List.head
+
+        latestUserHasImages =
+            case latestUserMsg of
+                Just m ->
+                    not (List.isEmpty (List.filter isSafeDataImageUrl m.images))
+
+                Nothing ->
+                    False
+
+        modelName =
+            if latestUserHasImages && not healthCtx.hasVision then
+                Maybe.withDefault healthCtx.modelName (preferredVisionModel model)
+
+            else
+                healthCtx.modelName
+
+        targetHasVision =
+            case model.health of
+                HealthOk h ->
+                    if modelName == h.model then
+                        h.vision
+
+                    else
+                        allModelCapabilities model
+                            |> List.any (\c -> c.id == modelName && c.vision)
+
+                _ ->
+                    False
+
         t =
             activeTranslations model
 
@@ -3597,6 +3641,7 @@ launchAssistantStream forceScroll placeholderId model =
                 , messages = activeMessages
                 , tools = enabledTools
                 , attachedFiles = model.attachedFiles
+                , includeImages = targetHasVision
                 }
     in
     if useAsyncJobs then
@@ -4571,6 +4616,17 @@ maxToolOutputChars model =
 
 dispatchToolCall : Model -> ToolCall -> Maybe String -> Cmd Msg
 dispatchToolCall model call modeOverride =
+    let
+        caps =
+            serverCaps model
+
+        effWebFetchMode =
+            if caps.webFetchBrowser then
+                Maybe.withDefault model.settings.webFetchMode modeOverride
+
+            else
+                "auto"
+    in
     executeTool
         (Encode.object
             [ ( "callId", Encode.string call.id )
@@ -4579,7 +4635,7 @@ dispatchToolCall model call modeOverride =
             , ( "apiKey", Encode.string model.settings.apiKey )
             , ( "maxOutputChars", Encode.int (maxToolOutputChars model) )
             , ( "availableTools", Encode.list Encode.string (buildEnabledToolNames model) )
-            , ( "webFetchMode", Encode.string (Maybe.withDefault model.settings.webFetchMode modeOverride) )
+            , ( "webFetchMode", Encode.string effWebFetchMode )
             , ( "promptLanguage", Encode.string model.settings.promptLanguage )
             , ( "files"
               , Encode.object
@@ -5298,6 +5354,7 @@ type alias ServerCaps =
     , pyodideCacheMode : String
     , docs : Bool
     , vision : Bool
+    , anyVision : Bool
     , asr : Bool
     }
 
@@ -5316,6 +5373,7 @@ serverCaps model =
             , pyodideCacheMode = h.pyodideCacheMode
             , docs = h.docs
             , vision = h.vision
+            , anyVision = preferredVisionModel model /= Nothing
             , asr = h.asr
             }
 
@@ -5330,6 +5388,7 @@ serverCaps model =
             , pyodideCacheMode = "disabled"
             , docs = False
             , vision = False
+            , anyVision = False
             , asr = False
             }
 
@@ -5482,14 +5541,7 @@ viewSidebar model =
                 ]
             ]
         , div [ Attr.class "drawer-toggles" ]
-            [ viewToggleChip
-                { label = t.thinking
-                , title = t.thinkingTooltip
-                , active = model.settings.enableThinking
-                , icon = Icons.sparkles 14
-                , msg = ToggleThinking
-                }
-            , if caps.webFetch || caps.webSearch then
+            [ if caps.webFetch || caps.webSearch then
                 let
                     webTip =
                         if caps.webSearch && caps.webFetchBrowser then
@@ -5525,6 +5577,13 @@ viewSidebar model =
 
               else
                 text ""
+            , viewToggleChip
+                { label = t.thinking
+                , title = t.thinkingTooltip
+                , active = model.settings.enableThinking
+                , icon = Icons.sparkles 14
+                , msg = ToggleThinking
+                }
             ]
         , div [ Attr.class "drawer-tabs", Attr.attribute "role" "tablist", Attr.attribute "aria-label" t.menuSections ]
             [ button
@@ -5984,9 +6043,9 @@ viewDrawerSettings model caps =
                                 , Attr.value model.settings.webFetchMode
                                 , Events.onInput UpdateWebFetchMode
                                 ]
-                                [ option [ Attr.value "auto" ] [ text t.webFetchModeAuto ]
+                                [ option [ Attr.value "browser" ] [ text t.webFetchModeBrowser ]
+                                , option [ Attr.value "auto" ] [ text t.webFetchModeAuto ]
                                 , option [ Attr.value "http" ] [ text t.webFetchModeHttp ]
-                                , option [ Attr.value "browser" ] [ text t.webFetchModeBrowser ]
                                 ]
                             ]
 
@@ -6926,7 +6985,7 @@ viewApprovalCard model t pending =
             if isSearch then
                 ""
 
-            else if not (List.isEmpty pending.actions) || pending.mode == "browser" || model.settings.webFetchMode == "browser" then
+            else if caps.webFetchBrowser && (not (List.isEmpty pending.actions) || pending.mode == "browser" || model.settings.webFetchMode == "browser") then
                 "browser"
 
             else if pending.mode == "http" || model.settings.webFetchMode == "http" then
@@ -7053,7 +7112,7 @@ viewEmptyState model =
 
                       else
                         text ""
-                    , if h.vision then
+                    , if h.vision || List.any .vision h.modelsInfo then
                         span [ Attr.class "chip" ] [ Icons.camera 12, text t.visionChip ]
 
                       else
@@ -7142,7 +7201,7 @@ viewShortcutCard : I18n.Translations -> ServerCaps -> Bool -> Bool -> Int -> Int
 viewShortcutCard t caps batchesEnabled editMode idx total sc =
     let
         visionMissing =
-            sc.requirement == RequireImage && not caps.vision && not batchesEnabled
+            sc.requirement == RequireImage && not caps.anyVision && not batchesEnabled
 
         reqBadge =
             case sc.requirement of
@@ -7857,7 +7916,7 @@ viewComposer model =
                         , Events.onClick PickFiles
                         ]
                         [ Icons.paperclip 18 ]
-                    , if caps.vision || isBatchesEnabled model then
+                    , if caps.anyVision || isBatchesEnabled model then
                         button
                             [ Attr.type_ "button"
                             , Attr.class "btn-icon composer-icon-btn"
@@ -10321,6 +10380,7 @@ encodeStreamRequest :
     , messages : List ChatMessage
     , tools : List Encode.Value
     , attachedFiles : List AttachedFile
+    , includeImages : Bool
     }
     -> Encode.Value
 encodeStreamRequest req =
@@ -10381,6 +10441,23 @@ encodeStreamRequest req =
                                 Encode.object
                                     [ ( "role", Encode.string "user" )
                                     , ( "content", Encode.string m.content )
+                                    ]
+
+                            else if not req.includeImages then
+                                let
+                                    trimmedContent =
+                                        String.trim m.content
+
+                                    fallbackText =
+                                        if String.isEmpty trimmedContent then
+                                            "[Attached image]"
+
+                                        else
+                                            "[Attached image]\n" ++ trimmedContent
+                                in
+                                Encode.object
+                                    [ ( "role", Encode.string "user" )
+                                    , ( "content", Encode.string fallbackText )
                                     ]
 
                             else
@@ -10618,6 +10695,38 @@ allModelCapabilities model =
             []
 
 
+preferredVisionModel : Model -> Maybe String
+preferredVisionModel model =
+    case model.health of
+        HealthOk h ->
+            if h.vision then
+                Just h.model
+
+            else
+                let
+                    caps =
+                        allModelCapabilities model
+
+                    interactiveVision =
+                        caps
+                            |> List.filter (\m -> m.interactive && m.vision)
+                            |> List.head
+                            |> Maybe.map .id
+                in
+                case interactiveVision of
+                    Just mid ->
+                        Just mid
+
+                    Nothing ->
+                        caps
+                            |> List.filter .vision
+                            |> List.head
+                            |> Maybe.map .id
+
+        _ ->
+            Nothing
+
+
 canUseChatForStaged : List StagedFile -> Model -> Bool
 canUseChatForStaged files model =
     let
@@ -10628,12 +10737,7 @@ canUseChatForStaged files model =
             files |> List.filter (\f -> f.category == "image") |> List.length
 
         visionReady =
-            case model.health of
-                HealthOk h ->
-                    h.vision
-
-                _ ->
-                    False
+            preferredVisionModel model /= Nothing
     in
     not hasIncompatible
         && imageCount <= 4
@@ -10709,7 +10813,9 @@ preferredModelForBatch preset model =
 
         needsVision =
             preset == "describe_images"
-                || (preset == "extract_table" && List.any (\f -> f.category == "image") model.stagedFiles)
+                || ((preset == "extract_table" || preset == "custom")
+                        && List.any (\f -> f.category == "image") model.stagedFiles
+                   )
     in
     if not (String.isEmpty explicit) then
         explicit
@@ -11941,7 +12047,7 @@ shortcutCapabilitySupported caps maybeCap =
             caps.docs
 
         Just "vision" ->
-            caps.vision
+            caps.anyVision
 
         Just "web_fetch" ->
             caps.webFetch
