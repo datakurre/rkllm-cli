@@ -192,6 +192,16 @@ class EncodedImage:
 
 
 @dataclass(frozen=True)
+class RKNNVisionModelSpec:
+    """Configuration for a single RKNN vision encoder in a multi-size pool."""
+
+    model_path: str
+    width: int | None = None
+    height: int | None = None
+    core_num: int = 3
+
+
+@dataclass(frozen=True)
 class MultiModalImageBatch:
     """One or more encoded images packaged for RKLLM_INPUT_MULTIMODAL."""
 
@@ -336,6 +346,103 @@ def preprocess_image_bytes(
         ) from exc
     except Exception as exc:
         raise VisionError(f"Failed to decode image: {exc}", status_code=400) from exc
+
+
+def get_image_dimensions(image_bytes: bytes) -> tuple[int, int]:
+    """Return EXIF-oriented (width, height) of an image without full pixel decode when possible."""
+    from PIL import Image
+
+    def _inspect_pil(raw_data: bytes) -> tuple[int, int]:
+        with Image.open(io.BytesIO(raw_data)) as img:
+            w, h = img.size
+            if w <= 0 or h <= 0:
+                raise VisionError("Invalid image dimensions.", status_code=400)
+            if (
+                w * h > DEFAULT_MAX_IMAGE_PIXELS
+                or max(w, h) > DEFAULT_MAX_IMAGE_DIMENSION
+            ):
+                raise VisionError(
+                    f"Image dimensions {w}x{h} exceed safety limits "
+                    f"(max {DEFAULT_MAX_IMAGE_PIXELS} pixels, max axis {DEFAULT_MAX_IMAGE_DIMENSION}).",
+                    status_code=413,
+                )
+            orientation = 1
+            try:
+                exif = img.getexif()
+                if exif:
+                    orientation = int(exif.get(274, 1) or 1)
+            except Exception:
+                orientation = 1
+            if orientation in (5, 6, 7, 8):
+                return (h, w)
+            return (w, h)
+
+    with _PIL_LIMIT_LOCK:
+        Image.MAX_IMAGE_PIXELS = DEFAULT_MAX_IMAGE_PIXELS
+    try:
+        try:
+            return _inspect_pil(image_bytes)
+        except Image.DecompressionBombError:
+            raise
+        except VisionError:
+            raise
+        except OSError as pil_exc:
+            try:
+                transcoded_png = convert_image_bytes_to_png(image_bytes, max_dim=2048)
+            except FileConvertError as conv_exc:
+                raise VisionError(
+                    f"Failed to decode image: {pil_exc} ({conv_exc.message})",
+                    status_code=conv_exc.status_code,
+                ) from conv_exc
+            return _inspect_pil(transcoded_png)
+    except VisionError:
+        raise
+    except Image.DecompressionBombError as exc:
+        raise VisionError(
+            f"Image exceeds pixel safety limit: {exc}", status_code=413
+        ) from exc
+    except Exception as exc:
+        raise VisionError(f"Failed to decode image: {exc}", status_code=400) from exc
+
+
+def select_best_fit_dimensions(
+    target_sizes: list[tuple[int, int]],
+    image_sizes: list[tuple[int, int]],
+) -> int:
+    """Select the best-fit encoder index from `target_sizes` for `image_sizes`.
+
+    If one or more encoders are >= `max(image_sizes)` on both axes, picks the
+    smallest one (minimizing wasted padding and tokens). Otherwise, picks the
+    largest encoder to minimize downscaling loss.
+    """
+    if not target_sizes:
+        raise ValueError("target_sizes must not be empty")
+    if len(target_sizes) == 1 or not image_sizes:
+        return 0
+    req_w = max(max(1, int(w)) for w, _ in image_sizes)
+    req_h = max(max(1, int(h)) for _, h in image_sizes)
+    fitting = [
+        idx
+        for idx, (mw, mh) in enumerate(target_sizes)
+        if mw >= req_w and mh >= req_h
+    ]
+    if fitting:
+        return min(
+            fitting,
+            key=lambda i: (
+                target_sizes[i][0] * target_sizes[i][1],
+                max(target_sizes[i][0], target_sizes[i][1]),
+                i,
+            ),
+        )
+    return max(
+        range(len(target_sizes)),
+        key=lambda i: (
+            min(target_sizes[i][0] / req_w, target_sizes[i][1] / req_h),
+            target_sizes[i][0] * target_sizes[i][1],
+            -i,
+        ),
+    )
 
 
 def _encoder_output_shape(attrs: list[RknnTensorAttr]) -> tuple[int, int]:
@@ -546,10 +653,31 @@ class RKNNImageEncoder:
             except Exception:
                 pass
 
+    @property
+    def is_loaded(self) -> bool:
+        with self._lock:
+            return self._ctx != 0
+
     def start(self) -> None:
         with self._lock:
             if self.keep_loaded:
                 self._init_ctx()
+
+    def unload_context(self) -> None:
+        """Release the RKNN NPU/RAM context while preserving discovered dimensions and embedding cache."""
+        with self._lock:
+            self._destroy_ctx()
+
+    def probe_dimensions(self) -> tuple[int, int]:
+        """Return (width, height), initializing the RKNN context briefly if needed."""
+        with self._lock:
+            if self.model_width > 0 and self.model_height > 0:
+                return (self.model_width, self.model_height)
+            self._init_ctx()
+            dims = (self.model_width, self.model_height)
+            if not self.keep_loaded:
+                self._destroy_ctx()
+            return dims
 
     def stop(self) -> None:
         with self._lock:
@@ -663,4 +791,187 @@ class RKNNImageEncoder:
             image_content=image_content,
             image_width=first.width,
             image_height=first.height,
+        )
+
+
+class RKNNVisionPool:
+    """Manages one or more RKNNImageEncoder instances with best-fit resolution selection.
+
+    Supports keeping multiple RKNN encoders loaded simultaneously during a vision
+    phase (with automatic LRU eviction if RKNN memory allocation fails) and
+    unloading all RKNN contexts together when returning to LLM inference.
+    """
+
+    def __init__(
+        self,
+        models: list[str | RKNNVisionModelSpec] | None = None,
+        *,
+        encoders: list[RKNNImageEncoder] | None = None,
+        core_num: int = 3,
+        keep_loaded: bool = True,
+        cache_size: int = 16,
+        rknn_lib: ctypes.CDLL | None = None,
+    ):
+        self.keep_loaded = keep_loaded
+        self._lock = threading.Lock()
+        self._loaded_order: list[int] = []
+        self._encoders: list[RKNNImageEncoder] = []
+
+        if encoders is not None:
+            self._encoders = list(encoders)
+        elif models:
+            for item in models:
+                spec = (
+                    item
+                    if isinstance(item, RKNNVisionModelSpec)
+                    else RKNNVisionModelSpec(model_path=str(item), core_num=core_num)
+                )
+                enc = RKNNImageEncoder(
+                    spec.model_path,
+                    core_num=spec.core_num or core_num,
+                    keep_loaded=keep_loaded,
+                    cache_size=cache_size,
+                    rknn_lib=rknn_lib,
+                )
+                if spec.width and spec.height:
+                    enc.model_width = int(spec.width)
+                    enc.model_height = int(spec.height)
+                self._encoders.append(enc)
+
+        if not self._encoders:
+            raise ValueError("RKNNVisionPool requires at least one vision model.")
+
+    @property
+    def encoders(self) -> list[RKNNImageEncoder]:
+        return list(self._encoders)
+
+    @property
+    def model_paths(self) -> list[str]:
+        return [enc.model_path for enc in self._encoders]
+
+    def _touch_loaded(self, idx: int) -> None:
+        if idx in self._loaded_order:
+            self._loaded_order.remove(idx)
+        if self._encoders[idx].is_loaded:
+            self._loaded_order.append(idx)
+
+    def _evict_lru_loaded(self, exclude_idx: int) -> bool:
+        for idx in list(self._loaded_order):
+            if idx == exclude_idx:
+                continue
+            enc = self._encoders[idx]
+            if enc.is_loaded:
+                enc.unload_context()
+                self._loaded_order.remove(idx)
+                return True
+        for idx, enc in enumerate(self._encoders):
+            if idx != exclude_idx and enc.is_loaded:
+                enc.unload_context()
+                if idx in self._loaded_order:
+                    self._loaded_order.remove(idx)
+                return True
+        return False
+
+    def _run_with_lru_eviction(self, idx: int, fn):
+        enc = self._encoders[idx]
+        while True:
+            try:
+                res = fn(enc)
+                self._touch_loaded(idx)
+                return res
+            except RuntimeError as exc:
+                if "rknn_init failed" in str(exc) and self._evict_lru_loaded(idx):
+                    continue
+                raise
+
+    def _ensure_dimensions_known(self) -> list[tuple[int, int]]:
+        dims: list[tuple[int, int]] = []
+        for idx, enc in enumerate(self._encoders):
+            if enc.model_width > 0 and enc.model_height > 0:
+                dims.append((enc.model_width, enc.model_height))
+            else:
+                dims.append(
+                    self._run_with_lru_eviction(idx, lambda e: e.probe_dimensions())
+                )
+        return dims
+
+    def start(self) -> None:
+        with self._lock:
+            if self.keep_loaded:
+                for idx, enc in enumerate(self._encoders):
+                    self._run_with_lru_eviction(idx, lambda e: e.start())
+
+    def unload_all(self) -> None:
+        """Unload all RKNN contexts while preserving discovered dimensions and embedding caches."""
+        with self._lock:
+            for enc in self._encoders:
+                enc.unload_context()
+            self._loaded_order.clear()
+
+    def stop(self) -> None:
+        with self._lock:
+            for enc in self._encoders:
+                enc.stop()
+            self._loaded_order.clear()
+
+    def encode_raw_images(
+        self,
+        raw_images: list[bytes],
+        *,
+        image_start: str,
+        image_end: str,
+        image_content: str,
+        max_images: int = DEFAULT_MAX_IMAGES_PER_REQUEST,
+    ) -> MultiModalImageBatch:
+        if not raw_images:
+            raise VisionError("No images provided.", status_code=400)
+        if len(raw_images) > max_images:
+            raise VisionError(
+                f"Too many images ({len(raw_images)}); maximum is {max_images} per request.",
+                status_code=400,
+            )
+        with self._lock:
+            if len(self._encoders) == 1:
+                chosen_idx = 0
+            else:
+                image_sizes = [get_image_dimensions(raw) for raw in raw_images]
+                target_sizes = self._ensure_dimensions_known()
+                chosen_idx = select_best_fit_dimensions(target_sizes, image_sizes)
+
+            encoded_list = [
+                self._run_with_lru_eviction(
+                    chosen_idx, lambda e, data=raw: e.encode_image_bytes(data)
+                )
+                for raw in raw_images
+            ]
+
+        first = encoded_list[0]
+        combined = b"".join(e.embed_bytes for e in encoded_list)
+        return MultiModalImageBatch(
+            embed_bytes=combined,
+            n_image_tokens=first.n_image_tokens,
+            n_image=len(encoded_list),
+            image_start=image_start,
+            image_end=image_end,
+            image_content=image_content,
+            image_width=first.width,
+            image_height=first.height,
+        )
+
+    def encode_data_urls(
+        self,
+        image_urls: list[str],
+        *,
+        image_start: str,
+        image_end: str,
+        image_content: str,
+        max_images: int = DEFAULT_MAX_IMAGES_PER_REQUEST,
+    ) -> MultiModalImageBatch:
+        raw_images = [decode_data_image_url(u) for u in image_urls]
+        return self.encode_raw_images(
+            raw_images,
+            image_start=image_start,
+            image_end=image_end,
+            image_content=image_content,
+            max_images=max_images,
         )

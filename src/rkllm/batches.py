@@ -1088,6 +1088,38 @@ class BatchQueueManager:
                 )
             return in_path, meta
 
+    def list_queued_items(
+        self, *, batch_id: str | None = None
+    ) -> list[tuple[str, str, str, dict[str, Any]]]:
+        """Return (batch_id, item_id, preset, meta) for queued items in FIFO claim order."""
+        with self._lock:
+            if not self.batches_dir.is_dir():
+                return []
+            candidates: list[tuple[float, str, dict[str, Any]]] = []
+            for entry in self.batches_dir.iterdir():
+                if not entry.is_dir() or not _SAFE_BATCH_ID_RE.fullmatch(entry.name):
+                    continue
+                if batch_id is not None and entry.name != batch_id:
+                    continue
+                manifest = _read_json(self._manifest_path(entry.name))
+                if manifest is None:
+                    continue
+                if manifest.get("status") in ("queued", "running"):
+                    candidates.append(
+                        (float(manifest.get("created_at") or 0.0), entry.name, manifest)
+                    )
+            candidates.sort(
+                key=lambda t: (0 if t[2].get("status") == "running" else 1, t[0])
+            )
+            out: list[tuple[str, str, str, dict[str, Any]]] = []
+            for _created, bid, manifest in candidates:
+                preset = str(manifest.get("preset") or "custom")
+                items = self._load_all_items_locked(bid, include_results=False)
+                for meta in items:
+                    if meta.get("status") == "queued":
+                        out.append((bid, str(meta["item_id"]), preset, dict(meta)))
+            return out
+
     def claim_next_work(self) -> BatchWorkUnit | None:
         """Atomically claim the next queued item (or pending reduce step) FIFO."""
         with self._lock:

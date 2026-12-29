@@ -1,0 +1,5 @@
+[network]
+allow = [
+  "mind2.emerald-buri.ts.net:443",
+  "100.64.0.0/10:443",
+]

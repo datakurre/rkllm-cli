@@ -92,6 +92,8 @@ from rkllm.vision import default_image_tags
 from rkllm.vision import DEFAULT_MAX_IMAGES_PER_REQUEST
 from rkllm.vision import MultiModalImageBatch
 from rkllm.vision import RKNNImageEncoder
+from rkllm.vision import RKNNVisionModelSpec
+from rkllm.vision import RKNNVisionPool
 from rkllm.vision import VisionError
 from rkllm.web_fetch import DEFAULT_MAX_CHARS
 from rkllm.web_fetch import DEFAULT_SEARCH_MAX_RESULTS
@@ -161,8 +163,13 @@ class ServerConfig:
     prompt_cache_max_mb: int = 1024
     prompt_cache_min_chars: int = DEFAULT_PROMPT_CACHE_MIN_CHARS
     vision_model_path: str | None = None
+    vision_model_paths: list[str] = field(default_factory=list)
+    vision_model_specs: list[RKNNVisionModelSpec] = field(default_factory=list)
+    vision_mode: str = "auto"
     vision_core_num: int = 3
     vision_keep_loaded: bool = True
+    vision_separated: bool = False
+    vision_batch_max_mb: int = 256
     audio_model_path: str | None = None
     audio_core_num: int = 3
     audio_keep_loaded: bool = True
@@ -253,6 +260,9 @@ class _QueueWaiter:
     event: asyncio.Event
     granted: bool = False
     cancelled: bool = False
+    raw_images: list[bytes] | None = None
+    encoded_batch: MultiModalImageBatch | None = None
+    vision_error: Exception | None = None
 
 
 class _ClientDisconnectedWhileQueued(Exception):
@@ -554,8 +564,16 @@ def _profile_from_server_config(config: ServerConfig) -> ModelProfile:
         lora_model_path=config.lora_model_path,
         prompt_cache_path=config.prompt_cache_path,
         vision_model_path=config.vision_model_path,
+        vision_model_paths=(
+            list(config.vision_model_paths)
+            if config.vision_model_paths
+            else ([config.vision_model_path] if config.vision_model_path else [])
+        ),
+        vision_model_specs=list(config.vision_model_specs),
+        vision_mode=config.vision_mode,
         vision_core_num=config.vision_core_num,
         vision_keep_loaded=config.vision_keep_loaded,
+        vision_separated=config.vision_separated,
         audio_model_path=config.audio_model_path,
         audio_core_num=config.audio_core_num,
         audio_keep_loaded=config.audio_keep_loaded,
@@ -602,6 +620,15 @@ class RKLLMServerEngine:
         self._external_hf_tokenizer = hf_tokenizer is not None
         self.model: RKLLM | None = model
         self.vision_encoder: RKNNImageEncoder | None = vision_encoder
+        self.vision_pool: RKNNVisionPool | None = (
+            RKNNVisionPool(encoders=[vision_encoder])
+            if vision_encoder is not None
+            else None
+        )
+        self._preencoded_batch_images: dict[
+            tuple[str, str], MultiModalImageBatch
+        ] = {}
+        self._preencoded_batch_errors: dict[tuple[str, str], Exception] = {}
         self.audio_encoder: RKNNAudioEncoder | None = audio_encoder
         self.external_asr: ExternalCommandASRBackend | None = asr_backend
         if self.external_asr is None and config.asr_command:
@@ -737,8 +764,12 @@ class RKLLMServerEngine:
         self.config.lora_model_path = profile.lora_model_path
         self.config.prompt_cache_path = profile.prompt_cache_path
         self.config.vision_model_path = profile.vision_model_path
+        self.config.vision_model_paths = list(profile.vision_model_paths)
+        self.config.vision_model_specs = list(profile.vision_model_specs)
+        self.config.vision_mode = profile.vision_mode
         self.config.vision_core_num = profile.vision_core_num
         self.config.vision_keep_loaded = profile.vision_keep_loaded
+        self.config.vision_separated = profile.vision_separated
         self.config.audio_model_path = profile.audio_model_path
         self.config.audio_core_num = profile.audio_core_num
         self.config.audio_keep_loaded = profile.audio_keep_loaded
@@ -792,15 +823,39 @@ class RKLLMServerEngine:
             else def_a_content
         )
 
+    def _vision_mode_for_profile(self, profile: ModelProfile | None) -> str:
+        if profile is None:
+            return "coexist"
+        mode = (profile.vision_mode or "auto").strip().lower()
+        if mode in ("exclusive", "separate", "offload"):
+            return "exclusive"
+        if mode == "coexist":
+            return "coexist"
+        if profile.vision_separated or len(profile.vision_model_paths) > 1:
+            return "exclusive"
+        return "coexist"
+
+    @property
+    def is_exclusive_vision(self) -> bool:
+        prof = self.model_profiles.get(self.active_model_name)
+        return self._profile_has_vision(self.active_model_name) and (
+            self._vision_mode_for_profile(prof) == "exclusive"
+        )
+
     @property
     def has_vision(self) -> bool:
-        return self.vision_encoder is not None or bool(self.config.vision_model_path)
+        return (
+            self.vision_pool is not None
+            or self.vision_encoder is not None
+            or bool(self.config.vision_model_path)
+            or bool(self.config.vision_model_paths)
+        )
 
     def _profile_has_vision(self, model_id: str) -> bool:
         prof = self.model_profiles.get(model_id)
         if prof is None:
             return False
-        if prof.vision_model_path:
+        if prof.vision_model_path or prof.vision_model_paths:
             return True
         return (
             model_id == self.active_model_name
@@ -911,18 +966,21 @@ class RKLLMServerEngine:
     def models_info(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for mid, prof in self.model_profiles.items():
-            has_vis = bool(prof.vision_model_path) or (
-                mid == self.active_model_name and self.vision_encoder is not None
-            )
+            has_vis = self._profile_has_vision(mid)
             has_aud = bool(prof.audio_model_path) or (
                 mid == self.active_model_name and self.audio_encoder is not None
             )
+            vis_count = len(prof.vision_model_paths) or (1 if has_vis else 0)
             out.append(
                 {
                     "id": mid,
                     "active": mid == self.active_model_name,
                     "interactive": bool(prof.interactive),
                     "vision": has_vis,
+                    "vision_mode": (
+                        self._vision_mode_for_profile(prof) if has_vis else None
+                    ),
+                    "vision_models_count": vis_count,
                     "audio": has_aud,
                     "asr": has_aud or is_qwen3_asr_model(mid),
                 }
@@ -1097,6 +1155,8 @@ class RKLLMServerEngine:
         multimodal_audio: MultimodalAudioPayload | None = None,
         temperature: float | None = None,
         slot_kind: str = "batch",
+        batch_id: str | None = None,
+        item_id: str | None = None,
     ) -> tuple[str, GenerationStats]:
         """Run a single non-streaming chat turn under the FIFO NPU slot with full cancellation safety."""
         if model_name not in self.model_profiles:
@@ -1112,8 +1172,20 @@ class RKLLMServerEngine:
                     vision_model,
                 )
                 model_name = vision_model
-        async with self.acquire_slot(kind=slot_kind, model=model_name, is_async=True):
+        async with self.acquire_slot(
+            kind=slot_kind,
+            model=model_name,
+            is_async=True,
+            raw_images=raw_images,
+        ):
             await self._ensure_active_model_locked(model_name)
+            preencoded_image: MultiModalImageBatch | None = None
+            if raw_images:
+                preencoded_image = await self._prepare_vision_batch_if_exclusive(
+                    raw_images,
+                    batch_id=batch_id,
+                    item_id=item_id,
+                )
             prepared = prepare_chat_prompt(
                 messages,
                 template=self.chat_template,
@@ -1148,6 +1220,7 @@ class RKLLMServerEngine:
                 system_prompt=prepared.system_prompt,
                 runtime_tools_json=prepared.runtime_tools_json,
                 raw_images=raw_images,
+                preencoded_image=preencoded_image,
                 multimodal_audio=multimodal_audio,
             )
             stats = GenerationStats()
@@ -1514,6 +1587,8 @@ class RKLLMServerEngine:
                 enable_thinking=enable_thinking,
                 max_tokens=max_tokens or 512,
                 raw_images=[raw_bytes],
+                batch_id=batch_id,
+                item_id=item_id,
             )
             title, desc, kws = parse_structured_response(text)
             parsed = {
@@ -1676,6 +1751,8 @@ class RKLLMServerEngine:
                     enable_thinking=enable_thinking,
                     max_tokens=max_tokens or 512,
                     raw_images=[raw_bytes],
+                    batch_id=batch_id,
+                    item_id=item_id,
                 )
             else:
                 doc_text = await asyncio.to_thread(
@@ -1836,6 +1913,8 @@ class RKLLMServerEngine:
                 enable_thinking=enable_thinking,
                 max_tokens=max_tokens or 1024,
                 raw_images=[raw_bytes],
+                batch_id=batch_id,
+                item_id=item_id,
             )
         else:
             doc_text = await asyncio.to_thread(
@@ -2011,7 +2090,13 @@ class RKLLMServerEngine:
 
     def _unload_active_sync(self) -> None:
         self._last_in_memory_prompt = None
-        if self.vision_encoder is not None and not self._external_vision:
+        self._preencoded_batch_images.clear()
+        self._preencoded_batch_errors.clear()
+        if self.vision_pool is not None and not self._external_vision:
+            self.vision_pool.stop()
+            self.vision_pool = None
+            self.vision_encoder = None
+        elif self.vision_encoder is not None and not self._external_vision:
             self.vision_encoder.stop()
             self.vision_encoder = None
         if self.audio_encoder is not None and not self._external_audio:
@@ -2022,6 +2107,57 @@ class RKLLMServerEngine:
             self.model = None
         if not self._external_hf_tokenizer:
             self.hf_tokenizer = None
+
+    def _init_rkllm_handle_sync(
+        self, profile: ModelProfile, *, will_have_rknn: bool
+    ) -> None:
+        if self.model is not None:
+            return
+        resolved_path = self._resolve_profile_model_path(profile)
+        effective_domain_id = (
+            profile.base_domain_id
+            if profile.base_domain_id is not None
+            else (1 if will_have_rknn else 0)
+        )
+        self.model = RKLLM(
+            resolved_path,
+            lora_model_path=profile.lora_model_path,
+            prompt_cache_path=profile.prompt_cache_path,
+            callback=None,
+            max_context_len=profile.max_context_len,
+            max_new_tokens=profile.max_new_tokens,
+            top_k=profile.top_k,
+            top_p=profile.top_p,
+            temperature=profile.temperature,
+            repeat_penalty=profile.repeat_penalty,
+            frequency_penalty=profile.frequency_penalty,
+            presence_penalty=profile.presence_penalty,
+            base_domain_id=effective_domain_id,
+            embed_flash=profile.embed_flash,
+            enabled_cpus_order=profile.enabled_cpus_order,
+            rkllm_lib=self._rkllm_lib,
+        )
+        if self.chat_template in ("chatml", "gemma4"):
+            # We render complete role-delimited prompts ourselves; disable
+            # RKLLM's built-in wrapper so multi-turn prompts are not wrapped twice.
+            self.model.set_chat_template("", "", "")
+
+    def _unload_llm_for_vision_sync(self) -> None:
+        self._last_in_memory_prompt = None
+        if self.model is not None and not self._external_model:
+            self.model.release()
+            self.model = None
+
+    def _restore_llm_after_vision_sync(self, profile: ModelProfile) -> None:
+        if self.vision_pool is not None and not self._external_vision:
+            self.vision_pool.unload_all()
+        elif self.vision_encoder is not None and not self._external_vision:
+            self.vision_encoder.unload_context()
+        if self.model is None:
+            will_have_rknn = (
+                self.audio_encoder is not None or bool(profile.audio_model_path)
+            )
+            self._init_rkllm_handle_sync(profile, will_have_rknn=will_have_rknn)
 
     def _load_profile_sync(self, profile: ModelProfile) -> None:
         self._apply_profile_metadata(profile)
@@ -2042,49 +2178,49 @@ class RKLLMServerEngine:
                 has_hf_tokenizer=True,
             )
 
+        exclusive_vision = self._vision_mode_for_profile(profile) == "exclusive"
+        vision_paths = (
+            list(profile.vision_model_paths)
+            if profile.vision_model_paths
+            else ([profile.vision_model_path] if profile.vision_model_path else [])
+        )
+
         if self.model is None:
-            resolved_path = self._resolve_profile_model_path(profile)
             # On RK3588/RK3576, running RKNN vision or audio encoders alongside RKLLM requires
             # base_domain_id=1 so RKNN and RKLLM do not share NPU domain 0.
+            # In exclusive vision mode, RKNN vision is never resident alongside RKLLM.
             will_have_rknn = (
-                self.vision_encoder is not None
-                or bool(profile.vision_model_path)
+                (not exclusive_vision and (self.vision_encoder is not None or bool(vision_paths)))
                 or self.audio_encoder is not None
                 or bool(profile.audio_model_path)
             )
-            effective_domain_id = (
-                profile.base_domain_id
-                if profile.base_domain_id is not None
-                else (1 if will_have_rknn else 0)
-            )
-            self.model = RKLLM(
-                resolved_path,
-                lora_model_path=profile.lora_model_path,
-                prompt_cache_path=profile.prompt_cache_path,
-                callback=None,
-                max_context_len=profile.max_context_len,
-                max_new_tokens=profile.max_new_tokens,
-                top_k=profile.top_k,
-                top_p=profile.top_p,
-                temperature=profile.temperature,
-                repeat_penalty=profile.repeat_penalty,
-                frequency_penalty=profile.frequency_penalty,
-                presence_penalty=profile.presence_penalty,
-                base_domain_id=effective_domain_id,
-                embed_flash=profile.embed_flash,
-                enabled_cpus_order=profile.enabled_cpus_order,
-                rkllm_lib=self._rkllm_lib,
-            )
+            self._init_rkllm_handle_sync(profile, will_have_rknn=will_have_rknn)
 
-        if self.vision_encoder is None and profile.vision_model_path:
-            self.vision_encoder = RKNNImageEncoder(
-                profile.vision_model_path,
+        if self.vision_pool is None and vision_paths and not self._external_vision:
+            specs = (
+                list(profile.vision_model_specs)
+                if profile.vision_model_specs
+                else [
+                    RKNNVisionModelSpec(
+                        model_path=p, core_num=profile.vision_core_num
+                    )
+                    for p in vision_paths
+                ]
+            )
+            self.vision_pool = RKNNVisionPool(
+                specs,
                 core_num=profile.vision_core_num,
                 keep_loaded=profile.vision_keep_loaded,
                 rknn_lib=self._rknn_lib,
             )
-        if self.vision_encoder is not None and not self._external_vision:
-            self.vision_encoder.start()
+            self.vision_encoder = self.vision_pool.encoders[0]
+
+        if (
+            self.vision_pool is not None
+            and not self._external_vision
+            and not exclusive_vision
+        ):
+            self.vision_pool.start()
 
         if self.audio_encoder is None and profile.audio_model_path:
             self.audio_encoder = RKNNAudioEncoder(
@@ -2099,11 +2235,6 @@ class RKLLMServerEngine:
             and profile.audio_keep_loaded
         ):
             self.audio_encoder.load()
-
-        if self.chat_template in ("chatml", "gemma4"):
-            # We render complete role-delimited prompts ourselves; disable
-            # RKLLM's built-in wrapper so multi-turn prompts are not wrapped twice.
-            self.model.set_chat_template("", "", "")
 
         self.active_model_name = profile.model_name
         self._last_in_memory_prompt = None
@@ -2133,7 +2264,11 @@ class RKLLMServerEngine:
             profile.repeat_penalty,
             profile.frequency_penalty,
             profile.presence_penalty,
-            "on" if self.has_vision else "off",
+            (
+                f"{self._vision_mode_for_profile(profile)}({len(vision_paths)})"
+                if self.has_vision
+                else "off"
+            ),
         )
 
     def start(self) -> None:
@@ -2186,6 +2321,13 @@ class RKLLMServerEngine:
             await self._ensure_active_model_locked(model_name)
 
     def encode_raw_images(self, raw_images: list[bytes]) -> MultiModalImageBatch:
+        if self.vision_pool is not None:
+            return self.vision_pool.encode_raw_images(
+                raw_images,
+                image_start=self.image_start,
+                image_end=self.image_end,
+                image_content=self.image_content,
+            )
         if self.vision_encoder is None:
             raise VisionError(
                 "Vision encoder is not loaded on this server.", status_code=400
@@ -2204,6 +2346,128 @@ class RKLLMServerEngine:
             image_width=first.width,
             image_height=first.height,
         )
+
+    async def _encode_queued_waiters_in_vision_phase(
+        self, loop: asyncio.AbstractEventLoop
+    ) -> None:
+        for w in list(self._waiters):
+            if (
+                w.cancelled
+                or not w.raw_images
+                or w.encoded_batch is not None
+                or w.vision_error is not None
+            ):
+                continue
+            try:
+                w.encoded_batch = await loop.run_in_executor(
+                    self._executor, self.encode_raw_images, w.raw_images
+                )
+            except Exception as exc:
+                w.vision_error = exc
+
+    async def _prepare_vision_batch_if_exclusive(
+        self,
+        raw_images: list[bytes],
+        *,
+        batch_id: str | None = None,
+        item_id: str | None = None,
+    ) -> MultiModalImageBatch | None:
+        """In exclusive vision mode, unload LLM, encode all queued vision tasks, unload RKNN, restore LLM."""
+        if not raw_images or not self.is_exclusive_vision:
+            return None
+
+        holder = self._slot_holder
+        if holder is not None:
+            if holder.vision_error is not None:
+                raise holder.vision_error
+            if holder.encoded_batch is not None:
+                return holder.encoded_batch
+
+        if batch_id is not None and item_id is not None:
+            key = (batch_id, item_id)
+            if key in self._preencoded_batch_errors:
+                raise self._preencoded_batch_errors.pop(key)
+            if key in self._preencoded_batch_images:
+                return self._preencoded_batch_images.pop(key)
+
+        profile = self.model_profiles[self.active_model_name]
+        loop = asyncio.get_running_loop()
+        logger.info(
+            "Entering exclusive vision phase for model '%s' (queued_waiters=%d)",
+            self.active_model_name,
+            len(self._waiters),
+        )
+        await loop.run_in_executor(self._executor, self._unload_llm_for_vision_sync)
+        try:
+            primary_batch = await loop.run_in_executor(
+                self._executor, self.encode_raw_images, raw_images
+            )
+            await self._encode_queued_waiters_in_vision_phase(loop)
+
+            if self.batch_manager is not None:
+                max_bytes = (
+                    max(0, int(self.config.vision_batch_max_mb)) * 1024 * 1024
+                )
+                total_bytes = sum(
+                    len(b.embed_bytes) for b in self._preencoded_batch_images.values()
+                )
+                for q_bid, q_iid, q_preset, q_meta in self.batch_manager.list_queued_items():
+                    if max_bytes > 0 and total_bytes >= max_bytes:
+                        break
+                    q_key = (q_bid, q_iid)
+                    if (
+                        q_key in self._preencoded_batch_images
+                        or q_key in self._preencoded_batch_errors
+                    ):
+                        continue
+                    if q_preset not in ("describe_images", "extract_table", "custom"):
+                        continue
+                    try:
+                        q_path, _ = self.batch_manager.get_item_input_path(q_bid, q_iid)
+                        q_bytes = await asyncio.to_thread(q_path.read_bytes)
+                    except Exception:
+                        continue
+                    q_fname = str(q_meta.get("filename") or q_iid)
+                    q_mime = str(q_meta.get("mime_type") or "")
+                    if q_preset != "describe_images" and not is_supported_raster_image(
+                        q_bytes, filename=q_fname, mime_type=q_mime
+                    ):
+                        continue
+                    if len(q_bytes) > 25 * 1024 * 1024:
+                        self._preencoded_batch_errors[q_key] = BatchError(
+                            "Image exceeds maximum allowed size (25 MiB) for vision batching.",
+                            status_code=413,
+                        )
+                        continue
+                    if not is_supported_raster_image(
+                        q_bytes, filename=q_fname, mime_type=q_mime
+                    ):
+                        self._preencoded_batch_errors[q_key] = BatchError(
+                            f"Unsupported or blocked image file '{q_fname}' (only raster images are accepted; SVG and non-images are blocked).",
+                            status_code=415,
+                        )
+                        continue
+                    try:
+                        q_batch = await loop.run_in_executor(
+                            self._executor, self.encode_raw_images, [q_bytes]
+                        )
+                        self._preencoded_batch_images[q_key] = q_batch
+                        total_bytes += len(q_batch.embed_bytes)
+                    except Exception as exc:
+                        self._preencoded_batch_errors[q_key] = exc
+                    await self._encode_queued_waiters_in_vision_phase(loop)
+
+            await self._encode_queued_waiters_in_vision_phase(loop)
+            return primary_batch
+        finally:
+            await loop.run_in_executor(
+                self._executor, self._restore_llm_after_vision_sync, profile
+            )
+            logger.info(
+                "Exited exclusive vision phase; restored LLM '%s' (preencoded_batch_items=%d)",
+                self.active_model_name,
+                len(self._preencoded_batch_images),
+            )
 
     def _grant_next_waiter(self) -> None:
         while self._waiters:
@@ -2232,6 +2496,7 @@ class RKLLMServerEngine:
         is_async: bool = False,
         request: Request | None = None,
         waiter_id: str | None = None,
+        raw_images: list[bytes] | None = None,
     ) -> AsyncIterator[None]:
         wid = waiter_id or f"slot_{uuid.uuid4().hex[:16]}"
         waiter = _QueueWaiter(
@@ -2241,6 +2506,7 @@ class RKLLMServerEngine:
             is_async=is_async,
             enqueued_at=time.perf_counter(),
             event=asyncio.Event(),
+            raw_images=list(raw_images) if raw_images else None,
         )
         if self._slot_holder is None and not self._waiters:
             waiter.granted = True
@@ -2497,6 +2763,7 @@ class RKLLMServerEngine:
         system_prompt: str = "",
         runtime_tools_json: str | None = None,
         raw_images: list[bytes] | None = None,
+        preencoded_image: MultiModalImageBatch | None = None,
         multimodal_audio: MultimodalAudioPayload | None = None,
         prompt_cache_key: str | None = None,
     ) -> tuple[asyncio.Queue[tuple[str, Any]], asyncio.Future[GenerationStats]]:
@@ -2504,7 +2771,11 @@ class RKLLMServerEngine:
         model = self.model
         loop = asyncio.get_running_loop()
         event_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
-        multimodal_active = bool(raw_images) or (multimodal_audio is not None)
+        multimodal_active = (
+            bool(raw_images)
+            or (preencoded_image is not None)
+            or (multimodal_audio is not None)
+        )
         checkpoint_params = None if multimodal_active else self._checkpoint_params()
         self._abort_requested = False
         self._stopped_by_seq = False
@@ -2659,7 +2930,9 @@ class RKLLMServerEngine:
                     tools_configured = True
 
                 multimodal_image = (
-                    self.encode_raw_images(raw_images) if raw_images else None
+                    preencoded_image
+                    if preencoded_image is not None
+                    else (self.encode_raw_images(raw_images) if raw_images else None)
                 )
                 if multimodal_active:
                     with self._stats_lock:
@@ -3684,7 +3957,16 @@ def create_app(
                 "owned_by": "rkllm",
                 "active": mid == engine.active_model_name,
                 "interactive": bool(prof.interactive),
-                "vision": bool(prof.vision_model_path),
+                "vision": engine._profile_has_vision(mid),
+                "vision_mode": (
+                    engine._vision_mode_for_profile(prof)
+                    if engine._profile_has_vision(mid)
+                    else None
+                ),
+                "vision_models_count": (
+                    len(prof.vision_model_paths)
+                    or (1 if engine._profile_has_vision(mid) else 0)
+                ),
                 "audio": bool(prof.audio_model_path),
                 "asr": bool(prof.audio_model_path) or is_qwen3_asr_model(mid),
             }
@@ -3740,7 +4022,16 @@ def create_app(
             "owned_by": "rkllm",
             "active": model_id == engine.active_model_name,
             "interactive": bool(prof.interactive),
-            "vision": bool(prof.vision_model_path),
+            "vision": engine._profile_has_vision(model_id),
+            "vision_mode": (
+                engine._vision_mode_for_profile(prof)
+                if engine._profile_has_vision(model_id)
+                else None
+            ),
+            "vision_models_count": (
+                len(prof.vision_model_paths)
+                or (1 if engine._profile_has_vision(model_id) else 0)
+            ),
             "audio": bool(prof.audio_model_path),
             "asr": bool(prof.audio_model_path) or is_qwen3_asr_model(model_id),
         }
@@ -4906,6 +5197,7 @@ def create_app(
                 model=target_model,
                 is_async=True,
                 waiter_id=job.job_id,
+                raw_images=raw_images or None,
             ):
                 if job._cancel_requested:
                     engine.job_manager.finish_cancelled(job)
@@ -5003,6 +5295,11 @@ def create_app(
                     queue_position=0,
                     queue_depth=engine.queued,
                 )
+                preencoded_image = (
+                    await engine._prepare_vision_batch_if_exclusive(raw_images)
+                    if raw_images
+                    else None
+                )
                 queue, future = engine._start_generation(
                     prompt_or_tokens=prepared.prompt_or_tokens,
                     role=prepared.role,
@@ -5012,10 +5309,12 @@ def create_app(
                     system_prompt=prepared.system_prompt,
                     runtime_tools_json=prepared.runtime_tools_json,
                     raw_images=raw_images or None,
+                    preencoded_image=preencoded_image,
                     prompt_cache_key=req.prompt_cache_key,
                 )
                 # Drop decoded image buffers once passed to worker thread.
                 raw_images = []
+                preencoded_image = None
                 stats = GenerationStats()
                 tool_index = 0
                 aborted_sent = False
@@ -5567,6 +5866,7 @@ def create_app(
                             kind="chat",
                             model=target_model,
                             request=request,
+                            raw_images=raw_images or None,
                         )
                     )
                 except _ClientDisconnectedWhileQueued:
@@ -5631,6 +5931,11 @@ def create_app(
                     sampling_params=sampling_params,
                     max_new_tokens=max_new_tokens,
                 )
+                preencoded_image = (
+                    await engine._prepare_vision_batch_if_exclusive(raw_images)
+                    if raw_images
+                    else None
+                )
                 queue, future = engine._start_generation(
                     prompt_or_tokens=prepared.prompt_or_tokens,
                     role=prepared.role,
@@ -5640,6 +5945,7 @@ def create_app(
                     system_prompt=prepared.system_prompt,
                     runtime_tools_json=prepared.runtime_tools_json,
                     raw_images=raw_images or None,
+                    preencoded_image=preencoded_image,
                     prompt_cache_key=req.prompt_cache_key,
                 )
 
@@ -5994,6 +6300,7 @@ def create_app(
                 kind="chat",
                 model=target_model,
                 request=request,
+                raw_images=raw_images or None,
             ):
                 try:
                     await engine._ensure_active_model_locked(target_model)
@@ -6050,6 +6357,11 @@ def create_app(
                     sampling_params=sampling_params,
                     max_new_tokens=max_new_tokens,
                 )
+                preencoded_image = (
+                    await engine._prepare_vision_batch_if_exclusive(raw_images)
+                    if raw_images
+                    else None
+                )
                 queue, future = engine._start_generation(
                     prompt_or_tokens=prepared.prompt_or_tokens,
                     role=prepared.role,
@@ -6059,6 +6371,7 @@ def create_app(
                     system_prompt=prepared.system_prompt,
                     runtime_tools_json=prepared.runtime_tools_json,
                     raw_images=raw_images or None,
+                    preencoded_image=preencoded_image,
                     prompt_cache_key=req.prompt_cache_key,
                 )
                 stats = GenerationStats()

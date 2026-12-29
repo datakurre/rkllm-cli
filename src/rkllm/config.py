@@ -3,6 +3,7 @@ from dataclasses import field
 from pathlib import Path
 from rkllm.chat import is_qwen3_5_model
 from rkllm.chat import resolve_chat_template
+from rkllm.vision import RKNNVisionModelSpec
 from rkllm.web_fetch import ALLOWED_WEB_FETCH_BACKENDS
 from rkllm.web_fetch import ALLOWED_WEB_SEARCH_BACKENDS
 from typing import Any
@@ -33,39 +34,45 @@ def discover_models_dir(models_dir: str | Path) -> dict[str, "ModelProfile"]:
         p for p in root.iterdir() if p.is_file() and p.suffix == ".rknn"
     )
 
-    def _match_vision(rkllm_path: Path) -> str | None:
+    def _match_vision_all(rkllm_path: Path) -> list[str]:
         stem = rkllm_path.stem.lower()
-        # Try exact prefix matches first: <stem>-vision*.rknn or <stem>*.rknn
-        for rknn in rknn_files:
-            r_low = rknn.stem.lower()
-            if r_low.startswith(f"{stem}-vision") or r_low.startswith(f"{stem}_vision"):
-                return str(rknn)
-        for rknn in rknn_files:
-            r_low = rknn.stem.lower()
-            if r_low.startswith(stem):
-                return str(rknn)
-        # Fallback: match longest shared prefix token (e.g. qwen3.5-4b-w4a16 -> qwen3.5-4b-vision.rknn)
+        exact = [
+            str(rknn)
+            for rknn in rknn_files
+            if rknn.stem.lower().startswith(f"{stem}-vision")
+            or rknn.stem.lower().startswith(f"{stem}_vision")
+        ]
+        if exact:
+            return exact
+        prefix_match = [
+            str(rknn) for rknn in rknn_files if rknn.stem.lower().startswith(stem)
+        ]
+        if prefix_match:
+            return prefix_match
+        # Fallback: match shared prefix token (e.g. qwen3.5-4b-w4a16 -> qwen3.5-4b-vision.rknn)
         prefix = stem.split("-")[0]
         if prefix:
             candidates = [
-                rknn
+                str(rknn)
                 for rknn in rknn_files
                 if "vision" in rknn.stem.lower()
                 and rknn.stem.lower().startswith(prefix)
             ]
-            if len(candidates) == 1:
-                return str(candidates[0])
-        return None
+            if candidates:
+                return candidates
+        return []
 
     profiles: dict[str, ModelProfile] = {}
     for rkllm_path in rkllm_files:
         model_id = rkllm_path.stem
         if model_id in profiles:
             continue
+        matched_visions = _match_vision_all(rkllm_path)
         profiles[model_id] = ModelProfile(
             model_name=model_id,
             model_path=str(rkllm_path),
-            vision_model_path=_match_vision(rkllm_path),
+            vision_model_path=matched_visions[0] if matched_visions else None,
+            vision_model_paths=matched_visions,
         )
     return profiles
 
@@ -170,8 +177,12 @@ class ModelProfile:
     lora_model_path: str | None = None
     prompt_cache_path: str | None = None
     vision_model_path: str | None = None
+    vision_model_paths: list[str] = field(default_factory=list)
+    vision_model_specs: list[RKNNVisionModelSpec] = field(default_factory=list)
+    vision_mode: str = "auto"
     vision_core_num: int = 3
     vision_keep_loaded: bool = True
+    vision_separated: bool = False
     audio_model_path: str | None = None
     audio_core_num: int = 3
     audio_keep_loaded: bool = True
@@ -234,6 +245,77 @@ class ServeFileConfig:
     perf: bool | None = None
     log_level: str | None = None
     trace_file: str | None = None
+    vision_models: list[str] = field(default_factory=list)
+    vision_model_specs: list[RKNNVisionModelSpec] = field(default_factory=list)
+    vision_mode: str | None = None
+    vision_core_num: int | None = None
+    vision_keep_loaded: bool | None = None
+    vision_batch_max_mb: int | None = None
+
+
+ALLOWED_VISION_MODES = ("auto", "coexist", "exclusive")
+
+
+def normalize_vision_mode(value: Any) -> str:
+    if value is None:
+        return "auto"
+    raw = str(value).strip().lower()
+    if not raw:
+        return "auto"
+    if raw in ("separate", "offload"):
+        return "exclusive"
+    if raw not in ALLOWED_VISION_MODES:
+        raise ConfigError(
+            f"Invalid vision_mode '{value}'; expected one of: {', '.join(ALLOWED_VISION_MODES)}."
+        )
+    return raw
+
+
+def _parse_vision_models_value(
+    raw_value: Any,
+    base_dir: Path,
+    *,
+    default_core_num: int = 3,
+) -> tuple[list[str], list[RKNNVisionModelSpec]]:
+    if raw_value is None:
+        return [], []
+    items = raw_value if isinstance(raw_value, list) else [raw_value]
+    paths: list[str] = []
+    specs: list[RKNNVisionModelSpec] = []
+    for item in items:
+        if isinstance(item, dict):
+            raw_path = item.get("path") or item.get("model") or item.get("model_path")
+            resolved = _resolve_path_value(
+                str(raw_path) if raw_path is not None else None, base_dir
+            )
+            if not resolved:
+                raise ConfigError("vision_models table entry is missing 'path'.")
+            size_val = item.get("size")
+            width_val = item.get("width", size_val)
+            height_val = item.get("height", size_val)
+            core_val = int(item.get("core_num", default_core_num))
+            paths.append(resolved)
+            specs.append(
+                RKNNVisionModelSpec(
+                    model_path=resolved,
+                    width=int(width_val) if width_val is not None else None,
+                    height=int(height_val) if height_val is not None else None,
+                    core_num=core_val,
+                )
+            )
+        else:
+            resolved = _resolve_path_value(
+                str(item) if item is not None else None, base_dir
+            )
+            if resolved:
+                paths.append(resolved)
+                specs.append(
+                    RKNNVisionModelSpec(
+                        model_path=resolved,
+                        core_num=default_core_num,
+                    )
+                )
+    return paths, specs
 
 
 def _pick(
@@ -259,6 +341,12 @@ def _parse_model_profile(
     entry: dict[str, Any],
     defaults: dict[str, Any],
     base_dir: Path,
+    *,
+    shared_vision_paths: list[str] | None = None,
+    shared_vision_specs: list[RKNNVisionModelSpec] | None = None,
+    shared_vision_mode: str | None = None,
+    shared_vision_core_num: int | None = None,
+    shared_vision_keep_loaded: bool | None = None,
 ) -> ModelProfile:
     raw_model = _pick(entry, defaults, "model", "model_path")
     if not isinstance(raw_model, str) or not raw_model.strip():
@@ -298,7 +386,59 @@ def _parse_model_profile(
 
     lora_raw = _pick(entry, defaults, "lora_model_path", "lora_model")
     prompt_cache_raw = _pick(entry, defaults, "prompt_cache_path", "prompt_cache")
-    vision_raw = _pick(entry, defaults, "vision_model", "vision_model_path")
+    vision_core_num = int(
+        _pick(
+            entry,
+            defaults,
+            "vision_core_num",
+            fallback=(
+                shared_vision_core_num if shared_vision_core_num is not None else 3
+            ),
+        )
+    )
+    vision_keep_loaded = bool(
+        _pick(
+            entry,
+            defaults,
+            "vision_keep_loaded",
+            fallback=(
+                shared_vision_keep_loaded
+                if shared_vision_keep_loaded is not None
+                else True
+            ),
+        )
+    )
+    vision_mode = normalize_vision_mode(
+        _pick(
+            entry,
+            defaults,
+            "vision_mode",
+            fallback=shared_vision_mode or "auto",
+        )
+    )
+    vision_disabled = entry.get("vision") is False
+    profile_vision_raw = _pick(
+        entry, defaults, "vision_models", "vision_model", "vision_model_path"
+    )
+    vision_separated = False
+    if vision_disabled:
+        vision_model_paths = []
+        vision_model_specs = []
+    elif profile_vision_raw is not None:
+        vision_model_paths, vision_model_specs = _parse_vision_models_value(
+            profile_vision_raw,
+            base_dir,
+            default_core_num=vision_core_num,
+        )
+    elif shared_vision_paths:
+        vision_model_paths = list(shared_vision_paths)
+        vision_model_specs = list(shared_vision_specs or [])
+        vision_separated = True
+    else:
+        vision_model_paths = []
+        vision_model_specs = []
+
+    vision_model_path = vision_model_paths[0] if vision_model_paths else None
     audio_raw = _pick(entry, defaults, "audio_model", "audio_model_path")
 
     thinking_top_k_raw = _pick(entry, defaults, "thinking_top_k")
@@ -362,11 +502,13 @@ def _parse_model_profile(
         ),
         lora_model_path=_resolve_path_value(lora_raw, base_dir),
         prompt_cache_path=_resolve_path_value(prompt_cache_raw, base_dir),
-        vision_model_path=_resolve_path_value(vision_raw, base_dir),
-        vision_core_num=int(_pick(entry, defaults, "vision_core_num", fallback=3)),
-        vision_keep_loaded=bool(
-            _pick(entry, defaults, "vision_keep_loaded", fallback=True)
-        ),
+        vision_model_path=vision_model_path,
+        vision_model_paths=vision_model_paths,
+        vision_model_specs=vision_model_specs,
+        vision_mode=vision_mode,
+        vision_core_num=vision_core_num,
+        vision_keep_loaded=vision_keep_loaded,
+        vision_separated=vision_separated,
         audio_model_path=_resolve_path_value(audio_raw, base_dir),
         audio_core_num=int(_pick(entry, defaults, "audio_core_num", fallback=3)),
         audio_keep_loaded=bool(
@@ -408,10 +550,80 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
     base_dir = cfg_path.parent
     server_sec = data.get("server") or {}
     defaults_sec = data.get("defaults") or {}
+    vision_sec = data.get("vision") or {}
     if not isinstance(server_sec, dict):
         raise ConfigError("[server] section must be a table.")
     if not isinstance(defaults_sec, dict):
         raise ConfigError("[defaults] section must be a table.")
+    if not isinstance(vision_sec, dict):
+        raise ConfigError("[vision] section must be a table.")
+
+    raw_vision_core = (
+        vision_sec.get("core_num")
+        if "core_num" in vision_sec
+        else (
+            vision_sec.get("vision_core_num")
+            if "vision_core_num" in vision_sec
+            else server_sec.get("vision_core_num")
+        )
+    )
+    eff_vision_core_num = int(raw_vision_core) if raw_vision_core is not None else None
+
+    raw_vision_keep = (
+        vision_sec.get("keep_loaded")
+        if "keep_loaded" in vision_sec
+        else (
+            vision_sec.get("vision_keep_loaded")
+            if "vision_keep_loaded" in vision_sec
+            else server_sec.get("vision_keep_loaded")
+        )
+    )
+    eff_vision_keep_loaded = (
+        bool(raw_vision_keep) if raw_vision_keep is not None else None
+    )
+
+    raw_vision_mode = (
+        vision_sec.get("mode")
+        if "mode" in vision_sec
+        else (
+            vision_sec.get("vision_mode")
+            if "vision_mode" in vision_sec
+            else server_sec.get("vision_mode")
+        )
+    )
+    eff_vision_mode = (
+        normalize_vision_mode(raw_vision_mode) if raw_vision_mode is not None else None
+    )
+
+    raw_vision_batch_mb = (
+        vision_sec.get("batch_max_mb")
+        if "batch_max_mb" in vision_sec
+        else (
+            vision_sec.get("vision_batch_max_mb")
+            if "vision_batch_max_mb" in vision_sec
+            else server_sec.get("vision_batch_max_mb")
+        )
+    )
+    eff_vision_batch_max_mb = (
+        int(raw_vision_batch_mb) if raw_vision_batch_mb is not None else None
+    )
+
+    raw_shared_vision = None
+    for key in ("models", "vision_models", "model", "vision_model", "vision_model_path"):
+        if key in vision_sec and vision_sec[key] is not None:
+            raw_shared_vision = vision_sec[key]
+            break
+    if raw_shared_vision is None:
+        for key in ("vision_models", "vision_model", "vision_model_path"):
+            if key in server_sec and server_sec[key] is not None:
+                raw_shared_vision = server_sec[key]
+                break
+
+    shared_vision_paths, shared_vision_specs = _parse_vision_models_value(
+        raw_shared_vision,
+        base_dir,
+        default_core_num=eff_vision_core_num if eff_vision_core_num is not None else 3,
+    )
 
     raw_models = data.get("models")
     models: dict[str, ModelProfile] = {}
@@ -423,7 +635,17 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
             mid = str(model_id).strip()
             if not mid:
                 raise ConfigError("Model ID cannot be empty.")
-            models[mid] = _parse_model_profile(mid, entry, defaults_sec, base_dir)
+            models[mid] = _parse_model_profile(
+                mid,
+                entry,
+                defaults_sec,
+                base_dir,
+                shared_vision_paths=shared_vision_paths,
+                shared_vision_specs=shared_vision_specs,
+                shared_vision_mode=eff_vision_mode,
+                shared_vision_core_num=eff_vision_core_num,
+                shared_vision_keep_loaded=eff_vision_keep_loaded,
+            )
     elif isinstance(raw_models, list):
         for idx, entry in enumerate(raw_models):
             if not isinstance(entry, dict):
@@ -436,7 +658,17 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
             mid = mid_raw.strip()
             if mid in models:
                 raise ConfigError(f"Duplicate model ID '{mid}' in config.")
-            models[mid] = _parse_model_profile(mid, entry, defaults_sec, base_dir)
+            models[mid] = _parse_model_profile(
+                mid,
+                entry,
+                defaults_sec,
+                base_dir,
+                shared_vision_paths=shared_vision_paths,
+                shared_vision_specs=shared_vision_specs,
+                shared_vision_mode=eff_vision_mode,
+                shared_vision_core_num=eff_vision_core_num,
+                shared_vision_keep_loaded=eff_vision_keep_loaded,
+            )
     else:
         raise ConfigError(
             "Config file must define at least one model under [models.<id>] or [[models]]."
@@ -630,4 +862,10 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
         perf=bool(server_sec["perf"]) if "perf" in server_sec else None,
         log_level=str(server_sec["log_level"]) if "log_level" in server_sec else None,
         trace_file=_resolve_path_value(server_sec.get("trace_file"), base_dir),
+        vision_models=shared_vision_paths,
+        vision_model_specs=shared_vision_specs,
+        vision_mode=eff_vision_mode,
+        vision_core_num=eff_vision_core_num,
+        vision_keep_loaded=eff_vision_keep_loaded,
+        vision_batch_max_mb=eff_vision_batch_max_mb,
     )

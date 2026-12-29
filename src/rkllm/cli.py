@@ -569,13 +569,19 @@ def serve(
         ),
     ] = 1024,
     vision_model: Annotated[
-        str | None,
+        list[str] | None,
         typer.Option(
             "--vision-model",
             envvar="RKLLM_VISION_MODEL",
-            help="Optional path to a matching .rknn vision encoder model for multimodal image/photo input.",
+            help="Path(s) to .rknn vision encoder model(s) (repeatable for multi-resolution best-fit selection).",
         ),
     ] = None,
+    vision_mode: Annotated[
+        str,
+        typer.Option(
+            help="Vision/LLM memory mode: auto, coexist, or exclusive (unloads LLM during RKNN vision encoding).",
+        ),
+    ] = "auto",
     vision_core_num: Annotated[
         int,
         typer.Option(
@@ -586,9 +592,15 @@ def serve(
         bool,
         typer.Option(
             "--vision-keep-loaded/--no-vision-keep-loaded",
-            help="Keep .rknn vision encoder resident in RAM (use --no-vision-keep-loaded to load on demand and save RAM).",
+            help="Keep .rknn vision encoder(s) resident during vision processing (use --no-vision-keep-loaded to unload after each image).",
         ),
     ] = True,
+    vision_batch_max_mb: Annotated[
+        int,
+        typer.Option(
+            help="Max MiB of pre-encoded batch image embeddings kept in RAM per exclusive vision phase (0 = unlimited).",
+        ),
+    ] = 256,
     image_start: Annotated[
         str | None,
         typer.Option(
@@ -1213,6 +1225,35 @@ def serve(
             if (_from_cli("trace_file") or file_cfg.trace_file is None)
             else file_cfg.trace_file
         )
+        eff_vision_batch_max_mb = (
+            vision_batch_max_mb
+            if (_from_cli("vision_batch_max_mb") or file_cfg.vision_batch_max_mb is None)
+            else file_cfg.vision_batch_max_mb
+        )
+        cli_vision_models: list[str] = []
+        if vision_model:
+            for item in vision_model:
+                for part in str(item).split(","):
+                    cleaned = part.strip()
+                    if cleaned:
+                        cli_vision_models.append(cleaned)
+        if _from_cli("vision_model") and cli_vision_models:
+            for prof in file_cfg.models.values():
+                prof.vision_model_paths = list(cli_vision_models)
+                prof.vision_model_path = cli_vision_models[0]
+                prof.vision_separated = True
+        if _from_cli("vision_mode"):
+            from rkllm.config import normalize_vision_mode
+
+            norm_mode = normalize_vision_mode(vision_mode)
+            for prof in file_cfg.models.values():
+                prof.vision_mode = norm_mode
+        if _from_cli("vision_core_num"):
+            for prof in file_cfg.models.values():
+                prof.vision_core_num = vision_core_num
+        if _from_cli("vision_keep_loaded"):
+            for prof in file_cfg.models.values():
+                prof.vision_keep_loaded = vision_keep_loaded
         _configure_server_logging(eff_log_level)
 
         selected_name = model_name or model or file_cfg.default_model
@@ -1257,8 +1298,13 @@ def serve(
             prompt_cache_max_mb=eff_prompt_cache_max_mb,
             prompt_cache_min_chars=eff_prompt_cache_min_chars,
             vision_model_path=selected_profile.vision_model_path,
+            vision_model_paths=list(selected_profile.vision_model_paths),
+            vision_model_specs=list(selected_profile.vision_model_specs),
+            vision_mode=selected_profile.vision_mode,
             vision_core_num=selected_profile.vision_core_num,
             vision_keep_loaded=selected_profile.vision_keep_loaded,
+            vision_separated=selected_profile.vision_separated,
+            vision_batch_max_mb=eff_vision_batch_max_mb,
             audio_model_path=selected_profile.audio_model_path,
             audio_core_num=selected_profile.audio_core_num,
             audio_keep_loaded=selected_profile.audio_keep_loaded,
@@ -1331,6 +1377,21 @@ def serve(
     except WebFetchError as exc:
         raise typer.BadParameter(exc.message) from exc
 
+    cli_vision_models: list[str] = []
+    if vision_model:
+        for item in vision_model:
+            for part in str(item).split(","):
+                cleaned = part.strip()
+                if cleaned:
+                    cli_vision_models.append(cleaned)
+
+    from rkllm.config import normalize_vision_mode
+
+    try:
+        eff_cli_vision_mode = normalize_vision_mode(vision_mode)
+    except ConfigError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
     if not model and models_dir:
         try:
             discovered = discover_models_dir(models_dir)
@@ -1377,9 +1438,21 @@ def serve(
             prompt_cache_dir=prompt_cache_dir,
             prompt_cache_max_mb=prompt_cache_max_mb,
             prompt_cache_min_chars=prompt_cache_min_chars,
-            vision_model_path=selected_profile.vision_model_path,
+            vision_model_path=(
+                cli_vision_models[0]
+                if cli_vision_models
+                else selected_profile.vision_model_path
+            ),
+            vision_model_paths=(
+                cli_vision_models
+                if cli_vision_models
+                else list(selected_profile.vision_model_paths)
+            ),
+            vision_mode=eff_cli_vision_mode,
             vision_core_num=vision_core_num,
             vision_keep_loaded=vision_keep_loaded,
+            vision_separated=bool(cli_vision_models),
+            vision_batch_max_mb=vision_batch_max_mb,
             audio_model_path=audio_model,
             audio_core_num=audio_core_num,
             audio_keep_loaded=audio_keep_loaded,
@@ -1489,9 +1562,13 @@ def serve(
         prompt_cache_dir=prompt_cache_dir,
         prompt_cache_max_mb=prompt_cache_max_mb,
         prompt_cache_min_chars=prompt_cache_min_chars,
-        vision_model_path=vision_model,
+        vision_model_path=cli_vision_models[0] if cli_vision_models else None,
+        vision_model_paths=cli_vision_models,
+        vision_mode=eff_cli_vision_mode,
         vision_core_num=vision_core_num,
         vision_keep_loaded=vision_keep_loaded,
+        vision_separated=bool(cli_vision_models),
+        vision_batch_max_mb=vision_batch_max_mb,
         audio_model_path=audio_model,
         audio_core_num=audio_core_num,
         audio_keep_loaded=audio_keep_loaded,
