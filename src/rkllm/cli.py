@@ -748,6 +748,13 @@ def serve(
             help="NVMe/disk directory for offline server-side batch queues (defaults to ~/.cache/rkllm/batches).",
         ),
     ] = None,
+    bookmarks_dir: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_BOOKMARKS_DIR",
+            help="Directory for shared server-side web service bookmarks SQLite store (defaults to ~/.local/share/rkllm/bookmarks).",
+        ),
+    ] = None,
     batches_max_gb: Annotated[
         float,
         typer.Option(
@@ -1137,6 +1144,11 @@ def serve(
             )
             else file_cfg.batches_upload_ttl_hours
         )
+        eff_bookmarks_dir = (
+            bookmarks_dir
+            if (_from_cli("bookmarks_dir") or file_cfg.bookmarks_dir is None)
+            else file_cfg.bookmarks_dir
+        )
         eff_asr_backend = (
             asr_backend
             if (_from_cli("asr_backend") or file_cfg.asr_backend is None)
@@ -1347,6 +1359,7 @@ def serve(
             batches_max_gb=eff_batches_max_gb,
             batches_ttl_hours=eff_batches_ttl_hours,
             batches_upload_ttl_hours=eff_batches_upload_ttl_hours,
+            bookmarks_dir=eff_bookmarks_dir,
             offline=eff_offline,
             show_perf=eff_perf,
             trace_file=eff_trace_file,
@@ -1490,6 +1503,7 @@ def serve(
             batches_max_gb=batches_max_gb,
             batches_ttl_hours=batches_ttl_hours,
             batches_upload_ttl_hours=batches_upload_ttl_hours,
+            bookmarks_dir=bookmarks_dir,
             offline=offline,
             show_perf=perf,
             trace_file=trace_file,
@@ -1606,6 +1620,7 @@ def serve(
         batches_max_gb=batches_max_gb,
         batches_ttl_hours=batches_ttl_hours,
         batches_upload_ttl_hours=batches_upload_ttl_hours,
+        bookmarks_dir=bookmarks_dir,
         offline=offline,
         show_perf=perf,
         trace_file=trace_file,

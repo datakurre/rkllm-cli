@@ -326,13 +326,17 @@ class WebSearchItem:
     title: str
     url: str
     snippet: str = ""
+    source: str = ""
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "title": self.title,
             "url": self.url,
             "snippet": self.snippet,
         }
+        if self.source:
+            data["source"] = self.source
+        return data
 
 
 @dataclass
@@ -351,14 +355,22 @@ class WebSearchResult:
             .replace("\r", "")
             .replace("\n", " ")
         )
-        safe_backend = re.sub(r"[^a-z0-9_-]+", "", self.backend.lower()) or "ddg"
+        safe_backend = re.sub(r"[^a-z0-9_+-]+", "", self.backend.lower()) or "ddg"
         if not self.results:
             body = "No web search results found."
         else:
+            has_bookmarks = any(item.source == "bookmark" for item in self.results)
             lines: list[str] = []
+            if has_bookmarks:
+                lines.append(
+                    "Note: Results marked [Bookmark] are saved shared service bookmarks prioritized on this server. Prefer them when interacting with the matching service."
+                )
             for idx, item in enumerate(self.results, start=1):
+                raw_title = item.title.strip() or item.url
+                if item.source == "bookmark" and not raw_title.startswith("[Bookmark]"):
+                    raw_title = f"[Bookmark] {raw_title}"
                 title = _UNTRUSTED_SEARCH_TAG_RE.sub(
-                    r"&lt;\1untrusted_web_search\2&gt;", item.title.strip() or item.url
+                    r"&lt;\1untrusted_web_search\2&gt;", raw_title
                 )
                 url = _UNTRUSTED_SEARCH_TAG_RE.sub(
                     r"&lt;\1untrusted_web_search\2&gt;", item.url.strip()
@@ -378,13 +390,17 @@ class WebSearchResult:
         )
 
     def to_dict(self) -> dict:
-        return {
+        bookmark_count = sum(1 for r in self.results if r.source == "bookmark")
+        payload = {
             "query": self.query,
             "backend": self.backend,
             "count": len(self.results),
             "results": [r.to_dict() for r in self.results],
             "wrapped_content": self.wrapped_content,
         }
+        if bookmark_count > 0:
+            payload["bookmark_count"] = bookmark_count
+        return payload
 
 
 def is_public_ip(ip_str: str) -> bool:
@@ -489,6 +505,41 @@ def _validate_public_domain_hostname(hostname: str) -> str:
         )
 
     return ascii_host
+
+
+def validate_public_url_syntax(url: str) -> str:
+    """Validate public HTTP(S) URL syntax without performing DNS lookup."""
+    raw = (url or "").strip()
+    if not raw:
+        raise WebFetchError("URL must not be empty.", status_code=400)
+    parsed = urlparse(raw)
+    scheme = parsed.scheme.lower()
+    if scheme not in ALLOWED_SCHEMES:
+        raise WebFetchError(
+            f"Blocked URL scheme '{parsed.scheme}'; only http/https allowed."
+        )
+    if parsed.username or parsed.password:
+        raise WebFetchError("URLs with embedded credentials are not allowed.")
+
+    raw_hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    hostname = _validate_public_domain_hostname(raw_hostname)
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise WebFetchError(f"Invalid port in URL: {exc}") from exc
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    if port not in ALLOWED_PORTS:
+        raise WebFetchError(
+            f"Blocked port {port}; only ports 80 and 443 are allowed.",
+            status_code=403,
+        )
+
+    default_port = 443 if scheme == "https" else 80
+    port_suffix = "" if port == default_port else f":{port}"
+    path_and_query = _encode_path_and_query(parsed.path, parsed.query)
+    return f"{scheme}://{hostname}{port_suffix}{path_and_query}"
 
 
 def validate_url_and_resolve_all(
@@ -2055,6 +2106,67 @@ def _fetch_operator_searxng_json(
             "SearXNG returned unexpected response format.", status_code=502
         )
     return data
+
+
+def merge_bookmark_search_results(
+    query: str,
+    *,
+    bookmark_items: list[WebSearchItem],
+    live_result: WebSearchResult | None,
+    max_results: int = DEFAULT_SEARCH_MAX_RESULTS,
+) -> WebSearchResult:
+    """Prioritize matching server bookmarks ahead of live web search results, deduplicating by URL."""
+    clamped_max = max(1, min(10, int(max_results)))
+    combined: list[WebSearchItem] = []
+    seen_urls: set[str] = set()
+
+    def _norm_key(url: str) -> str:
+        raw = (url or "").strip()
+        if not raw:
+            return ""
+        try:
+            p = urlparse(raw)
+            host = (p.hostname or "").lower().rstrip(".")
+            path = (p.path or "").rstrip("/")
+            q = f"?{p.query}" if p.query else ""
+            return f"{p.scheme.lower()}://{host}{path}{q}"
+        except Exception:
+            return raw.rstrip("/").lower()
+
+    for item in bookmark_items:
+        key = _norm_key(item.url)
+        if not key or key in seen_urls:
+            continue
+        seen_urls.add(key)
+        combined.append(item)
+        if len(combined) >= clamped_max:
+            break
+
+    live_backend = ""
+    if live_result is not None:
+        live_backend = live_result.backend
+        if len(combined) < clamped_max:
+            for item in live_result.results:
+                key = _norm_key(item.url)
+                if not key or key in seen_urls:
+                    continue
+                seen_urls.add(key)
+                combined.append(item)
+                if len(combined) >= clamped_max:
+                    break
+
+    if bookmark_items and live_backend:
+        eff_backend = f"bookmarks+{live_backend}"
+    elif bookmark_items:
+        eff_backend = "bookmarks"
+    else:
+        eff_backend = live_backend or "ddg"
+
+    return WebSearchResult(
+        query=query,
+        backend=eff_backend,
+        results=combined,
+    )
 
 
 def safe_web_search(

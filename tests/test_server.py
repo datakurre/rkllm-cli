@@ -2672,3 +2672,206 @@ def test_truncated_tool_call_reports_length_not_tool_calls(tmp_path):
         assert json.loads(assembled) == {"path": "ok.js", "content": "const ok = true;"}
 
     run_with_engine(engine_eos, scenario_eos)
+
+
+def test_chat_job_auto_progresses_server_tools_until_user_or_browser_tool(tmp_path):
+    class _FakeToolResult:
+        def __init__(self, payload: dict[str, Any]):
+            self._payload = payload
+
+        def to_dict(self) -> dict[str, Any]:
+            return dict(self._payload)
+
+    search_calls: list[str] = []
+    fetch_calls: list[str] = []
+
+    def fake_search(query: str, **kwargs):
+        search_calls.append(query)
+        return _FakeToolResult(
+            {
+                "wrapped_content": f"<untrusted_web_search>Result for {query}: https://example.com/a</untrusted_web_search>",
+                "backend": "ddg",
+            }
+        )
+
+    def fake_fetch(url: str, **kwargs):
+        fetch_calls.append(url)
+        return _FakeToolResult(
+            {
+                "wrapped_content": f"<untrusted_web_content url=\"{url}\">Page body</untrusted_web_content>",
+                "rendered_with": "http",
+            }
+        )
+
+    tools = [
+        {"type": "function", "function": {"name": "web_search", "parameters": {"type": "object"}}},
+        {"type": "function", "function": {"name": "web_fetch", "parameters": {"type": "object"}}},
+        {"type": "function", "function": {"name": "run_python", "parameters": {"type": "object"}}},
+    ]
+
+    # 1. Server auto-progresses web_search -> web_fetch -> final answer (user input required)
+    fake_auto = MockStreamingRKLLMLib(
+        responses=[
+            [b'<tool_call>\n<function=web_search>\n<parameter=query>rk3588</parameter>\n</function>\n</tool_call>'],
+            [b'<tool_call>\n<function=web_fetch>\n<parameter=url>https://example.com/a</parameter>\n</function>\n</tool_call>'],
+            [b"Here is the summary."],
+        ]
+    )
+    cfg = ServerConfig(
+        model_path="/models/Qwen3.5-4B.rkllm",
+        model_name="Qwen/Qwen3.5-4B",
+        chat_template="chatml",
+        jobs_dir=str(tmp_path / "jobs1"),
+        enable_web_search=True,
+        enable_web_fetch=True,
+        auto_prompt_cache=False,
+    )
+    engine = RKLLMServerEngine(cfg, rkllm_lib=fake_auto)
+
+    async def scenario_auto(app):
+        s, _, b = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/jobs",
+            json_body={
+                "model": "Qwen/Qwen3.5-4B",
+                "messages": [{"role": "user", "content": "Tell me about rk3588"}],
+                "tools": tools,
+                "server_auto_tools": True,
+                "confirm_web_tools": False,
+                "client_request_id": "auto-prog-1",
+            },
+        )
+        assert s == 202
+        job_id = json.loads(b)["job_id"]
+        deadline = time.monotonic() + 3.0
+        state = None
+        while time.monotonic() < deadline:
+            _, _, bj = await asgi_request(app, "GET", f"/v1/chat/jobs/{job_id}")
+            state = json.loads(bj)
+            if state["status"] == "completed":
+                break
+            await asyncio.sleep(0.02)
+        assert state is not None
+        assert state["status"] == "completed"
+        assert state["finish_reason"] == "stop"
+        assert state["content"] == "Here is the summary."
+        assert len(state["turns"]) == 2
+        assert state["turns"][0]["tool_results"][0]["name"] == "web_search"
+        assert state["turns"][1]["tool_results"][0]["name"] == "web_fetch"
+        assert search_calls == ["rk3588"]
+        assert fetch_calls == ["https://example.com/a"]
+
+    async def run_with_fakes(eng, fn):
+        app = create_app(eng, web_fetcher=fake_fetch, web_searcher=fake_search)
+        async with app.router.lifespan_context(app):
+            await fn(app)
+
+    asyncio.run(run_with_fakes(engine, scenario_auto))
+
+    # 2. Server auto-progresses web_search, then stops when in-browser run_python is called
+    fake_browser_stop = MockStreamingRKLLMLib(
+        responses=[
+            [b'<tool_call>\n<function=web_search>\n<parameter=query>pi</parameter>\n</function>\n</tool_call>'],
+            [b'<tool_call>\n<function=run_python>\n<parameter=code>print(3.14)</parameter>\n</function>\n</tool_call>'],
+        ]
+    )
+    engine2 = RKLLMServerEngine(
+        ServerConfig(
+            model_path="/models/Qwen3.5-4B.rkllm",
+            model_name="Qwen/Qwen3.5-4B",
+            chat_template="chatml",
+            jobs_dir=str(tmp_path / "jobs2"),
+            enable_web_search=True,
+            enable_web_fetch=True,
+            auto_prompt_cache=False,
+        ),
+        rkllm_lib=fake_browser_stop,
+    )
+
+    async def scenario_browser_stop(app):
+        s, _, b = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/jobs",
+            json_body={
+                "model": "Qwen/Qwen3.5-4B",
+                "messages": [{"role": "user", "content": "Search pi and run python"}],
+                "tools": tools,
+                "server_auto_tools": True,
+                "confirm_web_tools": False,
+                "client_request_id": "auto-prog-2",
+            },
+        )
+        assert s == 202
+        job_id = json.loads(b)["job_id"]
+        deadline = time.monotonic() + 3.0
+        state = None
+        while time.monotonic() < deadline:
+            _, _, bj = await asgi_request(app, "GET", f"/v1/chat/jobs/{job_id}")
+            state = json.loads(bj)
+            if state["status"] == "completed":
+                break
+            await asyncio.sleep(0.02)
+        assert state is not None
+        assert state["status"] == "completed"
+        assert state["finish_reason"] == "tool_calls"
+        assert len(state["turns"]) == 1
+        assert state["turns"][0]["tool_results"][0]["name"] == "web_search"
+        assert len(state["tool_calls"]) == 1
+        assert state["tool_calls"][0]["function"]["name"] == "run_python"
+
+    asyncio.run(run_with_fakes(engine2, scenario_browser_stop))
+
+    # 3. Server stops immediately when confirm_web_tools=True (user input required)
+    search_calls.clear()
+    fake_confirm = MockStreamingRKLLMLib(
+        responses=[
+            [b'<tool_call>\n<function=web_search>\n<parameter=query>blocked</parameter>\n</function>\n</tool_call>'],
+        ]
+    )
+    engine3 = RKLLMServerEngine(
+        ServerConfig(
+            model_path="/models/Qwen3.5-4B.rkllm",
+            model_name="Qwen/Qwen3.5-4B",
+            chat_template="chatml",
+            jobs_dir=str(tmp_path / "jobs3"),
+            enable_web_search=True,
+            enable_web_fetch=True,
+            auto_prompt_cache=False,
+        ),
+        rkllm_lib=fake_confirm,
+    )
+
+    async def scenario_confirm_stop(app):
+        s, _, b = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/jobs",
+            json_body={
+                "model": "Qwen/Qwen3.5-4B",
+                "messages": [{"role": "user", "content": "Search blocked"}],
+                "tools": tools,
+                "server_auto_tools": True,
+                "confirm_web_tools": True,
+                "client_request_id": "auto-prog-3",
+            },
+        )
+        assert s == 202
+        job_id = json.loads(b)["job_id"]
+        deadline = time.monotonic() + 3.0
+        state = None
+        while time.monotonic() < deadline:
+            _, _, bj = await asgi_request(app, "GET", f"/v1/chat/jobs/{job_id}")
+            state = json.loads(bj)
+            if state["status"] == "completed":
+                break
+            await asyncio.sleep(0.02)
+        assert state is not None
+        assert state["status"] == "completed"
+        assert state["finish_reason"] == "tool_calls"
+        assert state["turns"] == []
+        assert state["tool_calls"][0]["function"]["name"] == "web_search"
+        assert search_calls == []
+
+    asyncio.run(run_with_fakes(engine3, scenario_confirm_stop))

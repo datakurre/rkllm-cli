@@ -1556,6 +1556,109 @@
       min-width: 0;
     }
 
+    .shortcut-bookmark-box {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      background: var(--bg-card);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .shortcut-bookmark-toggle {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+
+    .bookmarks-toolbar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .bookmarks-toolbar input[type="search"] {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .bookmarks-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 260px;
+      overflow-y: auto;
+    }
+
+    .bookmark-card {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      background: var(--bg-card);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .bookmark-card-header {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .bookmark-card-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text);
+      line-height: 1.3;
+      word-break: break-word;
+    }
+
+    .bookmark-card-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      flex-shrink: 0;
+    }
+
+    .bookmark-card-url {
+      font-size: 11px;
+      color: var(--accent);
+      word-break: break-all;
+      text-decoration: none;
+    }
+
+    .bookmark-card-url:hover {
+      text-decoration: underline;
+    }
+
+    .bookmark-card-desc {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      line-height: 1.35;
+    }
+
+    .bookmark-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 2px;
+    }
+
+    .bookmark-tag {
+      font-size: 10.5px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+    }
+
     .shortcut-modal-footer {
       padding: 10px 16px 14px;
       border-top: 1px solid var(--border);
@@ -1717,6 +1820,20 @@
       background: var(--bg-card);
       border-color: var(--border);
       color: var(--text);
+    }
+
+    .output-action-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .user-msg-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 4px;
+      margin-top: 4px;
     }
 
     .output-action-btn.copied {
@@ -5200,8 +5317,25 @@
       }
 
       let activeCompressController = null;
+      let activeBookmarkExtractController = null;
 
-      function parseShortcutCompressionOutput(rawText, fallbackReq) {
+      function normalizeExtractedBookmark(bmObj, fallbackUrl) {
+        const obj = (bmObj && typeof bmObj === "object" && !Array.isArray(bmObj)) ? bmObj : {};
+        const url = (typeof obj.url === "string" && obj.url.trim())
+          ? obj.url.trim()
+          : (typeof fallbackUrl === "string" ? fallbackUrl.trim() : "");
+        const title = typeof obj.title === "string" ? obj.title.trim() : "";
+        const description = typeof obj.description === "string" ? obj.description.trim() : "";
+        let tags = [];
+        if (Array.isArray(obj.tags)) {
+          tags = obj.tags.map((t) => String(t || "").trim()).filter(Boolean).slice(0, 12);
+        } else if (typeof obj.tags === "string") {
+          tags = obj.tags.split(/[,;\n]+/).map((t) => t.trim()).filter(Boolean).slice(0, 12);
+        }
+        return { url, title, description, tags };
+      }
+
+      function parseShortcutCompressionOutput(rawText, fallbackReq, fallbackBookmarkUrl) {
         let cleaned = typeof rawText === "string" ? rawText : "";
         cleaned = cleaned
           .replace(/<think>[\s\S]*?<\/think>/gi, "")
@@ -5237,23 +5371,83 @@
               const title = typeof parsed.title === "string" ? parsed.title.trim() : "";
               const prompt = typeof parsed.prompt === "string" ? parsed.prompt.trim() : "";
               const req = normalizeReq(parsed.requirement) || fallbackReq || "none";
+              const bm = normalizeExtractedBookmark(parsed.bookmark, fallbackBookmarkUrl);
               if (prompt) {
-                return { ok: true, title, prompt, requirement: req, error: null };
+                return {
+                  ok: true,
+                  title,
+                  prompt,
+                  requirement: req,
+                  bookmarkUrl: bm.url,
+                  bookmarkTitle: bm.title,
+                  bookmarkDescription: bm.description,
+                  bookmarkTags: bm.tags,
+                  error: null
+                };
               }
             }
           } catch (_) {}
         }
 
+        const fallbackBm = normalizeExtractedBookmark(null, fallbackBookmarkUrl);
         if (cleaned) {
           return {
             ok: true,
             title: "",
             prompt: cleaned.replace(/^```[a-z]*\s*/i, "").replace(/```$/, "").trim(),
             requirement: fallbackReq || "none",
+            bookmarkUrl: fallbackBm.url,
+            bookmarkTitle: fallbackBm.title,
+            bookmarkDescription: fallbackBm.description,
+            bookmarkTags: fallbackBm.tags,
             error: null
           };
         }
-        return { ok: false, title: "", prompt: "", requirement: fallbackReq || "none", error: "Empty response from model" };
+        return {
+          ok: false,
+          title: "",
+          prompt: "",
+          requirement: fallbackReq || "none",
+          bookmarkUrl: fallbackBm.url,
+          bookmarkTitle: "",
+          bookmarkDescription: "",
+          bookmarkTags: [],
+          error: "Empty response from model"
+        };
+      }
+
+      function parseBookmarkExtractionOutput(rawText, fallbackUrl) {
+        let cleaned = typeof rawText === "string" ? rawText : "";
+        cleaned = cleaned
+          .replace(/<think>[\s\S]*?<\/think>/gi, "")
+          .replace(/<\|thought\|>[\s\S]*?(?:<\|\/thought\|>|$)/gi, "")
+          .trim();
+
+        const candidates = [];
+        const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
+        if (fenceMatch && fenceMatch[1]) {
+          candidates.push(fenceMatch[1].trim());
+        }
+        candidates.push(cleaned);
+        const firstBrace = cleaned.indexOf("{");
+        const lastBrace = cleaned.lastIndexOf("}");
+        if (firstBrace >= 0 && lastBrace > firstBrace) {
+          candidates.push(cleaned.slice(firstBrace, lastBrace + 1));
+        }
+
+        for (const cand of candidates) {
+          try {
+            const parsed = JSON.parse(cand);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              const bm = normalizeExtractedBookmark(parsed, fallbackUrl);
+              if (bm.url || bm.title) {
+                return { ok: true, ...bm, error: null };
+              }
+            }
+          } catch (_) {}
+        }
+        const fb = normalizeExtractedBookmark(null, fallbackUrl);
+        return { ok: false, ...fb, error: "Could not parse bookmark JSON from model output" };
       }
 
       if (app.ports.abortCompressShortcut) {
@@ -5261,6 +5455,95 @@
           if (activeCompressController) {
             activeCompressController.abort();
             activeCompressController = null;
+          }
+        });
+      }
+
+      if (app.ports.abortExtractBookmark) {
+        app.ports.abortExtractBookmark.subscribe(() => {
+          if (activeBookmarkExtractController) {
+            activeBookmarkExtractController.abort();
+            activeBookmarkExtractController = null;
+          }
+        });
+      }
+
+      if (app.ports.extractBookmark) {
+        app.ports.extractBookmark.subscribe(async (req) => {
+          if (activeBookmarkExtractController) {
+            activeBookmarkExtractController.abort();
+          }
+          const controller = new AbortController();
+          activeBookmarkExtractController = controller;
+          const fallbackUrl = (req && typeof req.detectedUrl === "string") ? req.detectedUrl.trim() : "";
+          const langHint = (req && typeof req.languageHint === "string" && req.languageHint) ? req.languageHint : "match the chat language";
+          const sysPrompt =
+            "You identify the main public web service/website used in a chat conversation so it can be saved as a shared server bookmark for future web_search prioritization.\n" +
+            "Return ONLY a JSON object with keys: url, title, description, tags.\n" +
+            "- url: the main public https:// service entry URL (prefer the clean service/search page URL rather than an ephemeral session link; heuristic candidate: \"" + fallbackUrl + "\").\n" +
+            "- title: concise 2-5 word service name (e.g. \"VR Train Timetables\" or \"HSL Journey Planner\").\n" +
+            "- description: 1-2 sentence description of what tasks/queries this service answers so web_search can match future requests.\n" +
+            "- tags: array of 3-8 short lowercase search keywords (include both service name and key topic terms).\n" +
+            "- Language: " + langHint + ".\n" +
+            "Output strictly valid JSON with no extra prose.";
+
+          const headers = { "Content-Type": "application/json" };
+          const apiKey = (req && typeof req.apiKey === "string") ? req.apiKey.trim() : "";
+          if (apiKey) {
+            headers["Authorization"] = "Bearer " + apiKey;
+          }
+
+          try {
+            const resp = await fetch("/v1/chat/completions", {
+              method: "POST",
+              headers,
+              signal: controller.signal,
+              body: JSON.stringify({
+                model: (req && req.model) || "rkllm",
+                stream: false,
+                temperature: 0.2,
+                max_tokens: 384,
+                enable_thinking: false,
+                chat_template_kwargs: { enable_thinking: false },
+                messages: [
+                  { role: "system", content: sysPrompt },
+                  { role: "user", content: (req && req.transcript) || "" }
+                ]
+              })
+            });
+            if (!resp.ok) {
+              const errBody = await resp.text().catch(() => "");
+              throw new Error("HTTP " + resp.status + (errBody ? ": " + errBody.slice(0, 160) : ""));
+            }
+            const data = await resp.json();
+            const content =
+              (data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) ||
+              "";
+            const result = parseBookmarkExtractionOutput(content, fallbackUrl);
+            if (activeBookmarkExtractController === controller) {
+              activeBookmarkExtractController = null;
+              if (app.ports.onBookmarkExtracted) {
+                app.ports.onBookmarkExtracted.send(result);
+              }
+            }
+          } catch (err) {
+            if (activeBookmarkExtractController === controller) {
+              activeBookmarkExtractController = null;
+            }
+            if (err && err.name === "AbortError") {
+              return;
+            }
+            warn("bookmark extraction failed", err);
+            if (app.ports.onBookmarkExtracted) {
+              app.ports.onBookmarkExtracted.send({
+                ok: false,
+                url: fallbackUrl,
+                title: "",
+                description: "",
+                tags: [],
+                error: err && err.message ? String(err.message) : "Request failed"
+              });
+            }
           }
         });
       }
@@ -5273,13 +5556,15 @@
           const controller = new AbortController();
           activeCompressController = controller;
           const fallbackReq = (req && typeof req.detectedRequirement === "string") ? req.detectedRequirement : "none";
+          const fallbackBookmarkUrl = (req && typeof req.detectedServiceUrl === "string") ? req.detectedServiceUrl.trim() : "";
           const langHint = (req && typeof req.languageHint === "string" && req.languageHint) ? req.languageHint : "match the chat language";
           const sysPrompt =
             "You compress a completed chat conversation into a single reusable prompt shortcut.\n" +
-            "Return ONLY a JSON object with keys: title, prompt, requirement.\n" +
+            "Return ONLY a JSON object with keys: title, prompt, requirement, bookmark.\n" +
             "- title: concise 2-5 word label.\n" +
             "- prompt: self-contained, generalized instruction that reproduces the successful workflow on future inputs. Replace variable user parameters (e.g. a train ID, station, city, URL, or topic) with {{Placeholder}} variables such as {{Train}} or {{Station}} so the user can fill them in each time.\n" +
             "- requirement: one of \"none\", \"text\", \"attachment\", or \"image\" (use \"image\" if the workflow needs a photo/image, \"attachment\" if it needs an attached file/document, \"text\" if the prompt uses {{Placeholder}} inputs or needs a variable text parameter, otherwise \"none\"; heuristic hint from this chat: \"" + fallbackReq + "\").\n" +
+            "- bookmark: if the workflow relies on a specific public web service/website, return {\"url\": \"https://...\", \"title\": \"...\", \"description\": \"...\", \"tags\": [\"...\"]} for that main service (heuristic URL candidate: \"" + fallbackBookmarkUrl + "\"); otherwise null.\n" +
             "- Language: " + langHint + ".\n" +
             "Output strictly valid JSON with no extra prose.";
 
@@ -5315,7 +5600,7 @@
             const content =
               (data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) ||
               "";
-            const result = parseShortcutCompressionOutput(content, fallbackReq);
+            const result = parseShortcutCompressionOutput(content, fallbackReq, fallbackBookmarkUrl);
             if (activeCompressController === controller) {
               activeCompressController = null;
               if (app.ports.onShortcutCompressed) {
@@ -5864,6 +6149,27 @@
         };
       }
 
+      function normalizeJobTurn(turn) {
+        const t = turn && typeof turn === "object" ? turn : {};
+        const stats = normalizeJobStats(t.usage, t.elapsed_ms);
+        const results = Array.isArray(t.tool_results)
+          ? t.tool_results.map((r) => ({
+              callId: String((r && r.tool_call_id) || ""),
+              name: String((r && r.name) || ""),
+              ok: r && r.ok !== undefined ? Boolean(r.ok) : true,
+              output: String((r && r.output) || ""),
+              renderedWith: String((r && r.rendered_with) || "")
+            }))
+          : [];
+        return {
+          content: typeof t.content === "string" ? t.content : "",
+          reasoning: typeof t.reasoning_content === "string" ? t.reasoning_content : "",
+          toolCalls: normalizeJobToolCalls(t.tool_calls),
+          ...stats,
+          toolResults: results
+        };
+      }
+
       function closeLocalJobStream(convId) {
         const existing = activeJobStreams.get(convId);
         if (!existing) return;
@@ -5987,8 +6293,17 @@
                     content: typeof j.content === "string" ? j.content : "",
                     reasoning: typeof j.reasoning_content === "string" ? j.reasoning_content : "",
                     toolCalls: normalizeJobToolCalls(j.tool_calls),
+                    turns: Array.isArray(j.turns) ? j.turns.map(normalizeJobTurn) : [],
                     ...stats,
                     errorMessage: errMsg
+                  });
+                } else if (ev.type === "tool_turn" && ev.turn) {
+                  app.ports.onJobEvent.send({
+                    type: "tool_turn",
+                    convId,
+                    messageId,
+                    seq: typeof ev.seq === "number" ? ev.seq : state.lastSeq,
+                    turn: normalizeJobTurn(ev.turn)
                   });
                 } else if (ev.type === "status") {
                   app.ports.onJobEvent.send({
@@ -6092,8 +6407,17 @@
             messages: (req && req.messages) || [],
             enable_thinking: Boolean(req && req.enableThinking),
             chat_template_kwargs: { enable_thinking: Boolean(req && req.enableThinking) },
-            client_request_id: clientRequestId
+            client_request_id: clientRequestId,
+            server_auto_tools: true,
+            confirm_web_tools: Boolean(req && req.confirmWebTools),
+            max_tool_rounds: 5,
+            tool_max_chars: (req && typeof req.maxOutputChars === "number" && req.maxOutputChars >= 500)
+              ? Math.floor(req.maxOutputChars)
+              : 12000
           };
+          if (req && typeof req.promptLanguage === "string" && req.promptLanguage && req.promptLanguage !== "auto") {
+            body.prompt_language = req.promptLanguage;
+          }
           if (req && typeof req.temperature === "number" && Number.isFinite(req.temperature)) {
             body.temperature = req.temperature;
           }

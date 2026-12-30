@@ -50,6 +50,7 @@ from rkllm.batches import DEFAULT_BATCHES_TTL_HOURS
 from rkllm.batches import DEFAULT_BATCHES_UPLOAD_TTL_HOURS
 from rkllm.batches import extract_document_text_from_bytes
 from rkllm.batches import parse_json_fields_lenient
+from rkllm.bookmarks import BookmarkStore
 from rkllm.chat import is_qwen3_5_model
 from rkllm.chat import is_qwen3_asr_model
 from rkllm.chat import OutputStreamParser
@@ -98,12 +99,15 @@ from rkllm.vision import VisionError
 from rkllm.web_fetch import DEFAULT_MAX_CHARS
 from rkllm.web_fetch import DEFAULT_SEARCH_MAX_RESULTS
 from rkllm.web_fetch import find_playwright_fetch_binary
+from rkllm.web_fetch import merge_bookmark_search_results
 from rkllm.web_fetch import normalize_web_fetch_actions
 from rkllm.web_fetch import normalize_web_fetch_backend
 from rkllm.web_fetch import resolve_web_search_backend
 from rkllm.web_fetch import safe_web_fetch
 from rkllm.web_fetch import safe_web_search
 from rkllm.web_fetch import WebFetchError
+from rkllm.web_fetch import WebSearchItem
+from rkllm.web_fetch import WebSearchResult
 from starlette.background import BackgroundTask
 from typing import Any
 from urllib.parse import quote
@@ -215,6 +219,8 @@ class ServerConfig:
     batches_max_gb: float = DEFAULT_BATCHES_MAX_GB
     batches_ttl_hours: float = DEFAULT_BATCHES_TTL_HOURS
     batches_upload_ttl_hours: float = DEFAULT_BATCHES_UPLOAD_TTL_HOURS
+    bookmarks_dir: str | None = None
+    persist_bookmarks: bool = True
     offline: bool = False
     show_perf: bool = False
     trace_file: str | None = None
@@ -313,6 +319,11 @@ class ChatCompletionRequest(BaseModel):
     background: bool = False
     client_request_id: str | None = None
     suspend_on_tool_call: bool = False
+    server_auto_tools: bool = False
+    confirm_web_tools: bool = False
+    max_tool_rounds: int = 5
+    tool_max_chars: int = 12000
+    prompt_language: str = ""
 
 
 class ToolResultItem(BaseModel):
@@ -383,6 +394,24 @@ class WebSearchRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=400)
     max_results: int = Field(default=DEFAULT_SEARCH_MAX_RESULTS, ge=1, le=10)
     language: str | None = None
+
+
+class BookmarkCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    url: str = Field(..., min_length=1, max_length=2048)
+    title: str = Field(default="", max_length=200)
+    description: str = Field(default="", max_length=1200)
+    tags: list[str] | str = Field(default_factory=list)
+
+
+class BookmarkUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    url: str | None = Field(default=None, min_length=1, max_length=2048)
+    title: str | None = Field(default=None, max_length=200)
+    description: str | None = Field(default=None, max_length=1200)
+    tags: list[str] | str | None = None
 
 
 class PdfExtractRequest(BaseModel):
@@ -608,6 +637,7 @@ class RKLLMServerEngine:
         prompt_cache_manager: PromptCacheManager | None = None,
         job_manager: ChatJobManager | None = None,
         batch_manager: BatchQueueManager | None = None,
+        bookmark_store: BookmarkStore | None = None,
     ):
         self.config = config
         if self.config.offline:
@@ -681,6 +711,10 @@ class RKLLMServerEngine:
                 if config.enable_batches
                 else None
             )
+        )
+        self.bookmark_store: BookmarkStore = bookmark_store or BookmarkStore(
+            bookmarks_dir=config.bookmarks_dir,
+            persist_to_disk=config.persist_bookmarks,
         )
         self._batch_worker_task: asyncio.Task[Any] | None = None
         self._batch_reaper_task: asyncio.Task[Any] | None = None
@@ -1143,6 +1177,7 @@ class RKLLMServerEngine:
                 w.event.set()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        self.bookmark_store.close()
 
     async def _run_batch_chat_turn(
         self,
@@ -3925,6 +3960,8 @@ def create_app(
                 searxng_url=engine.config.web_search_searxng_url,
                 brave_api_key=engine.config.web_search_brave_api_key,
             ),
+            "bookmarks": True,
+            "bookmarks_count": engine.bookmark_store.count(),
             "pdf_extract": engine.config.enable_pdf_extract,
             "quickjs": quickjs_available,
             "pyodide": resolved_pyodide_cache is not None,
@@ -4856,6 +4893,168 @@ def create_app(
             return _openai_error(exc.status_code, exc.message)
         return result.to_dict()
 
+    async def _run_web_search_with_bookmarks(
+        query: str,
+        *,
+        max_results: int = DEFAULT_SEARCH_MAX_RESULTS,
+        language: str | None = None,
+    ) -> dict[str, Any]:
+        clamped_max = max(1, min(10, int(max_results)))
+        bm_matches = engine.bookmark_store.search(query, limit=min(clamped_max, 5))
+        bookmark_items: list[WebSearchItem] = []
+        if bm_matches:
+            engine.bookmark_store.record_use([m.bookmark.id for m in bm_matches])
+            for match in bm_matches:
+                bm = match.bookmark
+                snippet = bm.description
+                if bm.tags:
+                    tag_str = f"[tags: {', '.join(bm.tags)}]"
+                    snippet = f"{snippet} {tag_str}".strip()
+                bookmark_items.append(
+                    WebSearchItem(
+                        title=bm.title,
+                        url=bm.url,
+                        snippet=snippet,
+                        source="bookmark",
+                    )
+                )
+
+        search_kwargs: dict[str, Any] = {
+            "max_results": clamped_max,
+            "backend": engine.config.web_search_backend,
+            "language": language,
+            "searxng_url": engine.config.web_search_searxng_url,
+            "brave_api_key": engine.config.web_search_brave_api_key,
+        }
+        try:
+            sig = inspect.signature(web_searcher)
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            )
+            if not has_var_kw:
+                search_kwargs = {
+                    k: v for k, v in search_kwargs.items() if k in sig.parameters
+                }
+        except (TypeError, ValueError):
+            pass
+
+        live_raw: Any = None
+        try:
+            live_raw = await asyncio.to_thread(web_searcher, query, **search_kwargs)
+        except WebFetchError:
+            if bookmark_items:
+                return merge_bookmark_search_results(
+                    query,
+                    bookmark_items=bookmark_items,
+                    live_result=None,
+                    max_results=clamped_max,
+                ).to_dict()
+            raise
+
+        if not bookmark_items:
+            return live_raw.to_dict()
+
+        if isinstance(live_raw, WebSearchResult):
+            live_res = live_raw
+        else:
+            raw_dict = live_raw.to_dict()
+            raw_items = raw_dict.get("results") or []
+            live_res = WebSearchResult(
+                query=str(raw_dict.get("query") or query),
+                backend=str(raw_dict.get("backend") or "ddg"),
+                results=[
+                    WebSearchItem(
+                        title=str(it.get("title") or ""),
+                        url=str(it.get("url") or ""),
+                        snippet=str(it.get("snippet") or ""),
+                        source=str(it.get("source") or ""),
+                    )
+                    for it in raw_items
+                    if isinstance(it, dict)
+                ],
+            )
+        return merge_bookmark_search_results(
+            query,
+            bookmark_items=bookmark_items,
+            live_result=live_res,
+            max_results=clamped_max,
+        ).to_dict()
+
+    @app.get(
+        "/v1/bookmarks",
+        dependencies=[Depends(verify_auth)],
+    )
+    async def list_or_search_bookmarks(
+        q: str = "",
+        limit: int = 100,
+    ):
+        clean_q = (q or "").strip()
+        if clean_q:
+            matches = engine.bookmark_store.search(clean_q, limit=limit)
+            return {
+                "bookmarks": [m.to_dict() for m in matches],
+                "total": engine.bookmark_store.count(),
+                "query": clean_q,
+            }
+        items = engine.bookmark_store.list_all(limit=limit)
+        return {
+            "bookmarks": [bm.to_dict() for bm in items],
+            "total": engine.bookmark_store.count(),
+        }
+
+    @app.post(
+        "/v1/bookmarks",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def create_or_upsert_bookmark(body: BookmarkCreateRequest):
+        try:
+            bm, created = engine.bookmark_store.upsert(
+                url=body.url,
+                title=body.title,
+                description=body.description,
+                tags=body.tags,
+            )
+        except WebFetchError as exc:
+            return _openai_error(exc.status_code, exc.message)
+        except ValueError as exc:
+            return _openai_error(409, str(exc))
+        return JSONResponse(
+            status_code=201 if created else 200,
+            content={"bookmark": bm.to_dict(), "created": created},
+        )
+
+    @app.put(
+        "/v1/bookmarks/{bookmark_id}",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def update_bookmark(bookmark_id: str, body: BookmarkUpdateRequest):
+        try:
+            bm = engine.bookmark_store.update(
+                bookmark_id,
+                url=body.url,
+                title=body.title,
+                description=body.description,
+                tags=body.tags,
+            )
+        except WebFetchError as exc:
+            return _openai_error(exc.status_code, exc.message)
+        except ValueError as exc:
+            return _openai_error(409, str(exc))
+        if bm is None:
+            return _openai_error(404, f"Bookmark '{bookmark_id}' not found.")
+        return {"bookmark": bm.to_dict()}
+
+    @app.delete(
+        "/v1/bookmarks/{bookmark_id}",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def delete_bookmark(bookmark_id: str):
+        deleted = engine.bookmark_store.delete(bookmark_id)
+        if not deleted:
+            return _openai_error(404, f"Bookmark '{bookmark_id}' not found.")
+        return {"deleted": True, "id": bookmark_id}
+
     @app.post(
         "/v1/tools/search",
         dependencies=[Depends(verify_harness_auth)],
@@ -4864,29 +5063,13 @@ def create_app(
         if engine.config.offline or not engine.config.enable_web_search:
             return _openai_error(403, "web_search tool is disabled on this server.")
         try:
-            search_kwargs: dict[str, Any] = {
-                "max_results": req.max_results,
-                "backend": engine.config.web_search_backend,
-                "language": req.language,
-                "searxng_url": engine.config.web_search_searxng_url,
-                "brave_api_key": engine.config.web_search_brave_api_key,
-            }
-            try:
-                sig = inspect.signature(web_searcher)
-                has_var_kw = any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD
-                    for p in sig.parameters.values()
-                )
-                if not has_var_kw:
-                    search_kwargs = {
-                        k: v for k, v in search_kwargs.items() if k in sig.parameters
-                    }
-            except (TypeError, ValueError):
-                pass
-            result = await asyncio.to_thread(web_searcher, req.query, **search_kwargs)
+            return await _run_web_search_with_bookmarks(
+                req.query,
+                max_results=req.max_results,
+                language=req.language,
+            )
         except WebFetchError as exc:
             return _openai_error(exc.status_code, exc.message)
-        return result.to_dict()
 
     @app.post(
         "/v1/tools/pdf",
@@ -5164,6 +5347,212 @@ def create_app(
             queue_depth=engine.queued,
         )
 
+    _SERVER_SIDE_TOOLS = frozenset({"web_search", "web_fetch", "web_browse"})
+
+    def _prompt_contains_exact_url(target_url: str, prompt: str) -> bool:
+        trimmed = target_url.strip()
+        if not trimmed or not prompt:
+            return False
+        for tok in prompt.split():
+            cleaned = tok.lstrip("([<\"'").rstrip(".,;:!?)]>\"'")
+            if cleaned == trimmed:
+                return True
+        return False
+
+    def _latest_user_prompt_text(messages: list[dict[str, Any]]) -> str:
+        for msg in reversed(messages):
+            if str(msg.get("role") or "") == "user":
+                c = msg.get("content")
+                if isinstance(c, str):
+                    return c
+                if isinstance(c, list):
+                    parts = [
+                        str(p.get("text") or "")
+                        for p in c
+                        if isinstance(p, dict) and p.get("type") == "text"
+                    ]
+                    return "\n".join(parts)
+                return ""
+        return ""
+
+    def _parse_tool_args(raw_args: Any) -> dict[str, Any]:
+        if isinstance(raw_args, dict):
+            return raw_args
+        if isinstance(raw_args, str) and raw_args.strip():
+            try:
+                parsed = json.loads(raw_args)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                pass
+        return {}
+
+    def _tool_call_signature(name: str, args: dict[str, Any], raw_args: Any) -> str:
+        norm = name.strip().lower()
+        if norm == "web_fetch":
+            return f"web_fetch:{str(args.get('url') or '').strip()}"
+        if norm == "web_browse":
+            u = str(args.get("url") or "").strip()
+            acts = normalize_web_fetch_actions(args.get("actions")) or []
+            act_str = "|".join(
+                f"{a.get('type', '')}:{a.get('target', '')}:{a.get('value', '')}:{a.get('key', '')}"
+                for a in acts
+                if isinstance(a, dict)
+            )
+            return f"web_browse:{u}::{act_str}"
+        if norm == "web_search":
+            return f"web_search:{str(args.get('query') or '').strip().lower()}"
+        return f"{norm}:{str(raw_args or '').strip()}"
+
+    def _can_auto_execute_tool_calls(
+        tool_calls: list[dict[str, Any]],
+        *,
+        req: ChatCompletionRequest,
+        latest_user_prompt: str,
+    ) -> bool:
+        if not req.server_auto_tools or not tool_calls:
+            return False
+        for tc in tool_calls:
+            fn = tc.get("function") or {}
+            name = str(fn.get("name") or "").strip()
+            if name not in _SERVER_SIDE_TOOLS:
+                return False
+            if name == "web_search":
+                if (
+                    engine.config.offline
+                    or not engine.config.enable_web_search
+                    or req.confirm_web_tools
+                ):
+                    return False
+            elif name == "web_fetch":
+                if not engine.config.enable_web_fetch:
+                    return False
+                if req.confirm_web_tools:
+                    args = _parse_tool_args(fn.get("arguments"))
+                    url = str(args.get("url") or "")
+                    if not _prompt_contains_exact_url(url, latest_user_prompt):
+                        return False
+            elif name == "web_browse":
+                if (
+                    not engine.config.enable_web_fetch
+                    or engine.config.web_fetch_backend == "http"
+                    or req.confirm_web_tools
+                ):
+                    return False
+        return True
+
+    async def _execute_server_tool_call(
+        tc: dict[str, Any],
+        *,
+        req: ChatCompletionRequest,
+        prior_signatures: set[str],
+    ) -> tuple[bool, str, str]:
+        fn = tc.get("function") or {}
+        name = str(fn.get("name") or "").strip()
+        raw_args = fn.get("arguments")
+        args = _parse_tool_args(raw_args)
+        sig_key = _tool_call_signature(name, args, raw_args)
+        if sig_key in prior_signatures:
+            if name == "web_fetch":
+                return (
+                    False,
+                    f"Duplicate web_fetch blocked: you already fetched '{args.get('url', '')}' in this turn (see result above). Copy a different URL verbatim from web_search, use web_browse to interact with page elements, or answer with the data you already have.",
+                    "",
+                )
+            if name == "web_browse":
+                return (
+                    False,
+                    f"Duplicate web_browse blocked: you already browsed '{args.get('url', '')}' with the same actions in this turn (see result above). Add or change 'actions' or answer with the data you already have.",
+                    "",
+                )
+            if name == "web_search":
+                return (
+                    False,
+                    f"Duplicate web_search blocked: you already searched for \"{args.get('query', '')}\" in this turn (see results above). Refine the query or call web_fetch on one of the returned URLs verbatim.",
+                    "",
+                )
+            return (
+                False,
+                f"Duplicate tool call blocked: you already ran '{name}' with identical arguments in this turn.",
+                "",
+            )
+        prior_signatures.add(sig_key)
+
+        if name == "web_search":
+            query = str(args.get("query") or "")
+            try:
+                max_results = min(max(1, int(args.get("max_results") or 5)), 10)
+            except (TypeError, ValueError):
+                max_results = 5
+            req_lang = str(args.get("language") or "").strip()
+            if not req_lang and req.prompt_language.strip() not in ("", "auto"):
+                req_lang = req.prompt_language.strip()
+            try:
+                data = await _run_web_search_with_bookmarks(
+                    query,
+                    max_results=max_results,
+                    language=req_lang or None,
+                )
+                return (
+                    True,
+                    str(data.get("wrapped_content") or "(no results)"),
+                    str(data.get("backend") or ""),
+                )
+            except WebFetchError as exc:
+                return (False, f"web_search error: {exc.message}", "")
+            except Exception as exc:
+                return (False, f"web_search error: {exc}", "")
+
+        if name in ("web_fetch", "web_browse"):
+            is_browse = name == "web_browse"
+            url = str(args.get("url") or "")
+            out_limit = max(500, min(int(req.tool_max_chars or 12000), 64000))
+            try:
+                max_chars = min(max(500, int(args.get("max_chars") or out_limit)), out_limit)
+            except (TypeError, ValueError):
+                max_chars = out_limit
+            try:
+                norm_actions = (
+                    normalize_web_fetch_actions(args.get("actions"))
+                    if is_browse
+                    else None
+                )
+                eff_mode = (
+                    "browser"
+                    if is_browse
+                    else normalize_web_fetch_backend(engine.config.web_fetch_backend)
+                )
+                fetch_kwargs: dict[str, Any] = {"max_chars": max_chars}
+                try:
+                    sig = inspect.signature(web_fetcher)
+                    has_var_kw = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    )
+                    if has_var_kw or "mode" in sig.parameters:
+                        fetch_kwargs["mode"] = eff_mode
+                    if norm_actions and (has_var_kw or "actions" in sig.parameters):
+                        fetch_kwargs["actions"] = norm_actions
+                except (TypeError, ValueError):
+                    pass
+                result = await asyncio.to_thread(web_fetcher, url, **fetch_kwargs)
+                data = result.to_dict()
+                return (
+                    True,
+                    str(
+                        data.get("wrapped_content")
+                        or data.get("content")
+                        or "(empty response)"
+                    ),
+                    str(data.get("rendered_with") or ""),
+                )
+            except WebFetchError as exc:
+                return (False, f"{name} error: {exc.message}", "")
+            except Exception as exc:
+                return (False, f"{name} error: {exc}", "")
+
+        return (False, f"Tool '{name}' cannot be executed on the server.", "")
+
     async def _run_chat_job(
         job: ChatJob,
         req: ChatCompletionRequest,
@@ -5188,256 +5577,368 @@ def create_app(
             trace_file=engine.config.trace_file,
         )
         try:
-            if job._cancel_requested:
-                engine.job_manager.finish_cancelled(job)
-                return
+            current_messages = list(raw_messages)
+            current_images = list(raw_images)
+            latest_user_prompt = _latest_user_prompt_text(current_messages)
+            max_rounds = max(0, min(int(req.max_tool_rounds), 10))
+            tool_round = 0
+            prior_signatures: set[str] = set()
+            last_tool_error: tuple[str, str] | None = None
+            consecutive_same_err = 0
 
-            async with engine.acquire_slot(
-                kind="chat",
-                model=target_model,
-                is_async=True,
-                waiter_id=job.job_id,
-                raw_images=raw_images or None,
-            ):
+            while True:
                 if job._cancel_requested:
                     engine.job_manager.finish_cancelled(job)
                     return
 
-                if target_model != engine.active_model_name or engine.model is None:
+                round_t0 = time.monotonic()
+                should_auto_exec = False
+                round_stats = GenerationStats()
+
+                async with engine.acquire_slot(
+                    kind="chat",
+                    model=target_model,
+                    is_async=True,
+                    waiter_id=job.job_id,
+                    raw_images=current_images or None,
+                ):
+                    if job._cancel_requested:
+                        engine.job_manager.finish_cancelled(job)
+                        return
+
+                    if target_model != engine.active_model_name or engine.model is None:
+                        engine.job_manager.publish_status(
+                            job,
+                            "switching_model",
+                            queue_position=0,
+                            queue_depth=engine.queued,
+                        )
+                        try:
+                            await engine._ensure_active_model_locked(target_model)
+                        except Exception as exc:
+                            logger.exception(
+                                "Async job %s failed switching to model '%s'",
+                                job.job_id,
+                                target_model,
+                            )
+                            err_msg = f"Failed to load model '{target_model}': {exc}"
+                            req_log.on_finish(
+                                GenerationStats(error=str(exc)),
+                                error_code=500,
+                                error_message=err_msg,
+                            )
+                            engine.job_manager.finish_failed(
+                                job,
+                                message=err_msg,
+                                error_type="server_error",
+                                code=500,
+                            )
+                            return
+
+                    if job._cancel_requested:
+                        engine.job_manager.finish_cancelled(job)
+                        return
+
+                    enable_thinking = _resolve_enable_thinking(
+                        req, engine.config.enable_thinking
+                    )
+                    prepared = prepare_chat_prompt(
+                        current_messages,
+                        template=engine.chat_template,
+                        model_name=engine._model_hint,
+                        enable_thinking=enable_thinking,
+                        tools=req.tools,
+                        tool_choice=req.tool_choice,
+                        response_format=req.response_format,
+                        hf_tokenizer=engine.hf_tokenizer,
+                    )
+                    if prepared.images and not isinstance(
+                        prepared.prompt_or_tokens, str
+                    ):
+                        err_msg = (
+                            "Multimodal image input requires a string chat template "
+                            "(chatml, gemma4, or runtime)."
+                        )
+                        engine.job_manager.finish_failed(
+                            job,
+                            message=err_msg,
+                            error_type="invalid_request_error",
+                            code=400,
+                        )
+                        return
+
+                    sampling_params = _build_sampling_params(
+                        engine.config,
+                        enable_thinking=enable_thinking,
+                        temperature=req.temperature,
+                        top_p=req.top_p,
+                        top_k=req.top_k,
+                        repeat_penalty=eff_repeat_penalty,
+                        frequency_penalty=req.frequency_penalty,
+                        presence_penalty=req.presence_penalty,
+                    )
+                    parser = OutputStreamParser(
+                        prefilled_thinking=prepared.prefilled_thinking,
+                        parse_tools=parse_tools,
+                        stop_sequences=stop_sequences,
+                    )
+                    req_log.on_start(
+                        prompt_or_tokens=prepared.prompt_or_tokens,
+                        chat_template=engine.chat_template,
+                        enable_thinking=enable_thinking,
+                        checkpoint_on=(
+                            bool(engine._checkpoint_params())
+                            and not bool(current_images)
+                        ),
+                        sampling_params=sampling_params,
+                        max_new_tokens=max_new_tokens,
+                    )
                     engine.job_manager.publish_status(
                         job,
-                        "switching_model",
+                        "vision" if current_images else "prefill",
                         queue_position=0,
                         queue_depth=engine.queued,
                     )
+                    preencoded_image = (
+                        await engine._prepare_vision_batch_if_exclusive(current_images)
+                        if current_images
+                        else None
+                    )
+                    queue, future = engine._start_generation(
+                        prompt_or_tokens=prepared.prompt_or_tokens,
+                        role=prepared.role,
+                        enable_thinking=enable_thinking,
+                        max_new_tokens=max_new_tokens,
+                        sampling_params=sampling_params,
+                        system_prompt=prepared.system_prompt,
+                        runtime_tools_json=prepared.runtime_tools_json,
+                        raw_images=current_images or None,
+                        preencoded_image=preencoded_image,
+                        prompt_cache_key=req.prompt_cache_key,
+                    )
+                    preencoded_image = None
+                    stats = GenerationStats()
+                    tool_index = 0
+                    aborted_sent = False
+
                     try:
-                        await engine._ensure_active_model_locked(target_model)
-                    except Exception as exc:
-                        logger.exception(
-                            "Async job %s failed switching to model '%s'",
-                            job.job_id,
-                            target_model,
+                        while True:
+                            if job._cancel_requested and not aborted_sent:
+                                aborted_sent = True
+                                engine.abort_current()
+                            try:
+                                kind, payload = await asyncio.wait_for(
+                                    queue.get(), timeout=0.25
+                                )
+                            except TimeoutError:
+                                continue
+                            if kind == "text":
+                                req_log.on_raw_chunk(payload)
+                                delta = parser.feed(payload)
+                                delta_tools: list[dict[str, Any]] = []
+                                for tc in delta.tool_calls:
+                                    if not req.parallel_tool_calls and tool_index >= 1:
+                                        continue
+                                    delta_tools.append(
+                                        tc.to_openai_dict(index=tool_index)
+                                    )
+                                    tool_index += 1
+                                engine.job_manager.append_delta(
+                                    job,
+                                    content=delta.content,
+                                    reasoning_content=delta.reasoning_content,
+                                    tool_calls=delta_tools or None,
+                                )
+                                if delta.stopped:
+                                    stats.stopped_by_seq = True
+                                    engine.abort_current(stopped_by_seq=True)
+                            elif kind == "error":
+                                stats.error = str(payload)
+                            elif kind == "done":
+                                stopped_flag = stats.stopped_by_seq
+                                prev_err = stats.error
+                                stats = payload
+                                stats.stopped_by_seq = stopped_flag
+                                if prev_err and not stats.error:
+                                    stats.error = prev_err
+                                break
+                    except BaseException:
+                        engine.abort_current()
+                        raise
+                    finally:
+                        # Always wait for the NPU worker thread to exit before releasing the slot.
+                        try:
+                            final_stats = await asyncio.shield(future)
+                            if not stats.prompt_tokens and final_stats.prompt_tokens:
+                                stats = final_stats
+                        except BaseException:
+                            pass
+
+                    if job._cancel_requested and not stats.stopped_by_seq:
+                        req_log.on_finish(stats, parser=parser, aborted=True)
+                        engine.job_manager.finish_cancelled(
+                            job, usage=_usage_payload(stats)
                         )
-                        err_msg = f"Failed to load model '{target_model}': {exc}"
+                        return
+
+                    if stats.error and not stats.stopped_by_seq:
+                        _err_status, err_msg, err_type, err_code = (
+                            _classify_generation_error(
+                                stats,
+                                prepared.prompt_or_tokens,
+                                engine.config.max_context_len,
+                            )
+                        )
                         req_log.on_finish(
-                            GenerationStats(error=str(exc)),
-                            error_code=500,
+                            stats,
+                            parser=parser,
+                            error_code=err_code,
                             error_message=err_msg,
                         )
                         engine.job_manager.finish_failed(
                             job,
                             message=err_msg,
-                            error_type="server_error",
-                            code=500,
+                            error_type=err_type,
+                            code=err_code,
                         )
                         return
 
-                if job._cancel_requested:
-                    engine.job_manager.finish_cancelled(job)
-                    return
-
-                enable_thinking = _resolve_enable_thinking(
-                    req, engine.config.enable_thinking
-                )
-                prepared = prepare_chat_prompt(
-                    raw_messages,
-                    template=engine.chat_template,
-                    model_name=engine._model_hint,
-                    enable_thinking=enable_thinking,
-                    tools=req.tools,
-                    tool_choice=req.tool_choice,
-                    response_format=req.response_format,
-                    hf_tokenizer=engine.hf_tokenizer,
-                )
-                # Release message list early to avoid retaining large prompts in RAM.
-                raw_messages = []
-                if prepared.images and not isinstance(prepared.prompt_or_tokens, str):
-                    err_msg = (
-                        "Multimodal image input requires a string chat template "
-                        "(chatml, gemma4, or runtime)."
+                    tail = parser.finish(
+                        truncated=_hit_length_limit(stats, max_new_tokens)
                     )
-                    engine.job_manager.finish_failed(
+                    tail_tools: list[dict[str, Any]] = []
+                    for tc in tail.tool_calls:
+                        if not req.parallel_tool_calls and tool_index >= 1:
+                            continue
+                        tail_tools.append(tc.to_openai_dict(index=tool_index))
+                        tool_index += 1
+                    engine.job_manager.append_delta(
                         job,
-                        message=err_msg,
-                        error_type="invalid_request_error",
-                        code=400,
+                        content=tail.content,
+                        reasoning_content=tail.reasoning_content,
+                        tool_calls=tail_tools or None,
                     )
-                    return
+                    if tail.stopped:
+                        stats.stopped_by_seq = True
 
-                sampling_params = _build_sampling_params(
-                    engine.config,
-                    enable_thinking=enable_thinking,
-                    temperature=req.temperature,
-                    top_p=req.top_p,
-                    top_k=req.top_k,
-                    repeat_penalty=eff_repeat_penalty,
-                    frequency_penalty=req.frequency_penalty,
-                    presence_penalty=req.presence_penalty,
-                )
-                parser = OutputStreamParser(
-                    prefilled_thinking=prepared.prefilled_thinking,
-                    parse_tools=parse_tools,
-                    stop_sequences=stop_sequences,
-                )
-                req_log.on_start(
-                    prompt_or_tokens=prepared.prompt_or_tokens,
-                    chat_template=engine.chat_template,
-                    enable_thinking=enable_thinking,
-                    checkpoint_on=(
-                        bool(engine._checkpoint_params()) and not bool(raw_images)
-                    ),
-                    sampling_params=sampling_params,
-                    max_new_tokens=max_new_tokens,
-                )
+                    reason = _finish_reason(
+                        stats,
+                        max_new_tokens,
+                        has_tool_calls=(tool_index > 0),
+                        truncated_tool_call=parser.truncated_tool_call,
+                    )
+                    req_log.on_finish(stats, finish_reason=reason, parser=parser)
+                    round_stats = stats
+
+                    should_auto_exec = (
+                        tool_index > 0
+                        and not parser.truncated_tool_call
+                        and tool_round < max_rounds
+                        and _can_auto_execute_tool_calls(
+                            job.tool_calls,
+                            req=req,
+                            latest_user_prompt=latest_user_prompt,
+                        )
+                    )
+                    if not should_auto_exec:
+                        if (
+                            tool_index > 0
+                            and not parser.truncated_tool_call
+                            and req.suspend_on_tool_call
+                        ):
+                            engine.job_manager.suspend_for_tool(
+                                job,
+                                finish_reason=reason,
+                                usage=_usage_payload(stats),
+                            )
+                        else:
+                            engine.job_manager.finish_completed(
+                                job,
+                                finish_reason=reason,
+                                usage=_usage_payload(stats),
+                            )
+                        return
+
+                # Execute server-side tools outside the NPU slot so other requests aren't blocked.
                 engine.job_manager.publish_status(
                     job,
-                    "vision" if raw_images else "prefill",
+                    "running_tool",
                     queue_position=0,
                     queue_depth=engine.queued,
                 )
-                preencoded_image = (
-                    await engine._prepare_vision_batch_if_exclusive(raw_images)
-                    if raw_images
-                    else None
+                tool_results: list[dict[str, Any]] = []
+                assistant_msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": job.content or "",
+                }
+                if job.tool_calls:
+                    assistant_msg["tool_calls"] = list(job.tool_calls)
+                current_messages.append(assistant_msg)
+
+                for tc in list(job.tool_calls):
+                    fn = tc.get("function") or {}
+                    tc_name = str(fn.get("name") or "")
+                    tc_id = str(tc.get("id") or "")
+                    ok, output, rendered_with = await _execute_server_tool_call(
+                        tc, req=req, prior_signatures=prior_signatures
+                    )
+                    if not ok:
+                        err_pair = (tc_name, output)
+                        if last_tool_error == err_pair:
+                            consecutive_same_err += 1
+                        else:
+                            last_tool_error = err_pair
+                            consecutive_same_err = 1
+                    else:
+                        last_tool_error = None
+                        consecutive_same_err = 0
+
+                    tool_results.append(
+                        {
+                            "tool_call_id": tc_id,
+                            "name": tc_name,
+                            "ok": ok,
+                            "output": output,
+                            "rendered_with": rendered_with,
+                        }
+                    )
+                    tool_msg: dict[str, Any] = {
+                        "role": "tool",
+                        "content": output,
+                    }
+                    if tc_id:
+                        tool_msg["tool_call_id"] = tc_id
+                    if tc_name:
+                        tool_msg["name"] = tc_name
+                    current_messages.append(tool_msg)
+
+                if isinstance(job.request_payload, dict):
+                    job.request_payload["messages"] = list(current_messages)
+
+                round_elapsed_ms = max(
+                    0, int(round((time.monotonic() - round_t0) * 1000.0))
                 )
-                queue, future = engine._start_generation(
-                    prompt_or_tokens=prepared.prompt_or_tokens,
-                    role=prepared.role,
-                    enable_thinking=enable_thinking,
-                    max_new_tokens=max_new_tokens,
-                    sampling_params=sampling_params,
-                    system_prompt=prepared.system_prompt,
-                    runtime_tools_json=prepared.runtime_tools_json,
-                    raw_images=raw_images or None,
-                    preencoded_image=preencoded_image,
-                    prompt_cache_key=req.prompt_cache_key,
-                )
-                # Drop decoded image buffers once passed to worker thread.
-                raw_images = []
-                preencoded_image = None
-                stats = GenerationStats()
-                tool_index = 0
-                aborted_sent = False
-
-                try:
-                    while True:
-                        if job._cancel_requested and not aborted_sent:
-                            aborted_sent = True
-                            engine.abort_current()
-                        try:
-                            kind, payload = await asyncio.wait_for(
-                                queue.get(), timeout=0.25
-                            )
-                        except TimeoutError:
-                            continue
-                        if kind == "text":
-                            req_log.on_raw_chunk(payload)
-                            delta = parser.feed(payload)
-                            delta_tools: list[dict[str, Any]] = []
-                            for tc in delta.tool_calls:
-                                if not req.parallel_tool_calls and tool_index >= 1:
-                                    continue
-                                delta_tools.append(tc.to_openai_dict(index=tool_index))
-                                tool_index += 1
-                            engine.job_manager.append_delta(
-                                job,
-                                content=delta.content,
-                                reasoning_content=delta.reasoning_content,
-                                tool_calls=delta_tools or None,
-                            )
-                            if delta.stopped:
-                                stats.stopped_by_seq = True
-                                engine.abort_current(stopped_by_seq=True)
-                        elif kind == "error":
-                            stats.error = str(payload)
-                        elif kind == "done":
-                            stopped_flag = stats.stopped_by_seq
-                            prev_err = stats.error
-                            stats = payload
-                            stats.stopped_by_seq = stopped_flag
-                            if prev_err and not stats.error:
-                                stats.error = prev_err
-                            break
-                except BaseException:
-                    engine.abort_current()
-                    raise
-                finally:
-                    # Always wait for the NPU worker thread to exit before releasing the slot.
-                    try:
-                        final_stats = await asyncio.shield(future)
-                        if not stats.prompt_tokens and final_stats.prompt_tokens:
-                            stats = final_stats
-                    except BaseException:
-                        pass
-
-                if job._cancel_requested and not stats.stopped_by_seq:
-                    req_log.on_finish(stats, parser=parser, aborted=True)
-                    engine.job_manager.finish_cancelled(
-                        job, usage=_usage_payload(stats)
-                    )
-                    return
-
-                if stats.error and not stats.stopped_by_seq:
-                    _err_status, err_msg, err_type, err_code = (
-                        _classify_generation_error(
-                            stats,
-                            prepared.prompt_or_tokens,
-                            engine.config.max_context_len,
-                        )
-                    )
-                    req_log.on_finish(
-                        stats,
-                        parser=parser,
-                        error_code=err_code,
-                        error_message=err_msg,
-                    )
-                    engine.job_manager.finish_failed(
-                        job,
-                        message=err_msg,
-                        error_type=err_type,
-                        code=err_code,
-                    )
-                    return
-
-                tail = parser.finish(truncated=_hit_length_limit(stats, max_new_tokens))
-                tail_tools: list[dict[str, Any]] = []
-                for tc in tail.tool_calls:
-                    if not req.parallel_tool_calls and tool_index >= 1:
-                        continue
-                    tail_tools.append(tc.to_openai_dict(index=tool_index))
-                    tool_index += 1
-                engine.job_manager.append_delta(
+                engine.job_manager.commit_server_tool_turn(
                     job,
-                    content=tail.content,
-                    reasoning_content=tail.reasoning_content,
-                    tool_calls=tail_tools or None,
+                    tool_results=tool_results,
+                    usage=_usage_payload(round_stats),
+                    elapsed_ms=round_elapsed_ms,
                 )
-                if tail.stopped:
-                    stats.stopped_by_seq = True
 
-                reason = _finish_reason(
-                    stats,
-                    max_new_tokens,
-                    has_tool_calls=(tool_index > 0),
-                    truncated_tool_call=parser.truncated_tool_call,
-                )
-                req_log.on_finish(stats, finish_reason=reason, parser=parser)
-                if (
-                    tool_index > 0
-                    and not parser.truncated_tool_call
-                    and req.suspend_on_tool_call
-                ):
-                    engine.job_manager.suspend_for_tool(
-                        job,
-                        finish_reason=reason,
-                        usage=_usage_payload(stats),
+                if job._cancel_requested:
+                    engine.job_manager.finish_cancelled(
+                        job, usage=_usage_payload(round_stats)
                     )
-                else:
+                    return
+                if consecutive_same_err >= 3:
                     engine.job_manager.finish_completed(
                         job,
-                        finish_reason=reason,
-                        usage=_usage_payload(stats),
+                        finish_reason="stop",
+                        usage=_usage_payload(round_stats),
                     )
+                    return
+
+                tool_round += 1
         except asyncio.CancelledError:
             if not job.is_terminal:
                 engine.job_manager.finish_cancelled(job)

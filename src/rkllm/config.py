@@ -229,6 +229,7 @@ class ServeFileConfig:
     batches_max_gb: float | None = None
     batches_ttl_hours: float | None = None
     batches_upload_ttl_hours: float | None = None
+    bookmarks_dir: str | None = None
     asr_backend: str | None = None
     asr_model_dir: str | None = None
     asr_vad_model: str | None = None
@@ -812,6 +813,7 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
             if "batches_upload_ttl_hours" in server_sec
             else None
         ),
+        bookmarks_dir=_resolve_path_value(server_sec.get("bookmarks_dir"), base_dir),
         asr_backend=(
             str(server_sec["asr_backend"]).strip().lower()
             if server_sec.get("asr_backend") is not None

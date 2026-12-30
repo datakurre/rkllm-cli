@@ -85,6 +85,12 @@ port compressShortcut : Encode.Value -> Cmd msg
 port abortCompressShortcut : () -> Cmd msg
 
 
+port extractBookmark : Encode.Value -> Cmd msg
+
+
+port abortExtractBookmark : () -> Cmd msg
+
+
 port onStreamEvent : (Encode.Value -> msg) -> Sub msg
 
 
@@ -128,6 +134,9 @@ port onAudioEvent : (Encode.Value -> msg) -> Sub msg
 
 
 port onShortcutCompressed : (Encode.Value -> msg) -> Sub msg
+
+
+port onBookmarkExtracted : (Encode.Value -> msg) -> Sub msg
 
 
 
@@ -176,6 +185,34 @@ type alias Shortcut =
     }
 
 
+type alias ServerBookmark =
+    { id : String
+    , url : String
+    , title : String
+    , description : String
+    , tags : List String
+    , useCount : Int
+    }
+
+
+type BookmarkModalMode
+    = BookmarkCreateMode
+    | BookmarkEditMode String
+    | BookmarkExtractMode
+
+
+type alias BookmarkModalState =
+    { mode : BookmarkModalMode
+    , url : String
+    , title : String
+    , description : String
+    , tagsText : String
+    , extracting : Bool
+    , saving : Bool
+    , error : Maybe String
+    }
+
+
 type ShortcutModalMode
     = ShortcutCreateMode
     | ShortcutEditMode String
@@ -191,6 +228,11 @@ type alias ShortcutModalState =
     , compressError : Maybe String
     , refineInstruction : String
     , sourceConvId : Maybe String
+    , bookmarkEnabled : Bool
+    , bookmarkUrl : String
+    , bookmarkTitle : String
+    , bookmarkDescription : String
+    , bookmarkTagsText : String
     }
 
 
@@ -526,6 +568,8 @@ type alias HealthInfo =
     , webFetchBrowser : Bool
     , webSearch : Bool
     , webSearchBackend : String
+    , bookmarks : Bool
+    , bookmarksCount : Int
     , quickjs : Bool
     , pyodide : Bool
     , pyodideCacheMode : String
@@ -621,6 +665,10 @@ type alias Model =
     , armedShortcutInputs : Dict String String
     , voiceTargetShortcutField : Maybe String
     , shortcutModal : Maybe ShortcutModalState
+    , bookmarks : List ServerBookmark
+    , bookmarksLoading : Bool
+    , bookmarkSearchQuery : String
+    , bookmarkModal : Maybe BookmarkModalState
     }
 
 
@@ -830,6 +878,10 @@ init rawFlags =
             , armedShortcutInputs = Dict.empty
             , voiceTargetShortcutField = Nothing
             , shortcutModal = Nothing
+            , bookmarks = []
+            , bookmarksLoading = False
+            , bookmarkSearchQuery = ""
+            , bookmarkModal = Nothing
             }
 
         reattachCmds =
@@ -874,6 +926,27 @@ type Msg
     | StartCompressShortcut
     | RefineCompressShortcut
     | ShortcutCompressedReceived Encode.Value
+    | ToggleShortcutModalBookmark
+    | UpdateShortcutModalBookmarkUrl String
+    | UpdateShortcutModalBookmarkTitle String
+    | UpdateShortcutModalBookmarkDesc String
+    | UpdateShortcutModalBookmarkTags String
+    | RefreshBookmarks
+    | GotBookmarks (Result Http.Error (List ServerBookmark))
+    | UpdateBookmarkSearchQuery String
+    | OpenCreateBookmarkModal
+    | OpenEditBookmarkModal ServerBookmark
+    | StartBookmarkService
+    | CloseBookmarkModal
+    | UpdateBookmarkModalUrl String
+    | UpdateBookmarkModalTitle String
+    | UpdateBookmarkModalDesc String
+    | UpdateBookmarkModalTags String
+    | SaveBookmarkModal
+    | GotSavedBookmark Bool (Result Http.Error ServerBookmark)
+    | DeleteBookmark ServerBookmark
+    | GotDeletedBookmark String (Result Http.Error ())
+    | BookmarkExtractedReceived Encode.Value
     | AbortGeneration
     | RemoveQueuedPrompt Int
     | StartEditQueuedPrompt Int
@@ -908,6 +981,8 @@ type Msg
     | DownloadChatPhotoMetadata String String
     | DownloadRawOutput String String String
     | NewChat
+    | RetryPrompt Int
+    | ForkAtMessage Int
     | SelectChat String
     | CloseChatTab String
     | DeleteChat String
@@ -1034,8 +1109,15 @@ update msg model =
 
                     else
                         Cmd.none
+
+                bmCmd =
+                    if info.bookmarks && not model.bookmarksLoading && (List.isEmpty model.bookmarks || info.bookmarksCount /= List.length model.bookmarks) then
+                        fetchBookmarksCmd (effectiveApiKey nextModel)
+
+                    else
+                        Cmd.none
             in
-            ( nextModel, pyCmd )
+            ( nextModel, Cmd.batch [ pyCmd, bmCmd ] )
 
         GotHealth (Err _) ->
             ( { model | health = HealthError HealthDisconnected }, Cmd.none )
@@ -1061,8 +1143,15 @@ update msg model =
 
                             else
                                 Cmd.none
+
+                        bmCmd =
+                            if info.bookmarks && not model.bookmarksLoading && info.bookmarksCount /= List.length model.bookmarks then
+                                fetchBookmarksCmd (effectiveApiKey nextModel)
+
+                            else
+                                Cmd.none
                     in
-                    ( nextModel, pyCmd )
+                    ( nextModel, Cmd.batch [ pyCmd, bmCmd ] )
 
                 Ok Nothing ->
                     ( { model | health = HealthError HealthOffline }, Cmd.none )
@@ -1278,12 +1367,23 @@ update msg model =
                         , compressError = Nothing
                         , refineInstruction = ""
                         , sourceConvId = Nothing
+                        , bookmarkEnabled = False
+                        , bookmarkUrl = ""
+                        , bookmarkTitle = ""
+                        , bookmarkDescription = ""
+                        , bookmarkTagsText = ""
                         }
               }
             , Cmd.none
             )
 
         OpenEditShortcutModal sc ->
+            let
+                detectedUrl =
+                    extractUrlsFromText sc.prompt
+                        |> List.head
+                        |> Maybe.withDefault ""
+            in
             ( { model
                 | shortcutModal =
                     Just
@@ -1295,6 +1395,11 @@ update msg model =
                         , compressError = Nothing
                         , refineInstruction = ""
                         , sourceConvId = Nothing
+                        , bookmarkEnabled = False
+                        , bookmarkUrl = detectedUrl
+                        , bookmarkTitle = sc.title
+                        , bookmarkDescription = ""
+                        , bookmarkTagsText = ""
                         }
               }
             , Cmd.none
@@ -1436,8 +1541,30 @@ update msg model =
                                     , shortcutModal = Nothing
                                     , statusNotice = Just (t.shortcutSavedNotice cleanTitle)
                                 }
+
+                            bmUrl =
+                                String.trim modal.bookmarkUrl
+
+                            bmCmd =
+                                if modal.bookmarkEnabled && not (String.isEmpty bmUrl) then
+                                    postBookmarkCmd
+                                        (effectiveApiKey updated)
+                                        False
+                                        { url = bmUrl
+                                        , title =
+                                            if String.isEmpty (String.trim modal.bookmarkTitle) then
+                                                cleanTitle
+
+                                            else
+                                                String.trim modal.bookmarkTitle
+                                        , description = String.trim modal.bookmarkDescription
+                                        , tags = splitCommaTags modal.bookmarkTagsText
+                                        }
+
+                                else
+                                    Cmd.none
                         in
-                        ( updated, persist updated )
+                        ( updated, Cmd.batch [ persist updated, bmCmd ] )
 
                 Nothing ->
                     ( model, Cmd.none )
@@ -1458,6 +1585,11 @@ update msg model =
                     fallbackTitle =
                         truncateTitle (conversationTitle t conv)
 
+                    detectedUrl =
+                        extractConversationServiceUrls conv
+                            |> List.head
+                            |> Maybe.withDefault ""
+
                     modalState =
                         { mode = ShortcutCompressMode
                         , title = fallbackTitle
@@ -1467,6 +1599,11 @@ update msg model =
                         , compressError = Nothing
                         , refineInstruction = ""
                         , sourceConvId = Just conv.id
+                        , bookmarkEnabled = not (String.isEmpty detectedUrl)
+                        , bookmarkUrl = detectedUrl
+                        , bookmarkTitle = fallbackTitle
+                        , bookmarkDescription = ""
+                        , bookmarkTagsText = ""
                         }
 
                     payload =
@@ -1536,6 +1673,38 @@ update msg model =
                                     nextReq =
                                         res.requirement
                                             |> Maybe.withDefault modal.requirement
+
+                                    nextBmUrl =
+                                        if String.isEmpty (String.trim res.bookmarkUrl) then
+                                            modal.bookmarkUrl
+
+                                        else
+                                            String.trim res.bookmarkUrl
+
+                                    nextBmTitle =
+                                        if String.isEmpty (String.trim res.bookmarkTitle) then
+                                            if String.isEmpty (String.trim modal.bookmarkTitle) then
+                                                nextTitle
+
+                                            else
+                                                modal.bookmarkTitle
+
+                                        else
+                                            String.trim res.bookmarkTitle
+
+                                    nextBmDesc =
+                                        if String.isEmpty (String.trim res.bookmarkDescription) then
+                                            modal.bookmarkDescription
+
+                                        else
+                                            String.trim res.bookmarkDescription
+
+                                    nextBmTags =
+                                        if List.isEmpty res.bookmarkTags then
+                                            modal.bookmarkTagsText
+
+                                        else
+                                            String.join ", " res.bookmarkTags
                                 in
                                 ( { model
                                     | shortcutModal =
@@ -1547,6 +1716,11 @@ update msg model =
                                                 , compressing = False
                                                 , compressError = Nothing
                                                 , refineInstruction = ""
+                                                , bookmarkEnabled = modal.bookmarkEnabled || not (String.isEmpty nextBmUrl)
+                                                , bookmarkUrl = nextBmUrl
+                                                , bookmarkTitle = nextBmTitle
+                                                , bookmarkDescription = nextBmDesc
+                                                , bookmarkTagsText = nextBmTags
                                             }
                                   }
                                 , Cmd.none
@@ -1573,6 +1747,257 @@ update msg model =
                                             , compressError = Just t.shortcutCompressFailed
                                         }
                               }
+                            , Cmd.none
+                            )
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        ToggleShortcutModalBookmark ->
+            ( updateShortcutModal (\m -> { m | bookmarkEnabled = not m.bookmarkEnabled }) model, Cmd.none )
+
+        UpdateShortcutModalBookmarkUrl val ->
+            ( updateShortcutModal (\m -> { m | bookmarkUrl = val }) model, Cmd.none )
+
+        UpdateShortcutModalBookmarkTitle val ->
+            ( updateShortcutModal (\m -> { m | bookmarkTitle = val }) model, Cmd.none )
+
+        UpdateShortcutModalBookmarkDesc val ->
+            ( updateShortcutModal (\m -> { m | bookmarkDescription = val }) model, Cmd.none )
+
+        UpdateShortcutModalBookmarkTags val ->
+            ( updateShortcutModal (\m -> { m | bookmarkTagsText = val }) model, Cmd.none )
+
+        RefreshBookmarks ->
+            ( { model | bookmarksLoading = True }
+            , fetchBookmarksCmd (effectiveApiKey model)
+            )
+
+        GotBookmarks (Ok items) ->
+            ( { model | bookmarks = items, bookmarksLoading = False }, Cmd.none )
+
+        GotBookmarks (Err _) ->
+            ( { model | bookmarksLoading = False }, Cmd.none )
+
+        UpdateBookmarkSearchQuery q ->
+            ( { model | bookmarkSearchQuery = q }, Cmd.none )
+
+        OpenCreateBookmarkModal ->
+            ( { model
+                | bookmarkModal =
+                    Just
+                        { mode = BookmarkCreateMode
+                        , url = ""
+                        , title = ""
+                        , description = ""
+                        , tagsText = ""
+                        , extracting = False
+                        , saving = False
+                        , error = Nothing
+                        }
+              }
+            , Cmd.none
+            )
+
+        OpenEditBookmarkModal bm ->
+            ( { model
+                | bookmarkModal =
+                    Just
+                        { mode = BookmarkEditMode bm.id
+                        , url = bm.url
+                        , title = bm.title
+                        , description = bm.description
+                        , tagsText = String.join ", " bm.tags
+                        , extracting = False
+                        , saving = False
+                        , error = Nothing
+                        }
+              }
+            , Cmd.none
+            )
+
+        StartBookmarkService ->
+            let
+                conv =
+                    activeConversation model
+
+                detectedUrl =
+                    extractConversationServiceUrls conv
+                        |> List.head
+                        |> Maybe.withDefault ""
+
+                fallbackTitle =
+                    truncateTitle (conversationTitle t conv)
+
+                modalState =
+                    { mode = BookmarkExtractMode
+                    , url = detectedUrl
+                    , title = fallbackTitle
+                    , description = ""
+                    , tagsText = ""
+                    , extracting = True
+                    , saving = False
+                    , error = Nothing
+                    }
+
+                payload =
+                    encodeBookmarkExtractRequest model conv detectedUrl
+            in
+            ( { model | bookmarkModal = Just modalState }
+            , extractBookmark payload
+            )
+
+        CloseBookmarkModal ->
+            ( { model | bookmarkModal = Nothing }
+            , abortExtractBookmark ()
+            )
+
+        UpdateBookmarkModalUrl val ->
+            ( updateBookmarkModal (\m -> { m | url = val, error = Nothing }) model, Cmd.none )
+
+        UpdateBookmarkModalTitle val ->
+            ( updateBookmarkModal (\m -> { m | title = val, error = Nothing }) model, Cmd.none )
+
+        UpdateBookmarkModalDesc val ->
+            ( updateBookmarkModal (\m -> { m | description = val }) model, Cmd.none )
+
+        UpdateBookmarkModalTags val ->
+            ( updateBookmarkModal (\m -> { m | tagsText = val }) model, Cmd.none )
+
+        SaveBookmarkModal ->
+            case model.bookmarkModal of
+                Just modal ->
+                    let
+                        cleanUrl =
+                            String.trim modal.url
+                    in
+                    if modal.saving || String.isEmpty cleanUrl then
+                        ( model, Cmd.none )
+
+                    else
+                        let
+                            payload =
+                                { url = cleanUrl
+                                , title = String.trim modal.title
+                                , description = String.trim modal.description
+                                , tags = splitCommaTags modal.tagsText
+                                }
+
+                            cmd =
+                                case modal.mode of
+                                    BookmarkEditMode bmId ->
+                                        putBookmarkCmd (effectiveApiKey model) bmId payload
+
+                                    _ ->
+                                        postBookmarkCmd (effectiveApiKey model) True payload
+                        in
+                        ( updateBookmarkModal (\m -> { m | saving = True, error = Nothing }) model
+                        , cmd
+                        )
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        GotSavedBookmark closeModal (Ok saved) ->
+            let
+                updatedList =
+                    saved :: List.filter (\b -> b.id /= saved.id && b.url /= saved.url) model.bookmarks
+
+                nextModal =
+                    if closeModal then
+                        Nothing
+
+                    else
+                        model.bookmarkModal
+            in
+            ( { model
+                | bookmarks = updatedList
+                , bookmarkModal = nextModal
+                , statusNotice = Just (t.bookmarkSavedNotice saved.title)
+              }
+            , fetchHealth
+            )
+
+        GotSavedBookmark closeModal (Err _) ->
+            if closeModal then
+                ( updateBookmarkModal (\m -> { m | saving = False, error = Just t.bookmarkSaveFailed }) model
+                , Cmd.none
+                )
+
+            else
+                ( { model | errorBanner = Just t.bookmarkSaveFailed }, Cmd.none )
+
+        DeleteBookmark bm ->
+            ( { model | bookmarks = List.filter (\b -> b.id /= bm.id) model.bookmarks }
+            , deleteBookmarkCmd (effectiveApiKey model) bm.id bm.title
+            )
+
+        GotDeletedBookmark bmTitle (Ok ()) ->
+            ( { model | statusNotice = Just (t.bookmarkDeletedNotice bmTitle) }, fetchHealth )
+
+        GotDeletedBookmark _ (Err _) ->
+            ( model, fetchBookmarksCmd (effectiveApiKey model) )
+
+        BookmarkExtractedReceived rawVal ->
+            case model.bookmarkModal of
+                Just modal ->
+                    case Decode.decodeValue bookmarkExtractResultDecoder rawVal of
+                        Ok res ->
+                            let
+                                nextUrl =
+                                    if String.isEmpty (String.trim res.url) then
+                                        modal.url
+
+                                    else
+                                        String.trim res.url
+
+                                nextTitle =
+                                    if String.isEmpty (String.trim res.title) then
+                                        modal.title
+
+                                    else
+                                        String.trim res.title
+
+                                nextDesc =
+                                    if String.isEmpty (String.trim res.description) then
+                                        modal.description
+
+                                    else
+                                        String.trim res.description
+
+                                nextTags =
+                                    if List.isEmpty res.tags then
+                                        modal.tagsText
+
+                                    else
+                                        String.join ", " res.tags
+
+                                nextErr =
+                                    if res.ok then
+                                        Nothing
+
+                                    else
+                                        Just (Maybe.withDefault t.bookmarkExtractFailed res.error)
+                            in
+                            ( { model
+                                | bookmarkModal =
+                                    Just
+                                        { modal
+                                            | url = nextUrl
+                                            , title = nextTitle
+                                            , description = nextDesc
+                                            , tagsText = nextTags
+                                            , extracting = False
+                                            , error = nextErr
+                                        }
+                              }
+                            , Cmd.none
+                            )
+
+                        Err _ ->
+                            ( updateBookmarkModal
+                                (\m -> { m | extracting = False, error = Just t.bookmarkExtractFailed })
+                                model
                             , Cmd.none
                             )
 
@@ -2458,7 +2883,148 @@ update msg model =
                             , toolRound = 0
                         }
                 in
-                ( updated, Cmd.batch [ persist updated, resetPythonSandbox () ] )
+                (updated, Cmd.batch [ persist updated, resetPythonSandbox () ])
+
+        RetryPrompt userMsgId ->
+            let
+                conv =
+                    activeConversation model
+            in
+            if isBusy model then
+                ( model, Cmd.none )
+
+            else
+                case List.head (List.filter (\m -> m.id == userMsgId && m.role == UserRole) conv.messages) of
+                    Nothing ->
+                        ( model, Cmd.none )
+
+                    Just targetUserMsg ->
+                        let
+                            takeBefore targetId msgs =
+                                case msgs of
+                                    [] ->
+                                        []
+
+                                    m :: rest ->
+                                        if m.id == targetId then
+                                            []
+
+                                        else
+                                            m :: takeBefore targetId rest
+
+                            prefixMsgs =
+                                takeBefore userMsgId conv.messages
+
+                            newUserMsg =
+                                { targetUserMsg | id = model.nextMsgId }
+
+                            newAssistantMsg =
+                                emptyAssistantMessage (model.nextMsgId + 1)
+
+                            updatedConvs =
+                                List.map
+                                    (\c ->
+                                        if c.id == model.activeId then
+                                            { c
+                                                | messages = prefixMsgs ++ [ newUserMsg, newAssistantMsg ]
+                                                , queuedPrompts = []
+                                            }
+
+                                        else
+                                            c
+                                    )
+                                    model.conversations
+
+                            updatedModel =
+                                { model
+                                    | conversations = updatedConvs
+                                    , nextMsgId = model.nextMsgId + 2
+                                    , streaming = True
+                                    , runningTool = Nothing
+                                    , toolQueue = []
+                                    , pendingApproval = Nothing
+                                    , toolRound = 0
+                                    , lastUserPrompt = targetUserMsg.content
+                                    , errorBanner = Nothing
+                                    , statusNotice = Nothing
+                                    , lastDeletedChat = Nothing
+                                    , copiedBlockId = Nothing
+                                    , lastToolError = Nothing
+                                    , consecutiveSameToolError = 0
+                                }
+                        in
+                        launchAssistantStream True newAssistantMsg.id updatedModel
+
+        ForkAtMessage forkMsgId ->
+            if not (canSwitchChat model) then
+                ( model, Cmd.none )
+
+            else
+                let
+                    conv =
+                        activeConversation model
+
+                    takeThrough targetId msgs =
+                        case msgs of
+                            [] ->
+                                []
+
+                            m :: rest ->
+                                if m.id == targetId then
+                                    [ m ]
+
+                                else
+                                    m :: takeThrough targetId rest
+
+                    sliced =
+                        takeThrough forkMsgId conv.messages
+                in
+                if List.isEmpty sliced then
+                    ( model, Cmd.none )
+
+                else
+                    let
+                        forkedMsgs =
+                            List.indexedMap (\i m -> { m | id = model.nextMsgId + i }) sliced
+
+                        newId =
+                            "chat-" ++ String.fromInt model.nextConvSeq
+
+                        newTitle =
+                            if String.isEmpty (String.trim conv.title) then
+                                ""
+
+                            else
+                                t.forkChatName (conversationTitle t conv)
+
+                        newConv =
+                            { id = newId
+                            , title = newTitle
+                            , messages = forkedMsgs
+                            , pendingJob = Nothing
+                            , queuedPrompts = []
+                            }
+
+                        updated =
+                            { model
+                                | conversations = newConv :: model.conversations
+                                , activeId = newId
+                                , openTabIds = model.openTabIds ++ [ newId ]
+                                , nextConvSeq = model.nextConvSeq + 1
+                                , nextMsgId = model.nextMsgId + List.length forkedMsgs
+                                , draft = ""
+                                , pendingPhotos = []
+                                , armedShortcut = Nothing
+                                , armedShortcutInputs = Dict.empty
+                                , errorBanner = Nothing
+                                , statusNotice = Just t.forkedChatNotice
+                                , lastDeletedChat = Nothing
+                                , sidebarOpen = False
+                                , toolRound = 0
+                                , copiedBlockId = Nothing
+                            }
+                    in
+                    ( updated, Cmd.batch [ persist updated, scrollBottom False ] )
 
         SelectChat cid ->
             if not (canSwitchChat model) then
@@ -3793,6 +4359,7 @@ launchAssistantStream forceScroll placeholderId model =
                 , tools = enabledTools
                 , attachedFiles = model.attachedFiles
                 , includeImages = targetHasVision
+                , maxOutputChars = maxToolOutputChars model
                 }
     in
     if useAsyncJobs then
@@ -4221,6 +4788,134 @@ updateConvMessage convId msgId fn model =
     }
 
 
+countTurnsAfterLastUser : Int -> List ChatMessage -> Int
+countTurnsAfterLastUser activeMsgId msgs =
+    let
+        afterLastUser =
+            msgs
+                |> List.reverse
+                |> takeWhileNotUser []
+
+        takeWhileNotUser acc list =
+            case list of
+                [] ->
+                    acc
+
+                m :: rest ->
+                    if m.role == UserRole then
+                        acc
+
+                    else
+                        takeWhileNotUser (m :: acc) rest
+    in
+    afterLastUser
+        |> List.filter (\m -> m.role == AssistantRole && m.id /= activeMsgId)
+        |> List.length
+
+
+applyServerToolTurn : String -> Int -> JobTurn -> Model -> ( Model, Int )
+applyServerToolTurn convId seq turn model =
+    case conversationById convId model |> Maybe.andThen .pendingJob of
+        Nothing ->
+            ( model, 0 )
+
+        Just pj ->
+            let
+                currentMsgId =
+                    pj.messageId
+
+                toolMsgs =
+                    List.indexedMap
+                        (\i res ->
+                            { id = model.nextMsgId + i
+                            , role = ToolRole
+                            , content = res.output
+                            , reasoning = ""
+                            , stats = Nothing
+                            , toolCalls = []
+                            , toolCallId =
+                                if String.isEmpty res.callId then
+                                    Nothing
+
+                                else
+                                    Just res.callId
+                            , toolName =
+                                if String.isEmpty res.name then
+                                    Nothing
+
+                                else
+                                    Just res.name
+                            , toolOk = res.ok
+                            , images = []
+                            , generatedFiles = []
+                            , photoRefs = []
+                            , batchId = Nothing
+                            }
+                        )
+                        turn.toolResults
+
+                nextAssistantId =
+                    model.nextMsgId + List.length toolMsgs
+
+                nextAssistantMsg =
+                    emptyAssistantMessage nextAssistantId
+
+                updatedModel =
+                    { model
+                        | conversations =
+                            List.map
+                                (\c ->
+                                    if c.id == convId then
+                                        let
+                                            updatedMsgs =
+                                                List.map
+                                                    (\m ->
+                                                        if m.id == currentMsgId then
+                                                            { m
+                                                                | content = turn.content
+                                                                , reasoning = turn.reasoning
+                                                                , toolCalls = turn.toolCalls
+                                                                , stats = Just turn.stats
+                                                            }
+
+                                                        else
+                                                            m
+                                                    )
+                                                    c.messages
+                                                    ++ toolMsgs
+                                                    ++ [ nextAssistantMsg ]
+
+                                            updatedPj =
+                                                Maybe.map
+                                                    (\p ->
+                                                        { p
+                                                            | messageId = nextAssistantId
+                                                            , seq = max p.seq seq
+                                                            , status = "generating"
+                                                            , queuePosition = Just 0
+                                                            , offline = False
+                                                        }
+                                                    )
+                                                    c.pendingJob
+                                        in
+                                        { c | messages = updatedMsgs, pendingJob = updatedPj }
+
+                                    else
+                                        c
+                                )
+                                model.conversations
+                        , nextMsgId = nextAssistantId + 1
+                        , toolRound =
+                            if convId == model.activeId then
+                                model.toolRound + 1
+
+                            else
+                                model.toolRound
+                    }
+            in
+            ( updatedModel, nextAssistantId )
+
+
 conversationById : String -> Model -> Maybe Conversation
 conversationById convId model =
     model.conversations
@@ -4318,9 +5013,25 @@ handleJobEvent rawVal model =
 
         Ok (JobSnapshot ev) ->
             let
+                existingTurnCount =
+                    conversationById ev.convId model
+                        |> Maybe.map (.messages >> countTurnsAfterLastUser ev.messageId)
+                        |> Maybe.withDefault 0
+
+                missingTurns =
+                    List.drop existingTurnCount ev.turns
+
+                ( modelWithTurns, targetMsgId ) =
+                    List.foldl
+                        (\turn ( accModel, _ ) ->
+                            applyServerToolTurn ev.convId ev.seq turn accModel
+                        )
+                        ( model, ev.messageId )
+                        missingTurns
+
                 withMsg =
                     updateConvMessage ev.convId
-                        ev.messageId
+                        targetMsgId
                         (\m ->
                             { m
                                 | content = ev.content
@@ -4328,10 +5039,10 @@ handleJobEvent rawVal model =
                                 , toolCalls = ev.toolCalls
                             }
                         )
-                        model
+                        modelWithTurns
             in
             if ev.status == "completed" then
-                finishAsyncConversationTurn ev.convId ev.messageId ev.stats withMsg
+                finishAsyncConversationTurn ev.convId targetMsgId ev.stats withMsg
 
             else if ev.status == "failed" then
                 let
@@ -4388,6 +5099,22 @@ handleJobEvent rawVal model =
                         Cmd.none
                     ]
                 )
+
+        Ok (JobToolTurn ev) ->
+            let
+                ( updated, _ ) =
+                    applyServerToolTurn ev.convId ev.seq ev.turn model
+            in
+            ( updated
+            , Cmd.batch
+                [ persist updated
+                , if ev.convId == updated.activeId then
+                    scrollBottom False
+
+                  else
+                    Cmd.none
+                ]
+            )
 
         Ok (JobStatus ev) ->
             let
@@ -5203,7 +5930,7 @@ buildEnabledTools model =
                     , ( "function"
                       , Encode.object
                             [ ( "name", Encode.string "web_search" )
-                            , ( "description", Encode.string "Search the public web and return ranked titles, URLs, and snippets. Skip search and call web_fetch or web_browse directly if the user already named a specific domain or URL. Otherwise search first, then copy the most relevant result URL(s) verbatim into web_fetch or web_browse (never guess, translate, or alter URL paths)." )
+                            , ( "description", Encode.string "Search shared server service bookmarks first and then the public web, returning ranked titles, URLs, and snippets. Results marked [Bookmark] are saved preferred service URLs on this server—prefer them when interacting with that service. Skip search and call web_fetch or web_browse directly if the user already named a specific domain or URL. Otherwise search first, then copy the most relevant result URL(s) verbatim into web_fetch or web_browse (never guess, translate, or alter URL paths)." )
                             , ( "parameters"
                               , Encode.object
                                     [ ( "type", Encode.string "object" )
@@ -5524,6 +6251,83 @@ fetchHealth =
         }
 
 
+authHttpHeaders : String -> List Http.Header
+authHttpHeaders apiKey =
+    if String.isEmpty (String.trim apiKey) then
+        []
+
+    else
+        [ Http.header "Authorization" ("Bearer " ++ String.trim apiKey) ]
+
+
+fetchBookmarksCmd : String -> Cmd Msg
+fetchBookmarksCmd apiKey =
+    Http.request
+        { method = "GET"
+        , headers = authHttpHeaders apiKey
+        , url = "/v1/bookmarks?limit=200"
+        , body = Http.emptyBody
+        , expect = Http.expectJson GotBookmarks (optionalField "bookmarks" (Decode.list serverBookmarkDecoder) [])
+        , timeout = Just 15000
+        , tracker = Nothing
+        }
+
+
+postBookmarkCmd : String -> Bool -> { url : String, title : String, description : String, tags : List String } -> Cmd Msg
+postBookmarkCmd apiKey closeModal payload =
+    Http.request
+        { method = "POST"
+        , headers = authHttpHeaders apiKey
+        , url = "/v1/bookmarks"
+        , body =
+            Http.jsonBody
+                (Encode.object
+                    [ ( "url", Encode.string payload.url )
+                    , ( "title", Encode.string payload.title )
+                    , ( "description", Encode.string payload.description )
+                    , ( "tags", Encode.list Encode.string payload.tags )
+                    ]
+                )
+        , expect = Http.expectJson (GotSavedBookmark closeModal) (Decode.field "bookmark" serverBookmarkDecoder)
+        , timeout = Just 15000
+        , tracker = Nothing
+        }
+
+
+putBookmarkCmd : String -> String -> { url : String, title : String, description : String, tags : List String } -> Cmd Msg
+putBookmarkCmd apiKey bookmarkId payload =
+    Http.request
+        { method = "PUT"
+        , headers = authHttpHeaders apiKey
+        , url = "/v1/bookmarks/" ++ bookmarkId
+        , body =
+            Http.jsonBody
+                (Encode.object
+                    [ ( "url", Encode.string payload.url )
+                    , ( "title", Encode.string payload.title )
+                    , ( "description", Encode.string payload.description )
+                    , ( "tags", Encode.list Encode.string payload.tags )
+                    ]
+                )
+        , expect = Http.expectJson (GotSavedBookmark True) (Decode.field "bookmark" serverBookmarkDecoder)
+        , timeout = Just 15000
+        , tracker = Nothing
+        }
+
+
+deleteBookmarkCmd : String -> String -> String -> Cmd Msg
+deleteBookmarkCmd apiKey bookmarkId bmTitle =
+    Http.request
+        { method = "DELETE"
+        , headers = authHttpHeaders apiKey
+        , url = "/v1/bookmarks/" ++ bookmarkId
+        , body = Http.emptyBody
+        , expect = Http.expectWhatever (GotDeletedBookmark bmTitle)
+        , timeout = Just 15000
+        , tracker = Nothing
+        }
+
+
 pyodideAvailableDecoder : Decoder (List String)
 pyodideAvailableDecoder =
     optionalField "packages" (Decode.list Decode.string) []
@@ -5613,6 +6417,7 @@ subscriptions _ =
         , onBatchEvent BatchEventReceived
         , onAudioEvent AudioEventReceived
         , onShortcutCompressed ShortcutCompressedReceived
+        , onBookmarkExtracted BookmarkExtractedReceived
         ]
 
 
@@ -5653,6 +6458,7 @@ view model =
             , viewComposer model
             ]
         , viewShortcutModal model
+        , viewBookmarkModal model
         ]
 
 
@@ -6446,6 +7252,111 @@ viewDrawerSettings model caps =
               else
                 text ""
             ]
+        , viewBookmarksSettingsGroup model
+        ]
+
+
+viewBookmarksSettingsGroup : Model -> Html Msg
+viewBookmarksSettingsGroup model =
+    let
+        t =
+            activeTranslations model
+
+        q =
+            String.toLower (String.trim model.bookmarkSearchQuery)
+
+        matchesQuery bm =
+            if String.isEmpty q then
+                True
+
+            else
+                String.contains q (String.toLower bm.title)
+                    || String.contains q (String.toLower bm.url)
+                    || String.contains q (String.toLower bm.description)
+                    || List.any (\tag -> String.contains q (String.toLower tag)) bm.tags
+
+        filtered =
+            List.filter matchesQuery model.bookmarks
+    in
+    div [ Attr.class "settings-group" ]
+        [ div [ Attr.class "field-header" ]
+            [ span [ Attr.class "settings-group-title" ] [ text t.bookmarksSectionTitle ]
+            , span [ Attr.class "muted-hint" ] [ text (t.bookmarkCountBadge (List.length model.bookmarks)) ]
+            ]
+        , div [ Attr.class "shortcut-modal-hint" ] [ text t.bookmarksSectionHint ]
+        , div [ Attr.class "bookmarks-toolbar" ]
+            [ input
+                [ Attr.type_ "search"
+                , Attr.placeholder t.bookmarksSearchPlaceholder
+                , Attr.value model.bookmarkSearchQuery
+                , Events.onInput UpdateBookmarkSearchQuery
+                ]
+                []
+            , button
+                [ Attr.type_ "button"
+                , Attr.class "btn btn-sm"
+                , Attr.title t.bookmarksAddBtn
+                , Events.onClick OpenCreateBookmarkModal
+                ]
+                [ Icons.plus 13 ]
+            , button
+                [ Attr.type_ "button"
+                , Attr.class "btn btn-sm"
+                , Attr.title t.refresh
+                , Attr.disabled model.bookmarksLoading
+                , Events.onClick RefreshBookmarks
+                ]
+                [ Icons.refresh 13 ]
+            ]
+        , if List.isEmpty filtered then
+            div [ Attr.class "shortcut-modal-hint" ] [ text t.bookmarksEmpty ]
+
+          else
+            div [ Attr.class "bookmarks-list" ]
+                (List.map
+                    (\bm ->
+                        div [ Attr.class "bookmark-card" ]
+                            [ div [ Attr.class "bookmark-card-header" ]
+                                [ span [ Attr.class "bookmark-card-title" ] [ text bm.title ]
+                                , div [ Attr.class "bookmark-card-actions" ]
+                                    [ button
+                                        [ Attr.type_ "button"
+                                        , Attr.class "btn-icon btn-icon-xs"
+                                        , Attr.title t.bookmarkEditTitle
+                                        , Events.onClick (OpenEditBookmarkModal bm)
+                                        ]
+                                        [ Icons.pencil 12 ]
+                                    , button
+                                        [ Attr.type_ "button"
+                                        , Attr.class "btn-icon btn-icon-xs"
+                                        , Attr.title t.delete
+                                        , Events.onClick (DeleteBookmark bm)
+                                        ]
+                                        [ Icons.trash 12 ]
+                                    ]
+                                ]
+                            , a
+                                [ Attr.class "bookmark-card-url"
+                                , Attr.href bm.url
+                                , Attr.target "_blank"
+                                , Attr.rel "noopener noreferrer"
+                                ]
+                                [ text bm.url ]
+                            , if String.isEmpty bm.description then
+                                text ""
+
+                              else
+                                div [ Attr.class "bookmark-card-desc" ] [ text bm.description ]
+                            , if List.isEmpty bm.tags then
+                                text ""
+
+                              else
+                                div [ Attr.class "bookmark-tags" ]
+                                    (List.map (\tag -> span [ Attr.class "bookmark-tag" ] [ text tag ]) bm.tags)
+                            ]
+                    )
+                    filtered
+                )
         ]
 
 
@@ -7179,11 +8090,20 @@ viewMessages model conv =
                         _ ->
                             defaultImageMetadataCaps.writableFormats
 
+                canInteract =
+                    canSwitchChat model
+                        && conv.pendingJob == Nothing
+                        && model.runningTool == Nothing
+                        && model.pendingApproval == Nothing
+
                 msgList =
                     conv.messages
 
                 canSaveShortcut =
                     canCompressConversation model conv
+
+                canBookmarkService =
+                    canBookmarkConversation model conv
 
                 lastCompletedAssistantId =
                     msgList
@@ -7198,6 +8118,14 @@ viewMessages model conv =
 
                     else
                         msgList |> List.drop (i - 1) |> List.head
+
+                precedingUserIdAt i =
+                    msgList
+                        |> List.take (i + 1)
+                        |> List.reverse
+                        |> List.filter (\msg -> msg.role == UserRole)
+                        |> List.head
+                        |> Maybe.map .id
             in
             div [ Attr.class "messages-inner" ]
                 (h1 [ Attr.class "sr-only" ] [ text (conversationTitle t conv) ]
@@ -7242,6 +8170,14 @@ viewMessages model conv =
                                         model.copiedBlockId
                                         isActiveStream
                                         (canSaveShortcut && Just m.id == lastCompletedAssistantId)
+                                        (canBookmarkService && Just m.id == lastCompletedAssistantId)
+                                        canInteract
+                                        (if m.role == UserRole then
+                                            Just m.id
+
+                                         else
+                                            precedingUserIdAt idx
+                                        )
                                         msgPendingJob
                                         prevWritablePhotos
                                         m
@@ -7609,8 +8545,8 @@ viewShortcutCard t caps batchesEnabled editMode idx total sc =
             ]
 
 
-viewMessage : I18n.Lang -> Maybe String -> Bool -> Bool -> Maybe PendingJob -> List ChatPhotoRef -> ChatMessage -> Html Msg
-viewMessage lang copiedBlockId isActiveStream canSaveAsShortcut maybePendingJob prevWritablePhotos message =
+viewMessage : I18n.Lang -> Maybe String -> Bool -> Bool -> Bool -> Bool -> Maybe Int -> Maybe PendingJob -> List ChatPhotoRef -> ChatMessage -> Html Msg
+viewMessage lang copiedBlockId isActiveStream canSaveAsShortcut canBookmarkService canInteract maybeRetryUserId maybePendingJob prevWritablePhotos message =
     let
         t =
             I18n.translations lang
@@ -7633,6 +8569,28 @@ viewMessage lang copiedBlockId isActiveStream canSaveAsShortcut maybePendingJob 
                                 safePhotos
                             )
                     , text message.content
+                    ]
+                , div [ Attr.class "user-msg-actions" ]
+                    [ button
+                        [ Attr.type_ "button"
+                        , Attr.class "output-action-btn"
+                        , Attr.title t.retryTitle
+                        , Attr.disabled (not canInteract)
+                        , Events.onClick (RetryPrompt message.id)
+                        ]
+                        [ Icons.rotateCcw 13
+                        , span [] [ text t.retry ]
+                        ]
+                    , button
+                        [ Attr.type_ "button"
+                        , Attr.class "output-action-btn"
+                        , Attr.title t.forkTitle
+                        , Attr.disabled (not canInteract)
+                        , Events.onClick (ForkAtMessage message.id)
+                        ]
+                        [ Icons.gitBranch 13
+                        , span [] [ text t.fork ]
+                        ]
                     ]
                 ]
 
@@ -7920,40 +8878,73 @@ viewMessage lang copiedBlockId isActiveStream canSaveAsShortcut maybePendingJob 
                       else
                         div []
                             (List.indexedMap (\tcIdx tc -> viewToolCallCard t copiedBlockId ("tc-" ++ String.fromInt message.id ++ "-" ++ String.fromInt tcIdx) tc) message.toolCalls)
-                    , if not isActiveStream && hasBodyContent then
+                    , if not isActiveStream && (hasBodyContent || not (List.isEmpty message.toolCalls)) then
                         div [ Attr.class "output-actions" ]
-                            ([ button
-                                [ Attr.type_ "button"
-                                , Attr.classList [ ( "output-action-btn", True ), ( "copied", msgCopied ) ]
-                                , Attr.title t.copyMarkdown
-                                , Events.onClick (CopyCode msgCopyId message.content)
-                                ]
-                                [ if msgCopied then
-                                    Icons.check 13
+                            ((if hasBodyContent then
+                                [ button
+                                    [ Attr.type_ "button"
+                                    , Attr.classList [ ( "output-action-btn", True ), ( "copied", msgCopied ) ]
+                                    , Attr.title t.copyMarkdown
+                                    , Events.onClick (CopyCode msgCopyId message.content)
+                                    ]
+                                    [ if msgCopied then
+                                        Icons.check 13
 
-                                  else
-                                    Icons.copy 13
-                                , span []
-                                    [ text
-                                        (if msgCopied then
-                                            t.copied
+                                      else
+                                        Icons.copy 13
+                                    , span []
+                                        [ text
+                                            (if msgCopied then
+                                                t.copied
 
-                                         else
-                                            t.copyMarkdown
-                                        )
+                                             else
+                                                t.copyMarkdown
+                                            )
+                                        ]
+                                    ]
+                                , button
+                                    [ Attr.type_ "button"
+                                    , Attr.class "output-action-btn"
+                                    , Attr.title t.downloadMarkdown
+                                    , Events.onClick (DownloadRawOutput ("reply-" ++ String.fromInt message.id ++ ".md") "text/markdown;charset=utf-8" message.content)
+                                    ]
+                                    [ Icons.download 13
+                                    , span [] [ text t.downloadMarkdown ]
                                     ]
                                 ]
-                             , button
-                                [ Attr.type_ "button"
-                                , Attr.class "output-action-btn"
-                                , Attr.title t.downloadMarkdown
-                                , Events.onClick (DownloadRawOutput ("reply-" ++ String.fromInt message.id ++ ".md") "text/markdown;charset=utf-8" message.content)
-                                ]
-                                [ Icons.download 13
-                                , span [] [ text t.downloadMarkdown ]
-                                ]
-                             ]
-                                ++ (if canSaveAsShortcut then
+
+                              else
+                                []
+                             )
+                                ++ (case maybeRetryUserId of
+                                        Just uid ->
+                                            [ button
+                                                [ Attr.type_ "button"
+                                                , Attr.class "output-action-btn"
+                                                , Attr.title t.retryTitle
+                                                , Attr.disabled (not canInteract)
+                                                , Events.onClick (RetryPrompt uid)
+                                                ]
+                                                [ Icons.rotateCcw 13
+                                                , span [] [ text t.retry ]
+                                                ]
+                                            ]
+
+                                        Nothing ->
+                                            []
+                                   )
+                                ++ [ button
+                                        [ Attr.type_ "button"
+                                        , Attr.class "output-action-btn"
+                                        , Attr.title t.forkTitle
+                                        , Attr.disabled (not canInteract)
+                                        , Events.onClick (ForkAtMessage message.id)
+                                        ]
+                                        [ Icons.gitBranch 13
+                                        , span [] [ text t.fork ]
+                                        ]
+                                   ]
+                                ++ (if canSaveAsShortcut && hasBodyContent then
                                         [ button
                                             [ Attr.type_ "button"
                                             , Attr.class "output-action-btn"
@@ -7962,6 +8953,21 @@ viewMessage lang copiedBlockId isActiveStream canSaveAsShortcut maybePendingJob 
                                             ]
                                             [ Icons.sparkles 13
                                             , span [] [ text t.saveAsShortcutBtn ]
+                                            ]
+                                        ]
+
+                                    else
+                                        []
+                                   )
+                                ++ (if canBookmarkService && hasBodyContent then
+                                        [ button
+                                            [ Attr.type_ "button"
+                                            , Attr.class "output-action-btn"
+                                            , Attr.title t.bookmarkServiceTitle
+                                            , Events.onClick StartBookmarkService
+                                            ]
+                                            [ Icons.bookmark 13
+                                            , span [] [ text t.bookmarkServiceBtn ]
                                             ]
                                         ]
 
@@ -9952,6 +10958,8 @@ healthDecoder =
         |> andMap (optionalField "web_fetch_browser" Decode.bool False)
         |> andMap (optionalField "web_search" Decode.bool False)
         |> andMap (optionalField "web_search_backend" Decode.string "ddg")
+        |> andMap (optionalField "bookmarks" Decode.bool False)
+        |> andMap (optionalField "bookmarks_count" Decode.int 0)
         |> andMap (optionalField "quickjs" Decode.bool False)
         |> andMap (optionalField "pyodide" Decode.bool False)
         |> andMap (optionalField "pyodide_cache_mode" Decode.string "disabled")
@@ -9977,6 +10985,24 @@ healthPollDecoder =
             )
 
 
+type alias JobToolResult =
+    { callId : String
+    , name : String
+    , ok : Bool
+    , output : String
+    , renderedWith : String
+    }
+
+
+type alias JobTurn =
+    { content : String
+    , reasoning : String
+    , toolCalls : List ToolCall
+    , stats : MessageStats
+    , toolResults : List JobToolResult
+    }
+
+
 type JobEvent
     = JobCreated
         { convId : String
@@ -9999,8 +11025,15 @@ type JobEvent
         , content : String
         , reasoning : String
         , toolCalls : List ToolCall
+        , turns : List JobTurn
         , stats : MessageStats
         , errorMessage : Maybe String
+        }
+    | JobToolTurn
+        { convId : String
+        , messageId : Int
+        , seq : Int
+        , turn : JobTurn
         }
     | JobStatus
         { convId : String
@@ -10038,6 +11071,42 @@ type JobEvent
     | JobMissing { convId : String }
 
 
+jobToolResultDecoder : Decoder JobToolResult
+jobToolResultDecoder =
+    Decode.map5
+        (\callId name ok output renderedWith ->
+            { callId = callId
+            , name = name
+            , ok = ok
+            , output = output
+            , renderedWith = renderedWith
+            }
+        )
+        (optionalField "callId" Decode.string "")
+        (optionalField "name" Decode.string "")
+        (optionalField "ok" Decode.bool True)
+        (optionalField "output" Decode.string "")
+        (optionalField "renderedWith" Decode.string "")
+
+
+jobTurnDecoder : Decoder JobTurn
+jobTurnDecoder =
+    Decode.map5
+        (\content reasoning toolCalls stats toolResults ->
+            { content = content
+            , reasoning = reasoning
+            , toolCalls = toolCalls
+            , stats = stats
+            , toolResults = toolResults
+            }
+        )
+        (optionalField "content" Decode.string "")
+        (optionalField "reasoning" Decode.string "")
+        (optionalField "toolCalls" (Decode.list toolCallDecoder) [])
+        statsDecoder
+        (optionalField "toolResults" (Decode.list jobToolResultDecoder) [])
+
+
 jobEventDecoder : Decoder JobEvent
 jobEventDecoder =
     Decode.field "type" Decode.string
@@ -10069,7 +11138,7 @@ jobEventDecoder =
 
                     "snapshot" ->
                         Decode.succeed
-                            (\convId messageId jobId status queuePosition queueDepth seq content reasoning toolCalls stats errorMessage ->
+                            (\convId messageId jobId status queuePosition queueDepth seq content reasoning toolCalls turns stats errorMessage ->
                                 JobSnapshot
                                     { convId = convId
                                     , messageId = messageId
@@ -10081,6 +11150,7 @@ jobEventDecoder =
                                     , content = content
                                     , reasoning = reasoning
                                     , toolCalls = toolCalls
+                                    , turns = turns
                                     , stats = stats
                                     , errorMessage = errorMessage
                                     }
@@ -10095,8 +11165,24 @@ jobEventDecoder =
                             |> andMap (optionalField "content" Decode.string "")
                             |> andMap (optionalField "reasoning" Decode.string "")
                             |> andMap (optionalField "toolCalls" (Decode.list toolCallDecoder) [])
+                            |> andMap (optionalField "turns" (Decode.list jobTurnDecoder) [])
                             |> andMap statsDecoder
                             |> andMap (optionalField "errorMessage" (Decode.nullable Decode.string) Nothing)
+
+                    "tool_turn" ->
+                        Decode.succeed
+                            (\convId messageId seq turn ->
+                                JobToolTurn
+                                    { convId = convId
+                                    , messageId = messageId
+                                    , seq = seq
+                                    , turn = turn
+                                    }
+                            )
+                            |> andMap (Decode.field "convId" Decode.string)
+                            |> andMap (Decode.field "messageId" Decode.int)
+                            |> andMap (optionalField "seq" Decode.int 0)
+                            |> andMap (Decode.field "turn" jobTurnDecoder)
 
                     "status" ->
                         Decode.succeed
@@ -10693,6 +11779,7 @@ encodeStreamRequest :
     , tools : List Encode.Value
     , attachedFiles : List AttachedFile
     , includeImages : Bool
+    , maxOutputChars : Int
     }
     -> Encode.Value
 encodeStreamRequest req =
@@ -10859,6 +11946,9 @@ encodeStreamRequest req =
         , ( "temperature", Maybe.map Encode.float maybeTemp |> Maybe.withDefault Encode.null )
         , ( "maxTokens", Encode.int maxToks )
         , ( "enableThinking", Encode.bool req.settings.enableThinking )
+        , ( "confirmWebTools", Encode.bool req.settings.confirmWebFetch )
+        , ( "maxOutputChars", Encode.int req.maxOutputChars )
+        , ( "promptLanguage", Encode.string req.settings.promptLanguage )
         , ( "messages", Encode.list identity (systemMessages ++ historyMessages) )
         , ( "tools", Encode.list identity req.tools )
         ]
@@ -12703,6 +13793,131 @@ updateShortcutModal fn model =
     { model | shortcutModal = Maybe.map fn model.shortcutModal }
 
 
+updateBookmarkModal : (BookmarkModalState -> BookmarkModalState) -> Model -> Model
+updateBookmarkModal fn model =
+    { model | bookmarkModal = Maybe.map fn model.bookmarkModal }
+
+
+splitCommaTags : String -> List String
+splitCommaTags raw =
+    raw
+        |> String.split ","
+        |> List.map String.trim
+        |> List.filter (not << String.isEmpty)
+
+
+extractUrlsFromText : String -> List String
+extractUrlsFromText txt =
+    let
+        stripTrail ch s =
+            if String.endsWith ch s then
+                stripTrail ch (String.dropRight 1 s)
+
+            else
+                s
+
+        stripLead ch s =
+            if String.startsWith ch s then
+                stripLead ch (String.dropLeft 1 s)
+
+            else
+                s
+
+        clean tok =
+            tok
+                |> stripLead "("
+                |> stripLead "["
+                |> stripLead "<"
+                |> stripLead "\""
+                |> stripLead "'"
+                |> stripTrail "."
+                |> stripTrail ","
+                |> stripTrail ";"
+                |> stripTrail ")"
+                |> stripTrail "]"
+                |> stripTrail ">"
+                |> stripTrail "\""
+                |> stripTrail "'"
+    in
+    txt
+        |> String.words
+        |> List.map clean
+        |> List.filter (\w -> String.startsWith "https://" w || String.startsWith "http://" w)
+
+
+dedupeStrings : List String -> List String
+dedupeStrings items =
+    List.foldl
+        (\item acc ->
+            if List.member item acc then
+                acc
+
+            else
+                acc ++ [ item ]
+        )
+        []
+        items
+
+
+extractConversationServiceUrls : Conversation -> List String
+extractConversationServiceUrls conv =
+    let
+        toolUrls =
+            conv.messages
+                |> List.concatMap .toolCalls
+                |> List.filter (\tc -> tc.name == "web_browse" || tc.name == "web_fetch")
+                |> List.map (\tc -> String.trim (extractUrlArg tc.arguments))
+                |> List.filter (\u -> String.startsWith "https://" u || String.startsWith "http://" u)
+
+        msgUrls =
+            conv.messages
+                |> List.filter (\m -> m.role == UserRole || m.role == AssistantRole)
+                |> List.concatMap (\m -> extractUrlsFromText m.content)
+    in
+    dedupeStrings (toolUrls ++ msgUrls)
+
+
+canBookmarkConversation : Model -> Conversation -> Bool
+canBookmarkConversation model conv =
+    not (isBusy model)
+        && not (List.isEmpty (extractConversationServiceUrls conv))
+
+
+encodeBookmarkExtractRequest : Model -> Conversation -> String -> Encode.Value
+encodeBookmarkExtractRequest model conv detectedUrl =
+    let
+        modelName =
+            case model.health of
+                HealthOk h ->
+                    h.model
+
+                _ ->
+                    "rkllm"
+
+        targetLang =
+            if model.settings.promptLanguage == "fi" then
+                "Finnish"
+
+            else if model.settings.promptLanguage == "en" then
+                "English"
+
+            else
+                case activeLang model of
+                    I18n.Fi ->
+                        "Finnish (or match the chat language)"
+
+                    I18n.En ->
+                        "match the chat language"
+    in
+    Encode.object
+        [ ( "model", Encode.string modelName )
+        , ( "apiKey", Encode.string (effectiveApiKey model) )
+        , ( "languageHint", Encode.string targetLang )
+        , ( "detectedUrl", Encode.string detectedUrl )
+        , ( "transcript", Encode.string (buildConversationSummaryForShortcut model conv) )
+        ]
+
+
 canCompressConversation : Model -> Conversation -> Bool
 canCompressConversation model conv =
     not (isBusy model)
@@ -12785,12 +14000,24 @@ buildConversationSummaryForShortcut model conv =
                     ++ String.join ", " (List.map .name model.attachedFiles)
                     ++ "\n\n"
 
+        serviceUrls =
+            extractConversationServiceUrls conv
+
+        serviceHeader =
+            if List.isEmpty serviceUrls then
+                ""
+
+            else
+                "VISITED SERVICE URLS: "
+                    ++ String.join ", " (List.take 8 serviceUrls)
+                    ++ "\n\n"
+
         transcript =
             conv.messages
                 |> List.filterMap formatMsg
                 |> String.join "\n\n"
     in
-    String.left 6500 (fileHeader ++ transcript)
+    String.left 6500 (fileHeader ++ serviceHeader ++ transcript)
 
 
 encodeShortcutCompressRequest :
@@ -12843,11 +14070,18 @@ encodeShortcutCompressRequest model conv detectedReq currentTitle currentPrompt 
                     ++ "\n\nUSER REFINEMENT REQUEST:\n"
                     ++ refineInstruction
     in
+    let
+        detectedServiceUrl =
+            extractConversationServiceUrls conv
+                |> List.head
+                |> Maybe.withDefault ""
+    in
     Encode.object
         [ ( "model", Encode.string modelName )
         , ( "apiKey", Encode.string (effectiveApiKey model) )
         , ( "languageHint", Encode.string targetLang )
         , ( "detectedRequirement", Encode.string (shortcutRequirementToString detectedReq) )
+        , ( "detectedServiceUrl", Encode.string detectedServiceUrl )
         , ( "transcript", Encode.string (summaryText ++ refineSection) )
         ]
 
@@ -12880,32 +14114,84 @@ shortcutDecoder =
         (optionalField "capability" (Decode.nullable Decode.string) Nothing)
 
 
+serverBookmarkDecoder : Decoder ServerBookmark
+serverBookmarkDecoder =
+    Decode.map6 ServerBookmark
+        (Decode.field "id" Decode.string)
+        (Decode.field "url" Decode.string)
+        (Decode.field "title" Decode.string)
+        (optionalField "description" Decode.string "")
+        (optionalField "tags" (Decode.list Decode.string) [])
+        (optionalField "use_count" Decode.int 0)
+
+
+bookmarkExtractResultDecoder :
+    Decoder
+        { ok : Bool
+        , url : String
+        , title : String
+        , description : String
+        , tags : List String
+        , error : Maybe String
+        }
+bookmarkExtractResultDecoder =
+    Decode.map6
+        (\ok url title description tags error ->
+            { ok = ok
+            , url = url
+            , title = title
+            , description = description
+            , tags = tags
+            , error = error
+            }
+        )
+        (optionalField "ok" Decode.bool False)
+        (optionalField "url" Decode.string "")
+        (optionalField "title" Decode.string "")
+        (optionalField "description" Decode.string "")
+        (optionalField "tags" (Decode.list Decode.string) [])
+        (optionalField "error" (Decode.nullable Decode.string) Nothing)
+
+
 shortcutCompressResultDecoder :
     Decoder
         { ok : Bool
         , title : String
         , prompt : String
         , requirement : Maybe ShortcutRequirement
+        , bookmarkUrl : String
+        , bookmarkTitle : String
+        , bookmarkDescription : String
+        , bookmarkTags : List String
         , error : Maybe String
         }
 shortcutCompressResultDecoder =
-    Decode.map5
-        (\ok title prompt req error ->
+    Decode.succeed
+        (\ok title prompt req bmUrl bmTitle bmDesc bmTags error ->
             { ok = ok
             , title = title
             , prompt = prompt
             , requirement = req
+            , bookmarkUrl = bmUrl
+            , bookmarkTitle = bmTitle
+            , bookmarkDescription = bmDesc
+            , bookmarkTags = bmTags
             , error = error
             }
         )
-        (optionalField "ok" Decode.bool False)
-        (optionalField "title" Decode.string "")
-        (optionalField "prompt" Decode.string "")
-        (optionalField "requirement"
-            (Decode.nullable (Decode.map shortcutRequirementFromString Decode.string))
-            Nothing
-        )
-        (optionalField "error" (Decode.nullable Decode.string) Nothing)
+        |> andMap (optionalField "ok" Decode.bool False)
+        |> andMap (optionalField "title" Decode.string "")
+        |> andMap (optionalField "prompt" Decode.string "")
+        |> andMap
+            (optionalField "requirement"
+                (Decode.nullable (Decode.map shortcutRequirementFromString Decode.string))
+                Nothing
+            )
+        |> andMap (optionalField "bookmarkUrl" Decode.string "")
+        |> andMap (optionalField "bookmarkTitle" Decode.string "")
+        |> andMap (optionalField "bookmarkDescription" Decode.string "")
+        |> andMap (optionalField "bookmarkTags" (Decode.list Decode.string) [])
+        |> andMap (optionalField "error" (Decode.nullable Decode.string) Nothing)
 
 
 viewArmedShortcutBar : Model -> Html Msg
@@ -13229,6 +14515,66 @@ viewShortcutModal model =
                                 , reqBtn RequireImage t.shortcutReqImage
                                 ]
                             ]
+                        , div [ Attr.class "shortcut-bookmark-box" ]
+                            [ label [ Attr.class "shortcut-bookmark-toggle" ]
+                                [ input
+                                    [ Attr.type_ "checkbox"
+                                    , Attr.checked modal.bookmarkEnabled
+                                    , Attr.disabled modal.compressing
+                                    , Events.onClick ToggleShortcutModalBookmark
+                                    ]
+                                    []
+                                , Icons.bookmark 13
+                                , span [] [ text t.shortcutAlsoBookmarkLabel ]
+                                ]
+                            , div [ Attr.class "shortcut-modal-hint" ] [ text t.shortcutAlsoBookmarkHint ]
+                            , if modal.bookmarkEnabled then
+                                div [ Attr.class "field" ]
+                                    [ label [ Attr.for "shortcut-bm-url" ] [ text t.bookmarkUrlField ]
+                                    , input
+                                        [ Attr.id "shortcut-bm-url"
+                                        , Attr.type_ "url"
+                                        , Attr.placeholder t.bookmarkUrlPlaceholder
+                                        , Attr.value modal.bookmarkUrl
+                                        , Attr.disabled modal.compressing
+                                        , Events.onInput UpdateShortcutModalBookmarkUrl
+                                        ]
+                                        []
+                                    , label [ Attr.for "shortcut-bm-title" ] [ text t.bookmarkTitleField ]
+                                    , input
+                                        [ Attr.id "shortcut-bm-title"
+                                        , Attr.type_ "text"
+                                        , Attr.placeholder t.bookmarkTitlePlaceholder
+                                        , Attr.value modal.bookmarkTitle
+                                        , Attr.disabled modal.compressing
+                                        , Events.onInput UpdateShortcutModalBookmarkTitle
+                                        ]
+                                        []
+                                    , label [ Attr.for "shortcut-bm-desc" ] [ text t.bookmarkDescField ]
+                                    , input
+                                        [ Attr.id "shortcut-bm-desc"
+                                        , Attr.type_ "text"
+                                        , Attr.placeholder t.bookmarkDescPlaceholder
+                                        , Attr.value modal.bookmarkDescription
+                                        , Attr.disabled modal.compressing
+                                        , Events.onInput UpdateShortcutModalBookmarkDesc
+                                        ]
+                                        []
+                                    , label [ Attr.for "shortcut-bm-tags" ] [ text t.bookmarkTagsField ]
+                                    , input
+                                        [ Attr.id "shortcut-bm-tags"
+                                        , Attr.type_ "text"
+                                        , Attr.placeholder t.bookmarkTagsPlaceholder
+                                        , Attr.value modal.bookmarkTagsText
+                                        , Attr.disabled modal.compressing
+                                        , Events.onInput UpdateShortcutModalBookmarkTags
+                                        ]
+                                        []
+                                    ]
+
+                              else
+                                text ""
+                            ]
                         , if modal.mode == ShortcutCompressMode then
                             div [ Attr.class "shortcut-refine-row" ]
                                 [ input
@@ -13268,6 +14614,139 @@ viewShortcutModal model =
                             , Events.onClick SaveShortcutModal
                             ]
                             [ text t.shortcutSaveBtn ]
+                        ]
+                    ]
+                ]
+
+
+viewBookmarkModal : Model -> Html Msg
+viewBookmarkModal model =
+    case model.bookmarkModal of
+        Nothing ->
+            text ""
+
+        Just modal ->
+            let
+                t =
+                    activeTranslations model
+
+                heading =
+                    case modal.mode of
+                        BookmarkCreateMode ->
+                            t.bookmarkCreateTitle
+
+                        BookmarkEditMode _ ->
+                            t.bookmarkEditTitle
+
+                        BookmarkExtractMode ->
+                            t.bookmarkExtractTitle
+
+                busy =
+                    modal.extracting || modal.saving
+
+                canSave =
+                    not busy && not (String.isEmpty (String.trim modal.url))
+            in
+            div [ Attr.class "shortcut-modal-backdrop", Events.onClick CloseBookmarkModal ]
+                [ div
+                    [ Attr.class "shortcut-modal"
+                    , Attr.attribute "role" "dialog"
+                    , Attr.attribute "aria-modal" "true"
+                    , Attr.attribute "aria-labelledby" "bookmark-modal-title"
+                    , Events.stopPropagationOn "click" (Decode.succeed ( NoOp, True ))
+                    ]
+                    [ div [ Attr.class "shortcut-modal-header" ]
+                        [ h2 [ Attr.id "bookmark-modal-title" ] [ text heading ]
+                        , button
+                            [ Attr.type_ "button"
+                            , Attr.class "btn-icon btn-icon-sm"
+                            , Attr.title t.shortcutCancelBtn
+                            , Attr.attribute "aria-label" t.shortcutCancelBtn
+                            , Events.onClick CloseBookmarkModal
+                            ]
+                            [ Icons.close 16 ]
+                        ]
+                    , if modal.extracting then
+                        div [ Attr.class "shortcut-compress-banner" ]
+                            [ Icons.sparkles 14
+                            , span [] [ text t.bookmarkExtractingNotice ]
+                            ]
+
+                      else
+                        text ""
+                    , case modal.error of
+                        Just err ->
+                            div [ Attr.class "shortcut-compress-error" ]
+                                [ Icons.alertCircle 14
+                                , span [] [ text err ]
+                                ]
+
+                        Nothing ->
+                            text ""
+                    , div [ Attr.class "shortcut-modal-body" ]
+                        [ div [ Attr.class "field" ]
+                            [ label [ Attr.for "bookmark-url-input" ] [ text t.bookmarkUrlField ]
+                            , input
+                                [ Attr.id "bookmark-url-input"
+                                , Attr.type_ "url"
+                                , Attr.placeholder t.bookmarkUrlPlaceholder
+                                , Attr.value modal.url
+                                , Attr.disabled busy
+                                , Events.onInput UpdateBookmarkModalUrl
+                                ]
+                                []
+                            ]
+                        , div [ Attr.class "field" ]
+                            [ label [ Attr.for "bookmark-title-input" ] [ text t.bookmarkTitleField ]
+                            , input
+                                [ Attr.id "bookmark-title-input"
+                                , Attr.type_ "text"
+                                , Attr.placeholder t.bookmarkTitlePlaceholder
+                                , Attr.value modal.title
+                                , Attr.disabled busy
+                                , Events.onInput UpdateBookmarkModalTitle
+                                ]
+                                []
+                            ]
+                        , div [ Attr.class "field" ]
+                            [ label [ Attr.for "bookmark-desc-input" ] [ text t.bookmarkDescField ]
+                            , textarea
+                                [ Attr.id "bookmark-desc-input"
+                                , Attr.rows 3
+                                , Attr.placeholder t.bookmarkDescPlaceholder
+                                , Attr.value modal.description
+                                , Attr.disabled busy
+                                , Events.onInput UpdateBookmarkModalDesc
+                                ]
+                                []
+                            ]
+                        , div [ Attr.class "field" ]
+                            [ label [ Attr.for "bookmark-tags-input" ] [ text t.bookmarkTagsField ]
+                            , input
+                                [ Attr.id "bookmark-tags-input"
+                                , Attr.type_ "text"
+                                , Attr.placeholder t.bookmarkTagsPlaceholder
+                                , Attr.value modal.tagsText
+                                , Attr.disabled busy
+                                , Events.onInput UpdateBookmarkModalTags
+                                ]
+                                []
+                            ]
+                        ]
+                    , div [ Attr.class "shortcut-modal-footer" ]
+                        [ button
+                            [ Attr.type_ "button"
+                            , Attr.class "btn"
+                            , Events.onClick CloseBookmarkModal
+                            ]
+                            [ text t.shortcutCancelBtn ]
+                        , button
+                            [ Attr.type_ "button"
+                            , Attr.class "btn btn-primary"
+                            , Attr.disabled (not canSave)
+                            , Events.onClick SaveBookmarkModal
+                            ]
+                            [ text t.bookmarkSaveBtn ]
                         ]
                     ]
                 ]

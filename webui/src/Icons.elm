@@ -1,6 +1,7 @@
 module Icons exposing
     ( alertCircle
     , arrowUp
+    , bookmark
     , braces
     , camera
     , check
@@ -13,6 +14,7 @@ module Icons exposing
     , copy
     , download
     , fileText
+    , gitBranch
     , globe
     , helpCircle
     , info
@@ -147,6 +149,13 @@ arrowUp size =
         ]
 
 
+bookmark : Int -> Html msg
+bookmark size =
+    icon size
+        [ path "m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
+        ]
+
+
 stopSquare : Int -> Html msg
 stopSquare size =
     svgNode "svg"
@@ -174,6 +183,16 @@ globe size =
         [ circle "12" "12" "10"
         , path "M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"
         , path "M2 12h20"
+        ]
+
+
+gitBranch : Int -> Html msg
+gitBranch size =
+    icon size
+        [ path "M6 3v12"
+        , circle "18" "6" "3"
+        , circle "6" "18" "3"
+        , path "M18 9a9 9 0 0 1-9 9"
         ]
 
 

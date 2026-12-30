@@ -56,6 +56,7 @@ class ChatJob:
     seq: int = 0
     has_images: bool = False
     request_payload: dict[str, Any] | None = None
+    turns: list[dict[str, Any]] = field(default_factory=list)
 
     # Runtime-only fields (never written to disk)
     _events: deque[tuple[int, dict[str, Any]]] = field(
@@ -98,6 +99,7 @@ class ChatJob:
             "seq": self.seq,
             "has_images": self.has_images,
             "request_payload": self.request_payload,
+            "turns": list(self.turns),
         }
 
     @classmethod
@@ -113,6 +115,7 @@ class ChatJob:
         ):
             return None
         tool_calls = raw.get("tool_calls")
+        turns = raw.get("turns")
         return cls(
             job_id=job_id,
             client_request_id=(
@@ -153,6 +156,7 @@ class ChatJob:
                 if isinstance(raw.get("request_payload"), dict)
                 else None
             ),
+            turns=list(turns) if isinstance(turns, list) else [],
         )
 
     def to_summary_dict(
@@ -219,6 +223,7 @@ class ChatJob:
             "content": self.content,
             "reasoning_content": self.reasoning_content,
             "tool_calls": list(self.tool_calls),
+            "turns": list(self.turns),
             "finish_reason": self.finish_reason,
             "usage": self.usage,
             "error": self.error,
@@ -286,10 +291,19 @@ class ChatJobManager:
                     error_json TEXT,
                     seq INTEGER NOT NULL DEFAULT 0,
                     has_images INTEGER NOT NULL DEFAULT 0,
-                    request_json TEXT
+                    request_json TEXT,
+                    turns_json TEXT NOT NULL DEFAULT '[]'
                 )
                 """
             )
+            cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(jobs)").fetchall()
+            }
+            if "turns_json" not in cols:
+                conn.execute(
+                    "ALTER TABLE jobs ADD COLUMN turns_json TEXT NOT NULL DEFAULT '[]'"
+                )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS job_events (
@@ -332,8 +346,9 @@ class ChatJobManager:
                     job_id, client_request_id, model, status, created_at,
                     started_at, first_token_at, finished_at, content,
                     reasoning_content, tool_calls_json, finish_reason,
-                    usage_json, error_json, seq, has_images, request_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    usage_json, error_json, seq, has_images, request_json,
+                    turns_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(job_id) DO UPDATE SET
                     status=excluded.status,
                     started_at=excluded.started_at,
@@ -346,7 +361,8 @@ class ChatJobManager:
                     usage_json=excluded.usage_json,
                     error_json=excluded.error_json,
                     seq=excluded.seq,
-                    request_json=excluded.request_json
+                    request_json=excluded.request_json,
+                    turns_json=excluded.turns_json
                 """,
                 (
                     job.job_id,
@@ -378,6 +394,7 @@ class ChatJobManager:
                         if job.request_payload is not None
                         else None
                     ),
+                    json.dumps(job.turns, ensure_ascii=False),
                 ),
             )
             self._db.commit()
@@ -451,6 +468,11 @@ class ChatJobManager:
             has_images=bool(row["has_images"]),
             request_payload=(
                 json.loads(row["request_json"]) if row["request_json"] else None
+            ),
+            turns=(
+                json.loads(row["turns_json"])
+                if "turns_json" in row.keys() and row["turns_json"]
+                else []
             ),
         )
 
@@ -726,6 +748,48 @@ class ChatJobManager:
             job._events.append((job.seq, ev))
             self._persist_event_locked(job.job_id, job.seq, "delta", ev)
             self._broadcast_locked(job, ev)
+
+    def commit_server_tool_turn(
+        self,
+        job: ChatJob,
+        *,
+        tool_results: list[dict[str, Any]],
+        usage: dict[str, Any] | None = None,
+        elapsed_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Archive a completed server-side tool round and reset buffers for the next round."""
+        with self._lock:
+            if job.is_terminal:
+                return {}
+            turn_record: dict[str, Any] = {
+                "content": job.content,
+                "reasoning_content": job.reasoning_content,
+                "tool_calls": list(job.tool_calls),
+                "usage": usage,
+                "elapsed_ms": (
+                    elapsed_ms if elapsed_ms is not None else job.elapsed_ms()
+                ),
+                "tool_results": list(tool_results),
+            }
+            job.turns.append(turn_record)
+            job.content = ""
+            job.reasoning_content = ""
+            job.tool_calls = []
+            job.finish_reason = None
+            job.seq += 1
+            ev = {
+                "type": "tool_turn",
+                "job_id": job.job_id,
+                "seq": job.seq,
+                "status": "generating",
+                "turn": turn_record,
+                "turn_index": len(job.turns) - 1,
+            }
+            job._events.append((job.seq, ev))
+            self._persist_job_locked(job)
+            self._persist_event_locked(job.job_id, job.seq, "tool_turn", ev)
+            self._broadcast_locked(job, ev)
+            return turn_record
 
     def suspend_for_tool(
         self,

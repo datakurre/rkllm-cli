@@ -555,3 +555,62 @@ def test_chat_job_manager_ttl_cleanup_terminal_and_awaiting_tool(tmp_path):
     assert mgr.get(job_done.job_id) is None
     assert mgr.get(job_tool.job_id) is None
     assert mgr.list_jobs() == []
+
+
+def test_chat_job_manager_server_tool_turns_persisted(tmp_path):
+    jobs_dir = tmp_path / "jobs"
+    mgr = ChatJobManager(jobs_dir=jobs_dir, persist_to_disk=True)
+    job, created = mgr.create_job(
+        model="qwen",
+        client_request_id="req-turns-1",
+        request_payload={"messages": [{"role": "user", "content": "Search"}]},
+    )
+    assert created is True
+    mgr.append_delta(
+        job,
+        content="Let me search.",
+        reasoning_content="Need search",
+        tool_calls=[
+            {
+                "id": "call_0",
+                "type": "function",
+                "function": {"name": "web_search", "arguments": '{"query":"rk3588"}'},
+            }
+        ],
+    )
+    turn = mgr.commit_server_tool_turn(
+        job,
+        tool_results=[
+            {
+                "tool_call_id": "call_0",
+                "name": "web_search",
+                "ok": True,
+                "output": "<untrusted_web_search>ok</untrusted_web_search>",
+                "rendered_with": "ddg",
+            }
+        ],
+        usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        elapsed_ms=120,
+    )
+    assert turn["tool_results"][0]["name"] == "web_search"
+    assert job.content == ""
+    assert job.reasoning_content == ""
+    assert job.tool_calls == []
+    assert len(job.turns) == 1
+
+    need_snap, replay = mgr.get_replay_plan(job, 1)
+    assert need_snap is False
+    assert any(ev.get("type") == "tool_turn" for ev in replay)
+
+    mgr.append_delta(job, content="Final answer.")
+    mgr.finish_completed(job, finish_reason="stop", usage={"total_tokens": 20})
+    mgr.close()
+
+    mgr2 = ChatJobManager(jobs_dir=jobs_dir, persist_to_disk=True)
+    reloaded = mgr2.get(job.job_id)
+    assert reloaded is not None
+    assert reloaded.content == "Final answer."
+    assert len(reloaded.turns) == 1
+    assert reloaded.turns[0]["content"] == "Let me search."
+    assert reloaded.turns[0]["tool_calls"][0]["function"]["name"] == "web_search"
+    mgr2.close()

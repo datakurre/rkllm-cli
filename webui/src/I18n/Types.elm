@@ -38,6 +38,8 @@ type alias Translations =
     , deleteNamed : String -> String
     , undo : String
     , deletedChatNotice : String -> String
+    , forkedChatNotice : String
+    , forkChatName : String -> String
     , refresh : String
     , refreshServerStatus : String
 
@@ -435,6 +437,37 @@ type alias Translations =
     , copyMarkdown : String
     , copyRaw : String
     , downloadMarkdown : String
+    , retry : String
+    , retryTitle : String
+    , fork : String
+    , forkTitle : String
+    , bookmarkServiceBtn : String
+    , bookmarkServiceTitle : String
+    , bookmarksSectionTitle : String
+    , bookmarksSectionHint : String
+    , bookmarksAddBtn : String
+    , bookmarksSearchPlaceholder : String
+    , bookmarksEmpty : String
+    , bookmarkCreateTitle : String
+    , bookmarkEditTitle : String
+    , bookmarkExtractTitle : String
+    , bookmarkExtractingNotice : String
+    , bookmarkExtractFailed : String
+    , bookmarkUrlField : String
+    , bookmarkUrlPlaceholder : String
+    , bookmarkTitleField : String
+    , bookmarkTitlePlaceholder : String
+    , bookmarkDescField : String
+    , bookmarkDescPlaceholder : String
+    , bookmarkTagsField : String
+    , bookmarkTagsPlaceholder : String
+    , bookmarkSaveBtn : String
+    , bookmarkSavedNotice : String -> String
+    , bookmarkDeletedNotice : String -> String
+    , bookmarkSaveFailed : String
+    , shortcutAlsoBookmarkLabel : String
+    , shortcutAlsoBookmarkHint : String
+    , bookmarkCountBadge : Int -> String
     , downloadRaw : String
     , downloadImage : String
     , downloadOriginal : String
