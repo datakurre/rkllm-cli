@@ -11,6 +11,7 @@ from rkllm.types import RKLLMParam
 from rkllm.types import RKLLMPerfStat
 from rkllm.types import RKLLMResult
 from typer.testing import CliRunner
+from typing import Any
 import asyncio
 import ctypes
 import json
@@ -747,7 +748,20 @@ def test_models_health_and_auth():
 
         status, _, body = await asgi_request(app, "GET", "/health")
         assert status == 200
-        h = json.loads(body)
+        h_min = json.loads(body)
+        assert h_min == {
+            "status": "ok",
+            "api_key_required": True,
+            "webui": False,
+            "webui_title": "RKLLM Chat",
+        }
+
+        headers = {"Authorization": "Bearer secret-token"}
+        status_auth, _, body_auth = await asgi_request(
+            app, "GET", "/health", headers=headers
+        )
+        assert status_auth == 200
+        h = json.loads(body_auth)
         assert h["status"] == "ok"
         assert h["model"] == "Qwen/Qwen3.5-9B"
         assert h["chat_template"] == "chatml"
@@ -761,7 +775,6 @@ def test_models_health_and_auth():
         )
         assert s2 == 401
 
-        headers = {"Authorization": "Bearer secret-token"}
         s3, _, b3 = await asgi_request(app, "GET", "/v1/models", headers=headers)
         assert s3 == 200
         assert json.loads(b3)["data"][0]["id"] == "Qwen/Qwen3.5-9B"
@@ -2729,10 +2742,26 @@ def test_chat_job_auto_progresses_server_tools_until_user_or_browser_tool(tmp_pa
     engine = RKLLMServerEngine(cfg, rkllm_lib=fake_auto)
 
     async def scenario_auto(app):
+        s_unauth, _, _ = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/jobs",
+            json_body={
+                "model": "Qwen/Qwen3.5-4B",
+                "messages": [{"role": "user", "content": "Tell me about rk3588"}],
+                "tools": tools,
+                "server_auto_tools": True,
+                "confirm_web_tools": False,
+                "client_request_id": "auto-prog-unauth",
+            },
+        )
+        assert s_unauth == 401
+
         s, _, b = await asgi_request(
             app,
             "POST",
             "/v1/chat/jobs",
+            headers={"X-RKLLM-Harness-Token": app.state.harness_token},
             json_body={
                 "model": "Qwen/Qwen3.5-4B",
                 "messages": [{"role": "user", "content": "Tell me about rk3588"}],
@@ -2794,6 +2823,7 @@ def test_chat_job_auto_progresses_server_tools_until_user_or_browser_tool(tmp_pa
             app,
             "POST",
             "/v1/chat/jobs",
+            headers={"X-RKLLM-Harness-Token": app.state.harness_token},
             json_body={
                 "model": "Qwen/Qwen3.5-4B",
                 "messages": [{"role": "user", "content": "Search pi and run python"}],
@@ -2848,6 +2878,7 @@ def test_chat_job_auto_progresses_server_tools_until_user_or_browser_tool(tmp_pa
             app,
             "POST",
             "/v1/chat/jobs",
+            headers={"X-RKLLM-Harness-Token": app.state.harness_token},
             json_body={
                 "model": "Qwen/Qwen3.5-4B",
                 "messages": [{"role": "user", "content": "Search blocked"}],

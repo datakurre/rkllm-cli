@@ -6,6 +6,7 @@ from rkllm.web_fetch import DEFAULT_MAX_CHARS
 from rkllm.web_fetch import DEFAULT_MAX_REDIRECTS
 from rkllm.web_fetch import DEFAULT_TIMEOUT_S
 from rkllm.web_fetch import fetch_public_bytes
+from rkllm.web_fetch import sanitize_untrusted_text
 from rkllm.web_fetch import WebFetchError
 from typing import Any
 import base64
@@ -23,6 +24,8 @@ MAX_DECOMPRESSED_STREAM_BYTES = 20_000_000
 MAX_TOTAL_DECOMPRESSED_BYTES = 50_000_000
 MAX_PDF_OBJECTS = 10_000
 MAX_TOTAL_CONTENT_STREAM_BYTES = 20_000_000
+MAX_CMAP_ENTRIES = 8192
+MAX_PAGE_TREE_DEPTH = 128
 ALLOWED_PDF_CONTENT_TYPES = (
     "application/pdf",
     "application/x-pdf",
@@ -40,7 +43,7 @@ _PDF_NUM_RE = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)")
 _PDF_NAME_RE = re.compile(rb"/([^\s/<>\[\]()]+)")
 _PDF_TOK_RE = re.compile(rb"[^\s/<>\[\]()]+")
 _UNTRUSTED_PDF_TAG_RE = re.compile(
-    r"<(/?)untrusted_pdf_content\b([^>]*)>", flags=re.IGNORECASE
+    r"<\s*(/?)\s*untrusted_pdf_content\b([^>]*)>", flags=re.IGNORECASE
 )
 
 
@@ -71,7 +74,8 @@ class PdfExtractResult:
             .replace("\n", "")
         )
         safe_content = _UNTRUSTED_PDF_TAG_RE.sub(
-            r"&lt;\1untrusted_pdf_content\2&gt;", self.content
+            r"&lt;\1untrusted_pdf_content\2&gt;",
+            sanitize_untrusted_text(self.content),
         )
         note = "\n\n[Truncated]" if self.truncated else ""
         return (
@@ -342,6 +346,10 @@ def _parse_tounicode_cmap(cmap_bytes: bytes) -> dict[bytes, str]:
 
     for block in re.findall(r"beginbfchar\s*(.*?)\s*endbfchar", text, flags=re.DOTALL):
         for src_hex, dst_hex in re.findall(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", block):
+            if len(mapping) >= MAX_CMAP_ENTRIES:
+                return mapping
+            if len(src_hex) > 8 or len(dst_hex) > 16:
+                continue
             try:
                 src = bytes.fromhex(src_hex if len(src_hex) % 2 == 0 else "0" + src_hex)
                 dst = bytes.fromhex(dst_hex if len(dst_hex) % 2 == 0 else "0" + dst_hex)
@@ -353,14 +361,20 @@ def _parse_tounicode_cmap(cmap_bytes: bytes) -> dict[bytes, str]:
         for start_hex, end_hex, dst_hex in re.findall(
             r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", block
         ):
+            if len(mapping) >= MAX_CMAP_ENTRIES:
+                return mapping
+            if len(start_hex) > 8 or len(end_hex) > 8 or len(dst_hex) > 16:
+                continue
             try:
                 src_len = max(1, (len(start_hex) + 1) // 2)
                 start_val = int(start_hex, 16)
                 end_val = int(end_hex, 16)
                 dst_val = int(dst_hex, 16)
-                if end_val - start_val > 4096:
+                if end_val < start_val or end_val - start_val > 4096:
                     continue
                 for offset in range(end_val - start_val + 1):
+                    if len(mapping) >= MAX_CMAP_ENTRIES:
+                        return mapping
                     code_bytes = (start_val + offset).to_bytes(src_len, "big")
                     uni_bytes = (dst_val + offset).to_bytes(
                         max(2, (len(dst_hex) + 1) // 2), "big"
@@ -376,6 +390,7 @@ def _collect_page_fonts(
     page_header: bytes,
     inherited_resources: bytes | None,
     objects: dict[int, tuple[bytes, bytes | None]],
+    cmap_cache: dict[int, dict[bytes, str]] | None = None,
 ) -> dict[str, dict[bytes, str]]:
     """Collect {font_name: tounicode_map} for a page."""
     res_bytes = _extract_dict_entry(page_header, b"/Resources") or inherited_resources
@@ -410,10 +425,19 @@ def _collect_page_fonts(
         if not tu_ref:
             fonts[fname] = {}
             continue
-        tu_obj = objects.get(int(tu_ref.group(1)))
+        tu_num = int(tu_ref.group(1))
+        if cmap_cache is not None and tu_num in cmap_cache:
+            fonts[fname] = cmap_cache[tu_num]
+            continue
+        tu_obj = objects.get(tu_num)
         if tu_obj and tu_obj[1]:
-            fonts[fname] = _parse_tounicode_cmap(tu_obj[1])
+            parsed_cmap = _parse_tounicode_cmap(tu_obj[1])
+            if cmap_cache is not None:
+                cmap_cache[tu_num] = parsed_cmap
+            fonts[fname] = parsed_cmap
         else:
+            if cmap_cache is not None:
+                cmap_cache[tu_num] = {}
             fonts[fname] = {}
     return fonts
 
@@ -673,21 +697,27 @@ def _collect_ordered_pages(
     ordered: list[tuple[bytes, bytes | None]] = []
     visited: set[int] = set()
 
-    def _walk(node_num: int, inherited_res: bytes | None) -> None:
-        if node_num in visited or node_num not in objects:
-            return
-        visited.add(node_num)
-        hdr = objects[node_num][0]
-        res = _extract_dict_entry(hdr, b"/Resources") or inherited_res
-        kids_entry = _extract_dict_entry(hdr, b"/Kids")
-        if kids_entry:
-            for km in _REF_RE.finditer(kids_entry):
-                _walk(int(km.group(1)), res)
-        elif re.search(rb"/Type\s*/Page\b", hdr):
-            ordered.append((hdr, res))
-
     if pages_root_num is not None:
-        _walk(pages_root_num, None)
+        stack: list[tuple[int, bytes | None, int]] = [(pages_root_num, None, 0)]
+        while stack:
+            node_num, inherited_res, depth = stack.pop()
+            if depth > MAX_PAGE_TREE_DEPTH:
+                raise PdfExtractError(
+                    f"PDF /Pages tree exceeds maximum nesting depth ({MAX_PAGE_TREE_DEPTH}).",
+                    status_code=400,
+                )
+            if node_num in visited or node_num not in objects:
+                continue
+            visited.add(node_num)
+            hdr = objects[node_num][0]
+            res = _extract_dict_entry(hdr, b"/Resources") or inherited_res
+            kids_entry = _extract_dict_entry(hdr, b"/Kids")
+            if kids_entry:
+                kid_nums = [int(km.group(1)) for km in _REF_RE.finditer(kids_entry)]
+                for kid_num in reversed(kid_nums):
+                    stack.append((kid_num, res, depth + 1))
+            elif re.search(rb"/Type\s*/Page\b", hdr):
+                ordered.append((hdr, res))
 
     if not ordered:
         for obj_num in sorted(objects):
@@ -728,11 +758,12 @@ def _extract_pages_builtin(
     total_stream_bytes = 0
     total_extracted_chars = 0
     char_budget = max(500, int(max_chars)) + 2048
+    cmap_cache: dict[int, dict[bytes, str]] = {}
     for page_idx in range(first, last + 1):
         if total_extracted_chars >= char_budget:
             break
         page_hdr, inherited_res = ordered_pages[page_idx - 1]
-        fonts = _collect_page_fonts(page_hdr, inherited_res, objects)
+        fonts = _collect_page_fonts(page_hdr, inherited_res, objects, cmap_cache=cmap_cache)
         contents_entry = _extract_dict_entry(page_hdr, b"/Contents")
         page_chunks: list[str] = []
         if contents_entry:
@@ -793,6 +824,7 @@ def _extract_pages_pdftotext(
                 work_dir=tmpdir,
                 use_tini=True,
                 max_stdout_bytes=10 * 1024 * 1024,
+                memory_limit_bytes=1024 * 1024 * 1024,
                 kill_pg_on_exit=True,
             )
         except FileConvertError as exc:
@@ -828,6 +860,7 @@ def _extract_pages_pdftotext(
                     work_dir=tmpdir,
                     use_tini=True,
                     max_stdout_bytes=256 * 1024,
+                    memory_limit_bytes=1024 * 1024 * 1024,
                     kill_pg_on_exit=True,
                 )
                 if info_proc.returncode == 0 and not info_proc.timed_out:

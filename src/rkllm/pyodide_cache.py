@@ -1,10 +1,15 @@
 from pathlib import Path
+from urllib.parse import urljoin
 import hashlib
+import http.client
 import json
 import os
 import re
+import socket
+import ssl
+import tempfile
 import threading
-import urllib.request
+import time
 
 
 PYODIDE_VERSION = "314.0.8"
@@ -156,6 +161,7 @@ class PyodideAssetCache:
         self.upstream_base = upstream_base.rstrip("/") + "/"
         self.max_cache_bytes = max_cache_bytes
         self.core_hashes = dict(core_hashes or PYODIDE_CORE_SHA256)
+        self._custom_fetcher = fetcher
         self._fetcher = fetcher or self._default_fetch
         self.offline = bool(offline)
         self._meta_lock = threading.Lock()
@@ -177,34 +183,135 @@ class PyodideAssetCache:
             return lock
 
     @staticmethod
-    def _default_fetch(url: str, max_bytes: int) -> bytes:
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": "rkllm-cli/2.0 (+pyodide-cache)"},
-        )
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            if resp.status != 200:
+    def _stream_https_to_file(
+        url: str,
+        max_bytes: int,
+        dest_file,
+        *,
+        timeout: float = 60.0,
+        max_redirects: int = 4,
+    ) -> tuple[int, str]:
+        from rkllm.web_fetch import _PinnedHTTPSConnection
+        from rkllm.web_fetch import validate_url_and_resolve_all
+        from rkllm.web_fetch import WebFetchError
+
+        deadline = time.monotonic() + max(5.0, float(timeout))
+        current_url = url
+        for _hop in range(max_redirects + 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
                 raise PyodideCacheError(
-                    f"Upstream returned HTTP {resp.status} for {url}",
-                    status_code=502,
+                    f"Timed out fetching Pyodide asset '{current_url}'.",
+                    status_code=504,
                 )
-            chunks: list[bytes] = []
-            total = 0
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > max_bytes:
+            try:
+                scheme, hostname, port, path_and_query, resolved_ips = (
+                    validate_url_and_resolve_all(current_url)
+                )
+            except WebFetchError as exc:
+                raise PyodideCacheError(exc.message, status_code=exc.status_code) from exc
+            if scheme != "https":
+                raise PyodideCacheError(
+                    f"Blocked non-HTTPS Pyodide asset URL '{current_url}'.",
+                    status_code=403,
+                )
+
+            conn = _PinnedHTTPSConnection(
+                hostname,
+                port=port,
+                resolved_ips=resolved_ips,
+                timeout=min(20.0, remaining),
+            )
+            try:
+                conn.request(
+                    "GET",
+                    path_and_query,
+                    headers={
+                        "User-Agent": "rkllm-cli/2.0 (+pyodide-cache)",
+                        "Connection": "close",
+                    },
+                )
+                resp = conn.getresponse()
+                if resp.status in (301, 302, 303, 307, 308):
+                    loc = resp.getheader("Location")
+                    if not loc:
+                        raise PyodideCacheError(
+                            f"Redirect missing Location for {current_url}",
+                            status_code=502,
+                        )
+                    current_url = urljoin(current_url, loc)
+                    continue
+                if resp.status != 200:
                     raise PyodideCacheError(
-                        f"Asset exceeded cache quota ({max_bytes} bytes).",
+                        f"Upstream returned HTTP {resp.status} for {current_url}",
                         status_code=502,
                     )
-                chunks.append(chunk)
-            return b"".join(chunks)
+                cl_raw = (resp.getheader("Content-Length") or "").strip()
+                if cl_raw:
+                    try:
+                        if int(cl_raw) > max_bytes:
+                            raise PyodideCacheError(
+                                f"Asset exceeded cache quota ({max_bytes} bytes).",
+                                status_code=502,
+                            )
+                    except ValueError:
+                        pass
+                h = hashlib.sha256()
+                total = 0
+                while True:
+                    if time.monotonic() > deadline:
+                        raise PyodideCacheError(
+                            f"Timed out reading Pyodide asset '{current_url}'.",
+                            status_code=504,
+                        )
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise PyodideCacheError(
+                            f"Asset exceeded cache quota ({max_bytes} bytes).",
+                            status_code=502,
+                        )
+                    h.update(chunk)
+                    dest_file.write(chunk)
+                dest_file.flush()
+                return total, h.hexdigest().lower()
+            except PyodideCacheError:
+                raise
+            except (TimeoutError, socket.timeout) as exc:
+                raise PyodideCacheError(
+                    f"Timed out fetching Pyodide asset '{current_url}': {exc}",
+                    status_code=504,
+                ) from exc
+            except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
+                raise PyodideCacheError(
+                    f"Failed to fetch Pyodide asset '{current_url}': {exc}",
+                    status_code=502,
+                ) from exc
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        raise PyodideCacheError(
+            f"Too many redirects fetching Pyodide asset '{url}'.",
+            status_code=502,
+        )
 
-    def _verify_file(self, path: Path, expected_sha256: str) -> bool:
+    @staticmethod
+    def _default_fetch(url: str, max_bytes: int) -> bytes:
+        with tempfile.NamedTemporaryFile(delete=True) as tmp:
+            PyodideAssetCache._stream_https_to_file(url, max_bytes, tmp)
+            tmp.seek(0)
+            return tmp.read()
+
+    def _verify_file(
+        self, path: Path, expected_sha256: str, *, allow_symlink: bool = False
+    ) -> bool:
         expected_lower = expected_sha256.lower()
+        if not allow_symlink and path.is_symlink():
+            return False
         try:
             st = path.stat()
         except OSError:
@@ -260,7 +367,9 @@ class PyodideAssetCache:
 
     def _get_lockfile_path(self) -> Path:
         expected = self.core_hashes["pyodide-lock.json"]
-        if self.lockfile_path and self._verify_file(self.lockfile_path, expected):
+        if self.lockfile_path and self._verify_file(
+            self.lockfile_path, expected, allow_symlink=True
+        ):
             return self.lockfile_path
         cached_lock = self.cache_dir / "pyodide-lock.json"
         if self._verify_file(cached_lock, expected):
@@ -290,14 +399,16 @@ class PyodideAssetCache:
         entries: list[tuple[float, int, Path]] = []
         total = 0
         for p in self.cache_dir.iterdir():
-            if not p.is_file() or p.name.endswith(".tmp"):
+            if p.is_symlink() or not p.is_file() or p.name.endswith(".tmp"):
                 continue
             try:
                 st = p.stat()
             except OSError:
                 continue
+            if p.name == keep_filename:
+                continue
             total += st.st_size
-            if p.name != keep_filename and p.name not in self.core_hashes:
+            if p.name not in self.core_hashes:
                 entries.append((st.st_mtime, st.st_size, p))
         if total + incoming_bytes <= self.max_cache_bytes:
             return
@@ -305,15 +416,40 @@ class PyodideAssetCache:
         for _mtime, size, path in entries:
             try:
                 path.unlink()
+                self._verified_stat.pop(path, None)
                 total -= size
             except OSError:
                 pass
             if total + incoming_bytes <= self.max_cache_bytes:
                 break
+        if total + incoming_bytes > self.max_cache_bytes:
+            raise PyodideCacheError(
+                f"Pyodide cache quota ({self.max_cache_bytes} bytes) exceeded; cannot store asset.",
+                status_code=507,
+            )
+
+    def _touch_lru(self, path: Path, expected_sha256: str) -> None:
+        try:
+            os.utime(path, None)
+            st = path.stat()
+            with self._meta_lock:
+                self._verified_stat[path] = (
+                    st.st_size,
+                    st.st_mtime_ns,
+                    expected_sha256.lower(),
+                )
+        except OSError:
+            pass
 
     def _fetch_and_store(self, filename: str, expected_sha256: str) -> Path:
         target = self.cache_dir / filename
+        if target.is_symlink():
+            try:
+                target.unlink()
+            except OSError:
+                pass
         if self._verify_file(target, expected_sha256):
+            self._touch_lru(target, expected_sha256)
             return target
 
         if self.offline:
@@ -323,7 +459,7 @@ class PyodideAssetCache:
             )
 
         try:
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            self.cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         except OSError as exc:
             raise PyodideCacheError(
                 f"Pyodide cache directory '{self.cache_dir}' is not writable: {exc}",
@@ -333,44 +469,57 @@ class PyodideAssetCache:
         extra = _EXTRA_BY_FILENAME.get(filename)
         url = extra[1] if extra is not None else (self.upstream_base + filename)
         max_single_asset = min(self.max_cache_bytes, 100 * 1024 * 1024)
+        tmp_path: Path | None = None
         try:
-            with self._fetch_semaphore:
-                data = self._fetcher(url, max_single_asset)
+            fd, raw_tmp = tempfile.mkstemp(
+                prefix=f".{filename}.", suffix=".tmp", dir=self.cache_dir
+            )
+            tmp_path = Path(raw_tmp)
+            if self._custom_fetcher is not None:
+                os.close(fd)
+                with self._fetch_semaphore:
+                    data = self._custom_fetcher(url, max_single_asset)
+                actual = hashlib.sha256(data).hexdigest().lower()
+                if actual != expected_sha256.lower():
+                    raise PyodideCacheError(
+                        f"SHA-256 mismatch for '{filename}': expected {expected_sha256}, got {actual}",
+                        status_code=502,
+                    )
+                size_bytes = len(data)
+                tmp_path.write_bytes(data)
+            else:
+                with os.fdopen(fd, "wb") as tmp_fh:
+                    with self._fetch_semaphore:
+                        size_bytes, actual = self._stream_https_to_file(
+                            url, max_single_asset, tmp_fh
+                        )
+                if actual != expected_sha256.lower():
+                    raise PyodideCacheError(
+                        f"SHA-256 mismatch for '{filename}': expected {expected_sha256}, got {actual}",
+                        status_code=502,
+                    )
+
+            with self._meta_lock:
+                self._enforce_quota(size_bytes, keep_filename=filename)
+                os.replace(tmp_path, target)
+                tmp_path = None
+                st = target.stat()
+                self._verified_stat[target] = (st.st_size, st.st_mtime_ns, actual)
         except PyodideCacheError:
             raise
+        except OSError as exc:
+            raise PyodideCacheError(
+                f"Pyodide cache directory '{self.cache_dir}' is not writable: {exc}",
+                status_code=503,
+            ) from exc
         except Exception as exc:
             raise PyodideCacheError(
                 f"Failed to fetch Pyodide asset '{filename}': {exc}",
                 status_code=502,
             ) from exc
-
-        actual = hashlib.sha256(data).hexdigest().lower()
-        if actual != expected_sha256.lower():
-            raise PyodideCacheError(
-                f"SHA-256 mismatch for '{filename}': expected {expected_sha256}, got {actual}",
-                status_code=502,
-            )
-
-        with self._meta_lock:
-            self._enforce_quota(len(data), keep_filename=filename)
-            tmp = (
-                self.cache_dir
-                / f".{filename}.{os.getpid()}.{threading.get_ident()}.tmp"
-            )
-            try:
-                tmp.write_bytes(data)
-                os.replace(tmp, target)
-            except OSError as exc:
-                tmp.unlink(missing_ok=True)
-                raise PyodideCacheError(
-                    f"Pyodide cache directory '{self.cache_dir}' is not writable: {exc}",
-                    status_code=503,
-                ) from exc
-            except Exception:
-                tmp.unlink(missing_ok=True)
-                raise
-            st = target.stat()
-            self._verified_stat[target] = (st.st_size, st.st_mtime_ns, actual)
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
         return target
 
     def get_asset(self, filename: str) -> tuple[Path, str]:
@@ -387,7 +536,7 @@ class PyodideAssetCache:
         if (
             filename == "pyodide-lock.json"
             and self.lockfile_path
-            and self._verify_file(self.lockfile_path, expected)
+            and self._verify_file(self.lockfile_path, expected, allow_symlink=True)
         ):
             return self.lockfile_path, guess_pyodide_media_type(filename)
 

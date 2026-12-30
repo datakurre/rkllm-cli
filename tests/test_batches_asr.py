@@ -1407,8 +1407,13 @@ model = "./qwen4b.rkllm"
 
     async def http_scenario(_unused):
         await engine.start_asr()
-        # /health & /v1/models advertise Parakeet TDT
-        s_h, _, b_h = await asgi_request(app, "GET", "/health")
+        # Unauthenticated /health hides detailed telemetry when api_key is set
+        s_h_min, _, b_h_min = await asgi_request(app, "GET", "/health")
+        assert s_h_min == 200
+        assert "asr" not in json.loads(b_h_min)
+
+        # Authenticated /health & /v1/models advertise Parakeet TDT
+        s_h, _, b_h = await asgi_request(app, "GET", "/health", headers=auth)
         assert s_h == 200
         h = json.loads(b_h)
         assert h["asr"] is True
@@ -1470,12 +1475,18 @@ model = "./qwen4b.rkllm"
     engine_ws = RKLLMServerEngine(scfg, rkllm_lib=fake_llm, sherpa_module=fake_sherpa)
     app_ws = create_app(engine_ws)
     with TestClient(app_ws) as client:
-        # Missing auth is rejected
+        # Missing auth or deprecated ?api_key= query-param auth is rejected
         with pytest.raises(Exception):
-            with client.websocket_connect("/v1/audio/stream"):
-                pass
+            with client.websocket_connect("/v1/audio/stream") as ws:
+                ws.send_bytes(b"\x00\x00")
+                err_msg = ws.receive_json()
+                assert err_msg.get("type") == "error"
+                ws.receive_json()
+        with pytest.raises(Exception):
+            with client.websocket_connect("/v1/audio/stream?api_key=parakeet-key") as ws:
+                ws.receive_json()
 
-        # Authorized stream sends pcm_s16le frames + {"type": "eof"} and receives final + done
+        # Authorized stream (Bearer header) sends pcm_s16le frames + {"type": "eof"}
         pcm_s16 = struct.pack("<512h", *([1000] * 512))
         with client.websocket_connect("/v1/audio/stream", headers=auth) as ws:
             ws.send_bytes(pcm_s16)
@@ -1490,6 +1501,28 @@ model = "./qwen4b.rkllm"
             ]
             done_msg = ws.receive_json()
             assert done_msg["type"] == "done"
+
+        # Single-use ticket auth (POST /v1/audio/stream/ticket -> ?ticket=...)
+        t_resp = client.post("/v1/audio/stream/ticket", headers=auth)
+        assert t_resp.status_code == 200
+        ticket = t_resp.json()["ticket"]
+        with client.websocket_connect(f"/v1/audio/stream?ticket={ticket}") as ws:
+            ws.send_bytes(pcm_s16)
+            ws.send_json({"type": "eof"})
+            assert ws.receive_json()["type"] == "final"
+            assert ws.receive_json()["type"] == "done"
+        with pytest.raises(Exception):
+            with client.websocket_connect(f"/v1/audio/stream?ticket={ticket}"):
+                pass
+
+        # First-frame auth message {"type": "auth", "api_key": ...}
+        with client.websocket_connect("/v1/audio/stream") as ws:
+            ws.send_json({"type": "auth", "api_key": "parakeet-key"})
+            assert ws.receive_json()["type"] == "auth_ok"
+            ws.send_bytes(pcm_s16)
+            ws.send_json({"type": "eof"})
+            assert ws.receive_json()["type"] == "final"
+            assert ws.receive_json()["type"] == "done"
 
 
 def test_batch_image_metadata_downloads_zip_stateless_embed_and_ttl(tmp_path):
@@ -1537,8 +1570,13 @@ def test_batch_image_metadata_downloads_zip_stateless_embed_and_ttl(tmp_path):
     bmp_bytes = bmp_buf.getvalue()
 
     async def scenario(_unused):
-        # /health advertises image_metadata backend and writable_formats
-        s_h, _, b_h = await asgi_request(app, "GET", "/health")
+        # Unauthenticated /health hides image_metadata when api_key is set
+        s_h_min, _, b_h_min = await asgi_request(app, "GET", "/health")
+        assert s_h_min == 200
+        assert "image_metadata" not in json.loads(b_h_min)
+
+        # Authenticated /health advertises image_metadata backend and writable_formats
+        s_h, _, b_h = await asgi_request(app, "GET", "/health", headers=auth)
         assert s_h == 200
         h = json.loads(b_h)
         assert "image_metadata" in h

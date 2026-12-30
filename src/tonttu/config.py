@@ -1,4 +1,7 @@
 from pathlib import Path
+from tonttu.client import DEFAULT_SERVER_URL
+from tonttu.client import normalize_base_url
+from tonttu.client import TonttuError
 from typing import Any
 from typing import Callable
 import getpass
@@ -6,10 +9,6 @@ import json
 import os
 import sys
 import tomllib
-
-from tonttu.client import DEFAULT_SERVER_URL
-from tonttu.client import normalize_base_url
-from tonttu.client import TonttuError
 
 
 def default_config_path() -> Path:
@@ -57,10 +56,21 @@ def save_config_file(
         lines.append(f"api_key = {json.dumps(api_key.strip())}")
     content = "\n".join(lines) + "\n"
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
-    if api_key and api_key.strip():
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_path, path)
         os.chmod(path, 0o600)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return path
 
 

@@ -5,9 +5,11 @@ import hashlib
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
+
 
 logger = logging.getLogger("rkllm.prompt_cache")
 
@@ -16,6 +18,19 @@ DEFAULT_PROMPT_CACHE_MIN_CHARS = 1024
 DEFAULT_PROMPT_CACHE_MIN_DELTA_CHARS = 1024
 _INDEX_FILENAME = "index.json"
 _INDEX_VERSION = 1
+_CACHE_FILE_NAME_RE = re.compile(r"^[a-f0-9]{32}\.bin$")
+
+
+class PromptCacheQuotaError(ValueError):
+    """Raised when a pinned prompt cache entry cannot fit within the cache quota."""
+
+
+def _ensure_private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
 
 # Suffixes appended at the end of a prompt for assistant generation that
 # diverge on the next turn (e.g. Qwen3/Qwen3.5 `<think>\n\n</think>\n\n`).
@@ -138,17 +153,18 @@ class PromptCacheEntry:
             "prompt_tokens": self.prompt_tokens,
         }
 
-    def to_public_dict(self, cache_dir: Path) -> dict[str, Any]:
+    def to_public_dict(
+        self, cache_dir: Path, *, include_paths: bool = False
+    ) -> dict[str, Any]:
         preview = self.prefix_text[:160].replace("\n", "\\n")
         if len(self.prefix_text) > 160:
             preview += "..."
-        return {
+        data: dict[str, Any] = {
             "cache_id": self.cache_id,
             "model_key": self.model_key,
             "model_name": self.model_name,
             "chat_template": self.chat_template,
             "max_context_len": self.max_context_len,
-            "path": str(cache_dir / self.file_name),
             "prefix_sha256": self.prefix_sha256,
             "prefix_chars": self.prefix_chars,
             "prefix_preview": preview,
@@ -161,6 +177,9 @@ class PromptCacheEntry:
             "pinned": self.pinned,
             "prompt_tokens": self.prompt_tokens,
         }
+        if include_paths:
+            data["path"] = str(cache_dir / self.file_name)
+        return data
 
     @classmethod
     def from_index_dict(cls, data: dict[str, Any]) -> "PromptCacheEntry | None":
@@ -266,7 +285,7 @@ class PromptCacheManager:
                 dirty = True
                 continue
             entry = PromptCacheEntry.from_index_dict(item)
-            if entry is None:
+            if entry is None or not _CACHE_FILE_NAME_RE.match(entry.file_name):
                 dirty = True
                 continue
             bin_path = self.cache_dir / entry.file_name
@@ -285,7 +304,7 @@ class PromptCacheManager:
 
     def _persist_index_locked(self) -> None:
         try:
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            _ensure_private_dir(self.cache_dir)
             payload = {
                 "version": _INDEX_VERSION,
                 "entries": [e.to_index_dict() for e in self._entries.values()],
@@ -295,6 +314,7 @@ class PromptCacheManager:
                 json.dumps(payload, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
+            os.chmod(tmp, 0o600)
             os.replace(tmp, self.index_path)
         except OSError:
             logger.warning(
@@ -309,7 +329,7 @@ class PromptCacheManager:
                 return self._writable
             self._writable_checked = True
             try:
-                self.cache_dir.mkdir(parents=True, exist_ok=True)
+                _ensure_private_dir(self.cache_dir)
                 probe = self.cache_dir / f".write-probe-{uuid.uuid4().hex[:8]}.tmp"
                 probe.write_bytes(b"")
                 probe.unlink(missing_ok=True)
@@ -475,9 +495,31 @@ class PromptCacheManager:
 
         with self._lock:
             self._ensure_loaded_locked()
+            existing_pre = self._entries.get(cache_id)
+            will_pin = pinned or (existing_pre.pinned if existing_pre else False)
+            pinned_others = sum(
+                e.size_bytes
+                for cid, e in self._entries.items()
+                if cid != cache_id and e.pinned
+            )
+            if st.st_size > self.max_cache_bytes or (
+                will_pin and pinned_others + st.st_size > self.max_cache_bytes
+            ):
+                temp_path.unlink(missing_ok=True)
+                if pinned:
+                    raise PromptCacheQuotaError(
+                        "Prompt cache entry does not fit within the prompt cache "
+                        f"quota ({self.max_cache_bytes} bytes) even after evicting "
+                        "all unpinned entries."
+                    )
+                return None
             try:
-                self.cache_dir.mkdir(parents=True, exist_ok=True)
+                _ensure_private_dir(self.cache_dir)
                 os.replace(temp_path, final_path)
+                try:
+                    os.chmod(final_path, 0o600)
+                except OSError:
+                    pass
             except OSError:
                 temp_path.unlink(missing_ok=True)
                 logger.warning(
@@ -630,13 +672,12 @@ class PromptCacheManager:
             entries.sort(key=lambda e: (not e.pinned, -e.last_used_at))
             return entries
 
-    def stats_summary(self) -> dict[str, Any]:
+    def stats_summary(self, *, include_paths: bool = False) -> dict[str, Any]:
         with self._lock:
             self._ensure_loaded_locked()
             total_bytes = sum(e.size_bytes for e in self._entries.values())
             pinned_count = sum(1 for e in self._entries.values() if e.pinned)
-            return {
-                "dir": str(self.cache_dir),
+            summary = {
                 "entries": len(self._entries),
                 "pinned_entries": pinned_count,
                 "size_bytes": total_bytes,
@@ -646,3 +687,6 @@ class PromptCacheManager:
                 "saves": self._saves,
                 "evictions": self._evictions,
             }
+            if include_paths:
+                summary["dir"] = str(self.cache_dir)
+            return summary

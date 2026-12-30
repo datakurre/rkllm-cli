@@ -1,14 +1,6 @@
 from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
-from typing import Any
-from typing import Callable
-import base64
-import difflib
-import json
-import os
-import re
-
 from rkllm.describe import describe_image
 from rkllm.describe import format_results
 from rkllm.describe import ImageDescriptionResult
@@ -17,6 +9,13 @@ from rkllm.describe import write_sidecar_file
 from tonttu.client import extract_chat_message
 from tonttu.client import RkllmHttpClient
 from tonttu.client import TonttuError
+from typing import Any
+from typing import Callable
+import base64
+import difflib
+import json
+import os
+import re
 
 
 SUPPORTED_DESCRIBE_LANGUAGES = ("en", "fi")
@@ -325,13 +324,17 @@ def describe_images(
             http_post=_http_post_adapter,
         )
         if norm_into in ("exif", "both"):
-            write_exif_metadata(
+            exif_ret = write_exif_metadata(
                 image_path,
                 result,
                 backend=exif_backend,
                 structured=structured,
                 backup=backup,
             )
+            if isinstance(exif_ret, tuple) and len(exif_ret) == 2:
+                used_backend, written = exif_ret
+                result.exif_backend = used_backend
+                result.exif_written = bool(written)
         if norm_into in ("json", "both"):
             if json_output_path is not None:
                 rendered = format_results([result], "json", structured=structured)
@@ -544,7 +547,7 @@ def create_script(
         file_path.write_text(code, encoding="utf-8")
         if executable:
             current_mode = file_path.stat().st_mode
-            file_path.chmod(current_mode | 0o111)
+            file_path.chmod(current_mode | ((current_mode & 0o444) >> 2))
 
     return ScriptResult(
         path=file_path,

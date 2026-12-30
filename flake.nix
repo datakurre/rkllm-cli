@@ -131,14 +131,14 @@
               description = "rkllm-cli package to run.";
             };
             configFile = lib.mkOption {
-              type = lib.types.nullOr lib.types.path;
+              type = lib.types.nullOr lib.types.str;
               default = null;
-              description = "Path to rkllm.toml serve configuration file.";
+              description = "Filesystem path to rkllm.toml serve configuration file (kept out of /nix/store).";
             };
             modelsDir = lib.mkOption {
-              type = lib.types.nullOr lib.types.path;
+              type = lib.types.nullOr lib.types.str;
               default = null;
-              description = "Directory of .rkllm and *-vision*.rknn models to auto-discover.";
+              description = "Filesystem directory of .rkllm and *-vision*.rknn models to auto-discover.";
             };
             offline = lib.mkOption {
               type = lib.types.bool;
@@ -147,7 +147,7 @@
             };
             host = lib.mkOption {
               type = lib.types.str;
-              default = "0.0.0.0";
+              default = "127.0.0.1";
               description = "Bind address.";
             };
             port = lib.mkOption {
@@ -156,37 +156,86 @@
               description = "Listen port.";
             };
             tlsCert = lib.mkOption {
-              type = lib.types.nullOr lib.types.path;
+              type = lib.types.nullOr lib.types.str;
               default = null;
-              description = "Optional TLS certificate PEM path for HTTPS.";
+              description = "Optional filesystem path to TLS certificate PEM file for HTTPS.";
             };
             tlsKey = lib.mkOption {
-              type = lib.types.nullOr lib.types.path;
+              type = lib.types.nullOr lib.types.str;
               default = null;
-              description = "Optional TLS private key PEM path for HTTPS.";
+              description = "Optional filesystem path to TLS private key PEM file for HTTPS.";
             };
             pyodideCacheDir = lib.mkOption {
-              type = lib.types.nullOr lib.types.path;
+              type = lib.types.nullOr lib.types.str;
               default = null;
-              description = "Optional pre-warmed Pyodide cache directory.";
+              description = "Optional filesystem path to a pre-warmed Pyodide cache directory.";
+            };
+            environmentFile = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              description = "Optional systemd EnvironmentFile path for secrets such as RKLLM_API_KEY.";
             };
           };
 
           config = lib.mkIf cfg.enable {
+            users.groups.rkllm = { };
+            users.users.rkllm = {
+              isSystemUser = true;
+              group = "rkllm";
+              extraGroups = [
+                "video"
+                "render"
+              ];
+              home = "/var/lib/rkllm";
+            };
+
             systemd.services.rkllm-serve = {
               description = "RKLLM NPU OpenAI-compatible Server";
               after = [ "network.target" ];
               wantedBy = [ "multi-user.target" ];
-              environment =
-                lib.optionalAttrs cfg.offline {
-                  RKLLM_OFFLINE = "1";
-                  HF_HUB_OFFLINE = "1";
-                  TRANSFORMERS_OFFLINE = "1";
-                }
-                // lib.optionalAttrs (cfg.pyodideCacheDir != null) {
-                  RKLLM_PYODIDE_CACHE_DIR = toString cfg.pyodideCacheDir;
-                };
+              environment = {
+                HOME = "/var/lib/rkllm";
+                XDG_DATA_HOME = "/var/lib/rkllm";
+                XDG_CACHE_HOME = "/var/cache/rkllm";
+              }
+              // lib.optionalAttrs cfg.offline {
+                RKLLM_OFFLINE = "1";
+                HF_HUB_OFFLINE = "1";
+                TRANSFORMERS_OFFLINE = "1";
+              }
+              // lib.optionalAttrs (cfg.pyodideCacheDir != null) {
+                RKLLM_PYODIDE_CACHE_DIR = cfg.pyodideCacheDir;
+              };
               serviceConfig = {
+                User = "rkllm";
+                Group = "rkllm";
+                SupplementaryGroups = [
+                  "video"
+                  "render"
+                ];
+                UMask = "0077";
+                StateDirectory = "rkllm";
+                CacheDirectory = "rkllm";
+                ProtectSystem = "strict";
+                ProtectHome = true;
+                PrivateTmp = true;
+                CapabilityBoundingSet = "";
+                RestrictSUIDSGID = true;
+                LockPersonality = true;
+                # bwrap user-namespace sandboxes still work under NoNewPrivileges=true;
+                # RestrictNamespaces is intentionally omitted so bwrap can create namespaces.
+                NoNewPrivileges = true;
+                RestrictAddressFamilies = [
+                  "AF_UNIX"
+                  "AF_INET"
+                  "AF_INET6"
+                ];
+                DevicePolicy = "closed";
+                DeviceAllow = [
+                  "/dev/rknpu rw"
+                  "/dev/dri rw"
+                  "/dev/dma_heap rw"
+                ];
                 ExecStart = lib.escapeShellArgs (
                   [
                     "${lib.getExe cfg.package}"
@@ -198,22 +247,25 @@
                   ]
                   ++ lib.optionals (cfg.configFile != null) [
                     "--config"
-                    (toString cfg.configFile)
+                    cfg.configFile
                   ]
                   ++ lib.optionals (cfg.modelsDir != null) [
                     "--models-dir"
-                    (toString cfg.modelsDir)
+                    cfg.modelsDir
                   ]
                   ++ lib.optionals cfg.offline [ "--offline" ]
                   ++ lib.optionals (cfg.tlsCert != null && cfg.tlsKey != null) [
                     "--tls-cert"
-                    (toString cfg.tlsCert)
+                    cfg.tlsCert
                     "--tls-key"
-                    (toString cfg.tlsKey)
+                    cfg.tlsKey
                   ]
                 );
                 Restart = "on-failure";
                 RestartSec = "5s";
+              }
+              // lib.optionalAttrs (cfg.environmentFile != null) {
+                EnvironmentFile = cfg.environmentFile;
               };
             };
           };

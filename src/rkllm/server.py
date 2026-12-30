@@ -11,6 +11,7 @@ from fastapi import Depends
 from fastapi import FastAPI
 from fastapi import Header
 from fastapi import HTTPException
+from fastapi import Query
 from fastapi import Request
 from fastapi import WebSocket
 from fastapi import WebSocketDisconnect
@@ -25,6 +26,7 @@ from pathlib import Path
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
+from pydantic import field_validator
 from rkllm.audio import AudioError
 from rkllm.audio import chunk_pcm_audio
 from rkllm.audio import decode_audio_to_pcm16k
@@ -73,6 +75,7 @@ from rkllm.jobs import DEFAULT_JOBS_MAX_COUNT
 from rkllm.jobs import DEFAULT_JOBS_TTL_SECONDS
 from rkllm.jobs import DEFAULT_MAX_QUEUED_JOBS
 from rkllm.jobs import JobQueueFullError
+from rkllm.jobs import JobSubscriberLimitError
 from rkllm.pdf_extract import PdfExtractError
 from rkllm.pdf_extract import safe_pdf_extract
 from rkllm.prompt_cache import common_prefix_len
@@ -82,6 +85,7 @@ from rkllm.prompt_cache import normalize_reusable_prefix
 from rkllm.prompt_cache import PromptCacheEntry
 from rkllm.prompt_cache import PromptCacheManager
 from rkllm.prompt_cache import PromptCacheMatch
+from rkllm.prompt_cache import PromptCacheQuotaError
 from rkllm.pyodide_cache import PyodideAssetCache
 from rkllm.pyodide_cache import PyodideCacheError
 from rkllm.RKLLM import RKLLM
@@ -105,6 +109,7 @@ from rkllm.web_fetch import normalize_web_fetch_backend
 from rkllm.web_fetch import resolve_web_search_backend
 from rkllm.web_fetch import safe_web_fetch
 from rkllm.web_fetch import safe_web_search
+from rkllm.web_fetch import sanitize_untrusted_text
 from rkllm.web_fetch import WebFetchError
 from rkllm.web_fetch import WebSearchItem
 from rkllm.web_fetch import WebSearchResult
@@ -117,15 +122,19 @@ import base64
 import hmac
 import html
 import inspect
+import ipaddress
 import json
 import logging
 import numpy as np
+import os
 import re
 import secrets
+import shutil
 import sys
 import threading
 import time
 import uuid
+
 
 logger = logging.getLogger("rkllm.server")
 
@@ -197,6 +206,8 @@ class ServerConfig:
     asr_timeout_seconds: int = DEFAULT_ASR_TIMEOUT_SECONDS
     api_key: str | None = None
     bind_host: str = ""
+    trusted_proxies: list[str] = field(default_factory=list)
+    trust_remote_code: bool = False
     webui_dir: str | None = None
     webui_title: str | None = None
     enable_web_fetch: bool = True
@@ -404,6 +415,22 @@ class BookmarkCreateRequest(BaseModel):
     description: str = Field(default="", max_length=1200)
     tags: list[str] | str = Field(default_factory=list)
 
+    @field_validator("tags")
+    @classmethod
+    def _validate_tags(cls, v: list[str] | str) -> list[str] | str:
+        if isinstance(v, str):
+            if len(v) > 2000:
+                raise ValueError("tags string exceeds 2000 characters.")
+            return v
+        if isinstance(v, list):
+            if len(v) > 50:
+                raise ValueError("tags list exceeds 50 items.")
+            for item in v:
+                if len(str(item)) > 128:
+                    raise ValueError("tag item exceeds 128 characters.")
+            return v
+        return v
+
 
 class BookmarkUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
@@ -412,6 +439,24 @@ class BookmarkUpdateRequest(BaseModel):
     title: str | None = Field(default=None, max_length=200)
     description: str | None = Field(default=None, max_length=1200)
     tags: list[str] | str | None = None
+
+    @field_validator("tags")
+    @classmethod
+    def _validate_tags(cls, v: list[str] | str | None) -> list[str] | str | None:
+        if v is None:
+            return None
+        if isinstance(v, str):
+            if len(v) > 2000:
+                raise ValueError("tags string exceeds 2000 characters.")
+            return v
+        if isinstance(v, list):
+            if len(v) > 50:
+                raise ValueError("tags list exceeds 50 items.")
+            for item in v:
+                if len(str(item)) > 128:
+                    raise ValueError("tag item exceeds 128 characters.")
+            return v
+        return v
 
 
 class PdfExtractRequest(BaseModel):
@@ -614,6 +659,7 @@ def _profile_from_server_config(config: ServerConfig) -> ModelProfile:
         audio_start=config.audio_start,
         audio_end=config.audio_end,
         audio_content=config.audio_content,
+        trust_remote_code=config.trust_remote_code,
     )
 
 
@@ -648,6 +694,7 @@ class RKLLMServerEngine:
         self._external_vision = vision_encoder is not None
         self._external_audio = audio_encoder is not None
         self._external_hf_tokenizer = hf_tokenizer is not None
+        self._cli_trust_remote_code = bool(config.trust_remote_code)
         self.model: RKLLM | None = model
         self.vision_encoder: RKNNImageEncoder | None = vision_encoder
         self.vision_pool: RKNNVisionPool | None = (
@@ -808,6 +855,9 @@ class RKLLMServerEngine:
         self.config.audio_core_num = profile.audio_core_num
         self.config.audio_keep_loaded = profile.audio_keep_loaded
         self.config.interactive = profile.interactive
+        self.config.trust_remote_code = bool(
+            self._cli_trust_remote_code or profile.trust_remote_code
+        )
         self.config.base_domain_id = profile.base_domain_id
         self.config.image_start = profile.image_start
         self.config.image_end = profile.image_end
@@ -2204,7 +2254,9 @@ class RKLLMServerEngine:
 
             self.hf_tokenizer = AutoTokenizer.from_pretrained(
                 profile.tokenizer,
-                trust_remote_code=True,
+                trust_remote_code=bool(
+                    self._cli_trust_remote_code or profile.trust_remote_code
+                ),
                 local_files_only=self.config.offline,
             )
             self.chat_template = resolve_chat_template(
@@ -2385,6 +2437,12 @@ class RKLLMServerEngine:
     async def _encode_queued_waiters_in_vision_phase(
         self, loop: asyncio.AbstractEventLoop
     ) -> None:
+        max_bytes = max(0, int(self.config.vision_batch_max_mb)) * 1024 * 1024
+        total_bytes = sum(
+            len(w.encoded_batch.embed_bytes)
+            for w in self._waiters
+            if w.encoded_batch is not None
+        )
         for w in list(self._waiters):
             if (
                 w.cancelled
@@ -2393,10 +2451,13 @@ class RKLLMServerEngine:
                 or w.vision_error is not None
             ):
                 continue
+            if max_bytes > 0 and total_bytes >= max_bytes:
+                break
             try:
                 w.encoded_batch = await loop.run_in_executor(
                     self._executor, self.encode_raw_images, w.raw_images
                 )
+                total_bytes += len(w.encoded_batch.embed_bytes)
             except Exception as exc:
                 w.vision_error = exc
 
@@ -2549,6 +2610,11 @@ class RKLLMServerEngine:
             self._slot_holder = waiter
             self._notify_queue_change()
         else:
+            if not is_async and kind in ("chat", "completion") and len(self._waiters) >= 32:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many queued synchronous requests; retry shortly or use async jobs.",
+                )
             self._waiters.append(waiter)
             self._notify_queue_change()
             try:
@@ -3356,9 +3422,14 @@ def _write_trace_record(trace_file: str | None, record: dict[str, Any]) -> None:
         return
     try:
         path = Path(trace_file)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         line = json.dumps(record, ensure_ascii=False) + "\n"
-        with path.open("a", encoding="utf-8") as fh:
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
             fh.write(line)
     except Exception:
         logger.warning("Failed to append trace record to %s", trace_file, exc_info=True)
@@ -3650,7 +3721,6 @@ class _ScopedCORSMiddleware:
             "/health",
             "/v1/chat/completions",
             "/v1/completions",
-            "/v1/kv_cache/clear",
             "/v1/models",
         ):
             return True
@@ -3676,10 +3746,11 @@ def _wrap_untrusted_batch_text(tag: str, content: str, *, source: str = "") -> s
         .replace("\r", "")
         .replace("\n", "")
     )
+    sanitized = sanitize_untrusted_text(content)
     escaped = re.sub(
-        rf"<(/?){re.escape(tag)}\b([^>]*)>",
+        rf"<\s*(/?)\s*{re.escape(tag)}\b([^>]*)>",
         rf"&lt;\1{tag}\2&gt;",
-        content,
+        sanitized,
         flags=re.IGNORECASE,
     )
     return f'<{tag} source="{safe_source}">\n{escaped}\n</{tag}>'
@@ -3773,22 +3844,6 @@ def create_app(
     harness_token = secrets.token_urlsafe(32)
     app.state.harness_token = harness_token
 
-    app.add_middleware(_ScopedCORSMiddleware)
-
-    @app.exception_handler(HTTPException)
-    async def _http_exc_handler(_request: Request, exc: HTTPException):
-        return _openai_error(exc.status_code, str(exc.detail))
-
-    async def verify_auth(authorization: str | None = Header(default=None)):
-        expected = engine.config.api_key
-        if not expected:
-            return
-        if not authorization or not authorization.startswith("Bearer "):
-            raise HTTPException(status_code=401, detail="Missing Bearer API key")
-        token = authorization[len("Bearer ") :].strip()
-        if not hmac.compare_digest(token, expected):
-            raise HTTPException(status_code=401, detail="Invalid API key")
-
     _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 
     def _is_loopback_host(host_header: str) -> bool:
@@ -3800,6 +3855,212 @@ def create_app(
             bare = h.rsplit(":", 1)[0]
         return bare in _LOOPBACK_HOSTS
 
+    def _is_trusted_proxy(client_host: str | None) -> bool:
+        if not client_host:
+            return False
+        proxies = getattr(engine.config, "trusted_proxies", None) or []
+        if not proxies:
+            return False
+        host_str = client_host.strip()
+        if not host_str:
+            return False
+        try:
+            client_ip = ipaddress.ip_address(host_str)
+        except ValueError:
+            client_ip = None
+        for entry in proxies:
+            cand = str(entry).strip()
+            if not cand:
+                continue
+            if cand.lower() == "localhost":
+                if host_str.lower() == "localhost" or (
+                    client_ip is not None and client_ip.is_loopback
+                ):
+                    return True
+                continue
+            if client_ip is None:
+                if host_str.lower() == cand.lower():
+                    return True
+                continue
+            try:
+                if "/" in cand:
+                    if client_ip in ipaddress.ip_network(cand, strict=False):
+                        return True
+                elif client_ip == ipaddress.ip_address(cand):
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    class _PayloadTooLarge(Exception):
+        def __init__(self, max_bytes: int):
+            super().__init__(f"Request payload exceeds maximum allowed size ({max_bytes} bytes).")
+            self.max_bytes = max_bytes
+
+    def _json_body_limit_for_path(path: str, method: str) -> int | None:
+        if method not in ("POST", "PUT", "PATCH"):
+            return None
+        if path.startswith("/v1/chat/") or path in (
+            "/v1/completions",
+            "/v1/tools/pdf",
+            "/v1/prompt_cache/save",
+        ):
+            return 32 * 1024 * 1024
+        if (
+            path == "/v1/bookmarks"
+            or path.startswith("/v1/bookmarks/")
+            or path
+            in (
+                "/v1/models/select",
+                "/v1/tools/search",
+                "/v1/tools/fetch",
+                "/v1/kv_cache/clear",
+                "/v1/prompt_cache/clear",
+                "/v1/audio/stream/ticket",
+            )
+        ):
+            return 1024 * 1024
+        return None
+
+    class _SecurityMiddleware:
+        """Enforce loopback DNS rebinding across all HTTP/WS routes, JSON body limits, and security headers."""
+
+        def __init__(self, inner_app):
+            self._app = inner_app
+
+        @staticmethod
+        def _header_value(headers_list: list[tuple[bytes, bytes]], name: bytes) -> str:
+            for k, v in headers_list:
+                if k.lower() == name:
+                    return v.decode("latin-1").strip()
+            return ""
+
+        async def __call__(self, scope, receive, send):
+            stype = scope.get("type")
+            if stype not in ("http", "websocket"):
+                await self._app(scope, receive, send)
+                return
+
+            raw_headers = list(scope.get("headers") or [])
+            client = scope.get("client")
+            client_host = client[0] if isinstance(client, (tuple, list)) and client else None
+            bind_host = (getattr(engine.config, "bind_host", "") or "").strip().lower()
+            raw_host = self._header_value(raw_headers, b"host").split(",", 1)[0].strip()
+
+            if (
+                bind_host in _LOOPBACK_HOSTS
+                and raw_host
+                and not _is_trusted_proxy(client_host)
+                and not _is_loopback_host(raw_host)
+            ):
+                if stype == "websocket":
+                    await send({"type": "websocket.close", "code": 1008})
+                    return
+                resp = _openai_error(
+                    403,
+                    "Blocked non-loopback Host header on loopback-bound server (DNS rebinding protection).",
+                )
+                await resp(scope, receive, send)
+                return
+
+            if stype == "websocket":
+                await self._app(scope, receive, send)
+                return
+
+            method = str(scope.get("method") or "GET").upper()
+            path = str(scope.get("path") or "")
+            max_json_bytes = _json_body_limit_for_path(path, method)
+            ctype = self._header_value(raw_headers, b"content-type").lower()
+            if max_json_bytes is not None and not ctype.startswith("multipart/form-data"):
+                cl_raw = self._header_value(raw_headers, b"content-length")
+                if cl_raw:
+                    try:
+                        if int(cl_raw) > max_json_bytes:
+                            resp = _openai_error(
+                                413,
+                                f"Request payload exceeds maximum allowed size ({max_json_bytes} bytes).",
+                            )
+                            await resp(scope, receive, send)
+                            return
+                    except ValueError:
+                        pass
+
+                total_read = 0
+                orig_receive = receive
+
+                async def bounded_receive():
+                    nonlocal total_read
+                    msg = await orig_receive()
+                    if msg.get("type") == "http.request":
+                        chunk = msg.get("body") or b""
+                        total_read += len(chunk)
+                        if total_read > max_json_bytes:
+                            raise _PayloadTooLarge(max_json_bytes)
+                    return msg
+
+                receive = bounded_receive
+
+            is_https = scope.get("scheme") == "https" or (
+                _is_trusted_proxy(client_host)
+                and self._header_value(raw_headers, b"x-forwarded-proto")
+                .split(",", 1)[0]
+                .strip()
+                .lower()
+                == "https"
+            )
+            response_started = False
+
+            async def send_with_headers(message):
+                nonlocal response_started
+                if message["type"] == "http.response.start":
+                    response_started = True
+                    hdrs = list(message.get("headers") or [])
+                    present = {k.lower() for k, _ in hdrs}
+                    if b"x-content-type-options" not in present:
+                        hdrs.append((b"x-content-type-options", b"nosniff"))
+                    if b"referrer-policy" not in present:
+                        hdrs.append((b"referrer-policy", b"no-referrer"))
+                    if is_https and b"strict-transport-security" not in present:
+                        hdrs.append(
+                            (b"strict-transport-security", b"max-age=31536000")
+                        )
+                    message = {**message, "headers": hdrs}
+                await send(message)
+
+            try:
+                await self._app(scope, receive, send_with_headers)
+            except _PayloadTooLarge as exc:
+                if response_started:
+                    raise
+                resp = _openai_error(413, str(exc))
+                await resp(scope, receive, send_with_headers)
+
+    app.add_middleware(_ScopedCORSMiddleware)
+    app.add_middleware(_SecurityMiddleware)
+
+    @app.exception_handler(HTTPException)
+    async def _http_exc_handler(_request: Request, exc: HTTPException):
+        return _openai_error(exc.status_code, str(exc.detail))
+
+    def _has_valid_api_key(authorization: str | None) -> bool:
+        expected = engine.config.api_key
+        if not expected:
+            return True
+        if not authorization or not authorization.startswith("Bearer "):
+            return False
+        token = authorization[len("Bearer ") :].strip()
+        return hmac.compare_digest(token, expected)
+
+    async def verify_auth(authorization: str | None = Header(default=None)):
+        expected = engine.config.api_key
+        if not expected:
+            return
+        if not authorization or not authorization.startswith("Bearer "):
+            raise HTTPException(status_code=401, detail="Missing Bearer API key")
+        token = authorization[len("Bearer ") :].strip()
+        if not hmac.compare_digest(token, expected):
+            raise HTTPException(status_code=401, detail="Invalid API key")
+
     def _normalize_netloc(netloc: str, scheme: str = "") -> str:
         val = netloc.strip().lower()
         if scheme == "http" and val.endswith(":80"):
@@ -3808,21 +4069,29 @@ def create_app(
             return val[:-4]
         return val
 
-    def _check_origin_and_host(headers, *, request_scheme: str = "") -> str | None:
+    def _check_origin_and_host(
+        headers,
+        *,
+        request_scheme: str = "",
+        client_host: str | None = None,
+    ) -> str | None:
         """Validate Sec-Fetch-Site, Host (loopback DNS rebinding), and Origin. Returns error detail or None."""
         sec_fetch_site = (headers.get("sec-fetch-site") or "").strip().lower()
         if sec_fetch_site in ("cross-site", "same-site"):
             return "Cross-origin browser requests are not allowed for this endpoint."
 
+        trusted = _is_trusted_proxy(client_host)
         raw_host = (headers.get("host") or "").strip().split(",", 1)[0].strip()
         raw_xfh = (
             (headers.get("x-forwarded-host") or "").strip().split(",", 1)[0].strip()
+            if trusted
+            else ""
         )
         bind_host = (getattr(engine.config, "bind_host", "") or "").strip().lower()
         if (
             bind_host in _LOOPBACK_HOSTS
             and raw_host
-            and not raw_xfh
+            and not trusted
             and not _is_loopback_host(raw_host)
         ):
             return "Blocked non-loopback Host header on loopback-bound server (DNS rebinding protection)."
@@ -3841,9 +4110,15 @@ def create_app(
             .split(",", 1)[0]
             .strip()
             .lower()
+            if trusted
+            else ""
         )
-        if xfp in ("http", "https") and parsed_origin.scheme != xfp:
-            return "Origin scheme does not match forwarded request scheme."
+        if xfp in ("http", "https"):
+            if parsed_origin.scheme != xfp:
+                return "Origin scheme does not match forwarded request scheme."
+        elif request_scheme in ("http", "https"):
+            if parsed_origin.scheme != request_scheme:
+                return "Origin scheme does not match request scheme."
         origin_host = _normalize_netloc(parsed_origin.netloc, parsed_origin.scheme)
         allowed_hosts: set[str] = set()
         for raw in (raw_host, raw_xfh):
@@ -3855,12 +4130,27 @@ def create_app(
         return None
 
     async def verify_same_origin(request: Request):
-        err = _check_origin_and_host(request.headers, request_scheme=request.url.scheme)
+        client_host = request.client.host if request.client else None
+        err = _check_origin_and_host(
+            request.headers,
+            request_scheme=request.url.scheme,
+            client_host=client_host,
+        )
         if err:
             raise HTTPException(status_code=403, detail=err)
 
     pdf_extract_sem = asyncio.Semaphore(2)
     audio_stream_ws_sem = asyncio.Semaphore(4)
+    ws_tickets: dict[str, float] = {}
+    ws_tickets_lock = threading.Lock()
+
+    def _require_harness_token(x_rkllm_harness_token: str | None) -> None:
+        token = (x_rkllm_harness_token or "").strip()
+        if not token or not hmac.compare_digest(token, harness_token):
+            raise HTTPException(
+                status_code=401,
+                detail="Missing or invalid WebUI harness token. Reload the page if the server was restarted.",
+            )
 
     async def verify_harness_auth(
         request: Request,
@@ -3873,12 +4163,7 @@ def create_app(
         if engine.config.api_key:
             await verify_auth(authorization=authorization)
             return
-        token = (x_rkllm_harness_token or "").strip()
-        if not token or not hmac.compare_digest(token, harness_token):
-            raise HTTPException(
-                status_code=401,
-                detail="Missing or invalid WebUI harness token. Reload the page if the server was restarted.",
-            )
+        _require_harness_token(x_rkllm_harness_token)
 
     webui_root: Path | None = None
     if engine.config.webui_dir:
@@ -3913,9 +4198,16 @@ def create_app(
     )
 
     def _health_payload() -> dict[str, Any]:
-        cache_summary = engine.prompt_cache_manager.stats_summary()
+        cache_summary = engine.prompt_cache_manager.stats_summary(include_paths=False)
         cache_summary["auto_save"] = engine._inline_auto_prompt_cache_enabled()
-        cache_summary["static_path"] = engine.config.prompt_cache_path
+        cache_summary["static_configured"] = bool(engine.config.prompt_cache_path)
+        batches_summary = (
+            dict(engine.batch_manager.stats_summary())
+            if engine.batch_manager is not None
+            else None
+        )
+        if batches_summary is not None:
+            batches_summary.pop("dir", None)
         meta_backend, meta_formats = writable_image_metadata_formats()
         return {
             "status": "ok",
@@ -3927,11 +4219,7 @@ def create_app(
             "queued": engine.queued,
             "queue": engine.get_queue_snapshot(),
             "async_jobs": True,
-            "batches": (
-                engine.batch_manager.stats_summary()
-                if engine.batch_manager is not None
-                else None
-            ),
+            "batches": batches_summary,
             "image_metadata": {
                 "backend": meta_backend,
                 "writable_formats": meta_formats,
@@ -3981,7 +4269,16 @@ def create_app(
         }
 
     @app.get("/health")
-    async def health():
+    async def health(authorization: str | None = Header(default=None)):
+        if engine.config.api_key and not _has_valid_api_key(authorization):
+            return {
+                "status": "ok",
+                "api_key_required": True,
+                "webui": webui_root is not None,
+                "webui_title": (
+                    (engine.config.webui_title or "").strip() or "RKLLM Chat"
+                ),
+            }
         return _health_payload()
 
     @app.get("/v1/models", dependencies=[Depends(verify_auth)])
@@ -4042,9 +4339,9 @@ def create_app(
             )
         try:
             await engine.switch_model(target)
-        except Exception as exc:
+        except Exception:
             logger.exception("Failed to switch to model '%s'", target)
-            return _openai_error(500, f"Failed to load model '{target}': {exc}")
+            return _openai_error(500, f"Failed to load model '{target}'.")
         return _health_payload()
 
     @app.get("/v1/models/{model_id:path}", dependencies=[Depends(verify_auth)])
@@ -4173,9 +4470,9 @@ def create_app(
             )
         except AudioError as exc:
             return _openai_error(exc.status_code, exc.message)
-        except Exception as exc:
+        except Exception:
             logger.exception("Audio transcription failed")
-            return _openai_error(500, f"Audio transcription failed: {exc}")
+            return _openai_error(500, "Audio transcription failed.")
 
         if response_format == "text":
             return PlainTextResponse(result.text)
@@ -4195,6 +4492,25 @@ def create_app(
             )
         return JSONResponse(result.to_openai_json())
 
+    @app.post(
+        "/v1/audio/stream/ticket",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def create_audio_stream_ticket():
+        now = time.monotonic()
+        with ws_tickets_lock:
+            expired = [k for k, exp in ws_tickets.items() if exp <= now]
+            for k in expired:
+                ws_tickets.pop(k, None)
+            if len(ws_tickets) >= 64:
+                return _openai_error(
+                    429,
+                    "Too many pending audio stream tickets; retry shortly.",
+                )
+            ticket = secrets.token_urlsafe(32)
+            ws_tickets[ticket] = now + 30.0
+        return {"ticket": ticket, "expires_in": 30}
+
     @app.websocket("/v1/audio/stream")
     async def audio_stream_ws(websocket: WebSocket):
         """Near-real-time VAD-gated streaming transcription (asr-parakeet-api.md Section 7).
@@ -4202,22 +4518,46 @@ def create_app(
         Client sends binary 16 kHz mono pcm_s16le frames and optional JSON {"type": "eof"} to flush.
         Server emits JSON {"type": "final", "start": ..., "end": ..., "text": ..., "words": [...]} frames.
         """
-        origin_err = _check_origin_and_host(websocket.headers)
+        ws_scheme = {"ws": "http", "wss": "https"}.get(
+            (websocket.url.scheme or "").lower(), ""
+        )
+        ws_client_host = websocket.client.host if websocket.client else None
+        origin_err = _check_origin_and_host(
+            websocket.headers,
+            request_scheme=ws_scheme,
+            client_host=ws_client_host,
+        )
         if origin_err:
             await websocket.close(code=1008, reason=origin_err[:120])
             return
 
+        if websocket.query_params.get("api_key") is not None:
+            await websocket.close(
+                code=1008,
+                reason="Query parameter api_key is not supported",
+            )
+            return
+
         expected_key = engine.config.api_key
+        ws_authenticated = not bool(expected_key)
         if expected_key:
             auth_hdr = (websocket.headers.get("authorization") or "").strip()
-            token = (
-                auth_hdr[len("Bearer ") :].strip()
-                if auth_hdr.startswith("Bearer ")
-                else (websocket.query_params.get("api_key") or "").strip()
-            )
-            if not token or not hmac.compare_digest(token, expected_key):
-                await websocket.close(code=1008, reason="Unauthorized")
-                return
+            if auth_hdr.startswith("Bearer "):
+                token = auth_hdr[len("Bearer ") :].strip()
+                if not token or not hmac.compare_digest(token, expected_key):
+                    await websocket.close(code=1008, reason="Unauthorized")
+                    return
+                ws_authenticated = True
+            else:
+                ticket = (websocket.query_params.get("ticket") or "").strip()
+                if ticket:
+                    now = time.monotonic()
+                    with ws_tickets_lock:
+                        exp = ws_tickets.pop(ticket, None)
+                    if exp is None or exp <= now:
+                        await websocket.close(code=1008, reason="Unauthorized")
+                        return
+                    ws_authenticated = True
 
         if (
             engine.effective_asr_backend_name != "parakeet"
@@ -4239,6 +4579,44 @@ def create_app(
 
         async with audio_stream_ws_sem:
             await websocket.accept()
+            if expected_key and not ws_authenticated:
+                try:
+                    auth_msg = await asyncio.wait_for(websocket.receive(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    try:
+                        await websocket.send_json(
+                            {"type": "error", "message": "Authentication timeout."}
+                        )
+                    except Exception:
+                        pass
+                    await websocket.close(code=1008, reason="Unauthorized")
+                    return
+                if auth_msg.get("type") == "websocket.disconnect":
+                    return
+                raw_auth_txt = auth_msg.get("text")
+                try:
+                    auth_payload = (
+                        json.loads(raw_auth_txt) if raw_auth_txt else {}
+                    )
+                except Exception:
+                    auth_payload = {}
+                supplied = (
+                    str(auth_payload.get("api_key") or "").strip()
+                    if isinstance(auth_payload, dict)
+                    and auth_payload.get("type") == "auth"
+                    else ""
+                )
+                if not supplied or not hmac.compare_digest(supplied, expected_key):
+                    try:
+                        await websocket.send_json(
+                            {"type": "error", "message": "Unauthorized"}
+                        )
+                    except Exception:
+                        pass
+                    await websocket.close(code=1008, reason="Unauthorized")
+                    return
+                await websocket.send_json({"type": "auth_ok"})
+
             parakeet = engine.parakeet_asr
             try:
                 min_sil = float(
@@ -4254,8 +4632,11 @@ def create_app(
                     min_silence_duration=min_sil,
                     buffer_size_in_seconds=120.0,
                 )
-            except Exception as exc:
-                await websocket.send_json({"type": "error", "message": str(exc)})
+            except Exception:
+                logger.exception("Failed to initialize VAD for /v1/audio/stream")
+                await websocket.send_json(
+                    {"type": "error", "message": "Failed to initialize audio stream."}
+                )
                 await websocket.close(code=1011)
                 return
 
@@ -4346,10 +4727,12 @@ def create_app(
                             break
             except WebSocketDisconnect:
                 pass
-            except Exception as exc:
+            except Exception:
                 logger.exception("WebSocket /v1/audio/stream error")
                 try:
-                    await websocket.send_json({"type": "error", "message": str(exc)})
+                    await websocket.send_json(
+                        {"type": "error", "message": "Internal audio stream error."}
+                    )
                 except Exception:
                     pass
             finally:
@@ -4405,9 +4788,11 @@ def create_app(
     )
     async def list_batches_route():
         mgr = _require_batch_manager()
+        summary = dict(mgr.stats_summary())
+        summary.pop("dir", None)
         return {
             "object": "list",
-            "summary": mgr.stats_summary(),
+            "summary": summary,
             "data": mgr.list_batches(),
         }
 
@@ -4700,10 +5085,9 @@ def create_app(
         mgr = _require_batch_manager()
         try:
             initial = mgr.get_batch(batch_id, include_results=True)
+            sub_q = mgr.subscribe(batch_id)
         except BatchError as exc:
             return _openai_error(exc.status_code, exc.message)
-
-        sub_q = mgr.subscribe(batch_id)
 
         async def event_gen() -> AsyncIterator[str]:
             try:
@@ -4755,26 +5139,33 @@ def create_app(
             return _openai_error(exc.status_code, exc.message)
         return {"status": "deleted", "batch_id": batch_id}
 
-    @app.post("/v1/kv_cache/clear", dependencies=[Depends(verify_auth)])
+    @app.post(
+        "/v1/kv_cache/clear",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
     async def clear_kv_cache(keep_system_prompt: bool = False):
         await engine.clear_kv_cache(keep_system_prompt=keep_system_prompt)
         return {"status": "cleared", "keep_system_prompt": keep_system_prompt}
 
-    @app.get("/v1/prompt_cache", dependencies=[Depends(verify_auth)])
+    @app.get(
+        "/v1/prompt_cache",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
     async def list_prompt_cache(model: str | None = None):
-        summary = engine.prompt_cache_manager.stats_summary()
+        summary = engine.prompt_cache_manager.stats_summary(include_paths=False)
         entries = engine.prompt_cache_manager.list_entries(model_name=model)
         return {
             "object": "list",
             "prefix_cache": engine.config.prefix_cache,
             "checkpoint": engine.config.checkpoint,
             "auto_prompt_cache": engine.config.auto_prompt_cache,
-            "static_prompt_cache_path": engine.config.prompt_cache_path,
+            "static_prompt_cache_configured": bool(engine.config.prompt_cache_path),
             "active_model": engine.active_model_name,
             "active_model_cache_key": engine.active_model_cache_key,
             "summary": summary,
             "data": [
-                e.to_public_dict(engine.prompt_cache_manager.cache_dir) for e in entries
+                e.to_public_dict(engine.prompt_cache_manager.cache_dir)
+                for e in entries
             ],
         }
 
@@ -4808,11 +5199,13 @@ def create_app(
                 prompt_cache_key=req.prompt_cache_key,
                 pinned=req.pinned,
             )
+        except PromptCacheQuotaError as exc:
+            return _openai_error(507, str(exc))
         except ValueError as exc:
             return _openai_error(400, str(exc))
-        except Exception as exc:
+        except Exception:
             logger.exception("Failed to save prompt cache")
-            return _openai_error(500, f"Failed to save prompt cache: {exc}")
+            return _openai_error(500, "Failed to save prompt cache.")
 
         return {
             "status": "saved",
@@ -4983,15 +5376,17 @@ def create_app(
 
     @app.get(
         "/v1/bookmarks",
-        dependencies=[Depends(verify_auth)],
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
     )
     async def list_or_search_bookmarks(
-        q: str = "",
-        limit: int = 100,
+        q: str = Query(default="", max_length=400),
+        limit: int = Query(default=100, ge=1, le=2000),
     ):
         clean_q = (q or "").strip()
         if clean_q:
-            matches = engine.bookmark_store.search(clean_q, limit=limit)
+            matches = await asyncio.to_thread(
+                engine.bookmark_store.search, clean_q, limit=limit
+            )
             return {
                 "bookmarks": [m.to_dict() for m in matches],
                 "total": engine.bookmark_store.count(),
@@ -5005,7 +5400,7 @@ def create_app(
 
     @app.post(
         "/v1/bookmarks",
-        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+        dependencies=[Depends(verify_harness_auth)],
     )
     async def create_or_upsert_bookmark(body: BookmarkCreateRequest):
         try:
@@ -5026,7 +5421,7 @@ def create_app(
 
     @app.put(
         "/v1/bookmarks/{bookmark_id}",
-        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+        dependencies=[Depends(verify_harness_auth)],
     )
     async def update_bookmark(bookmark_id: str, body: BookmarkUpdateRequest):
         try:
@@ -5047,7 +5442,7 @@ def create_app(
 
     @app.delete(
         "/v1/bookmarks/{bookmark_id}",
-        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+        dependencies=[Depends(verify_harness_auth)],
     )
     async def delete_bookmark(bookmark_id: str):
         deleted = engine.bookmark_store.delete(bookmark_id)
@@ -5078,6 +5473,14 @@ def create_app(
     async def tools_pdf_extract(req: PdfExtractRequest):
         if not engine.config.enable_pdf_extract:
             return _openai_error(403, "pdf_extract tool is disabled on this server.")
+        if (
+            (req.backend or "auto").strip().lower() == "builtin"
+            and shutil.which("pdftotext") is not None
+        ):
+            return _openai_error(
+                403,
+                "In-process builtin PDF backend is disabled when sandboxed pdftotext is available.",
+            )
         try:
             async with pdf_extract_sem:
                 result = await asyncio.to_thread(
@@ -5412,10 +5815,20 @@ def create_app(
     ) -> bool:
         if not req.server_auto_tools or not tool_calls:
             return False
+        declared_tools = set(_extract_tool_names(req.tools))
+        if not declared_tools:
+            return False
+        forced_fn: str | None = None
+        if isinstance(req.tool_choice, dict):
+            fn_spec = req.tool_choice.get("function")
+            if isinstance(fn_spec, dict) and isinstance(fn_spec.get("name"), str):
+                forced_fn = fn_spec["name"].strip()
         for tc in tool_calls:
             fn = tc.get("function") or {}
             name = str(fn.get("name") or "").strip()
-            if name not in _SERVER_SIDE_TOOLS:
+            if name not in _SERVER_SIDE_TOOLS or name not in declared_tools:
+                return False
+            if forced_fn and name != forced_fn:
                 return False
             if name == "web_search":
                 if (
@@ -5520,7 +5933,11 @@ def create_app(
                 eff_mode = (
                     "browser"
                     if is_browse
-                    else normalize_web_fetch_backend(engine.config.web_fetch_backend)
+                    else (
+                        "http"
+                        if req.confirm_web_tools
+                        else normalize_web_fetch_backend(engine.config.web_fetch_backend)
+                    )
                 )
                 fetch_kwargs: dict[str, Any] = {"max_chars": max_chars}
                 try:
@@ -5621,15 +6038,14 @@ def create_app(
                                 job.job_id,
                                 target_model,
                             )
-                            err_msg = f"Failed to load model '{target_model}': {exc}"
                             req_log.on_finish(
                                 GenerationStats(error=str(exc)),
                                 error_code=500,
-                                error_message=err_msg,
+                                error_message=f"Failed to load model '{target_model}'.",
                             )
                             engine.job_manager.finish_failed(
                                 job,
-                                message=err_msg,
+                                message=f"Failed to load model '{target_model}'.",
                                 error_type="server_error",
                                 code=500,
                             )
@@ -5875,13 +6291,24 @@ def create_app(
                     assistant_msg["tool_calls"] = list(job.tool_calls)
                 current_messages.append(assistant_msg)
 
-                for tc in list(job.tool_calls):
+                max_calls_per_round = 4
+                for tc_idx, tc in enumerate(list(job.tool_calls)):
+                    if job._cancel_requested:
+                        break
                     fn = tc.get("function") or {}
                     tc_name = str(fn.get("name") or "")
                     tc_id = str(tc.get("id") or "")
-                    ok, output, rendered_with = await _execute_server_tool_call(
-                        tc, req=req, prior_signatures=prior_signatures
-                    )
+                    if tc_idx >= max_calls_per_round:
+                        ok = False
+                        output = (
+                            f"Tool call skipped: maximum {max_calls_per_round} "
+                            "server tool calls per turn."
+                        )
+                        rendered_with = ""
+                    else:
+                        ok, output, rendered_with = await _execute_server_tool_call(
+                            tc, req=req, prior_signatures=prior_signatures
+                        )
                     if not ok:
                         err_pair = (tc_name, output)
                         if last_tool_error == err_pair:
@@ -5942,12 +6369,12 @@ def create_app(
         except asyncio.CancelledError:
             if not job.is_terminal:
                 engine.job_manager.finish_cancelled(job)
-        except Exception as exc:
+        except Exception:
             logger.exception("Unhandled error in async chat job %s", job.job_id)
             if not job.is_terminal:
                 engine.job_manager.finish_failed(
                     job,
-                    message=str(exc) or "Internal error executing async chat job",
+                    message="Internal error executing async chat job.",
                     error_type="server_error",
                     code=500,
                 )
@@ -6007,7 +6434,14 @@ def create_app(
         "/v1/chat/jobs",
         dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
     )
-    async def create_chat_job(req: ChatCompletionRequest):
+    async def create_chat_job(
+        req: ChatCompletionRequest,
+        x_rkllm_harness_token: str | None = Header(
+            default=None, alias="X-RKLLM-Harness-Token"
+        ),
+    ):
+        if req.server_auto_tools and not engine.config.api_key:
+            _require_harness_token(x_rkllm_harness_token)
         return await _submit_chat_job(req)
 
     @app.get(
@@ -6063,7 +6497,10 @@ def create_app(
                 eff_after = 0
 
         # Subscribe BEFORE planning replay so no deltas can slip between snapshot and stream.
-        sub_q = engine.job_manager.subscribe(job)
+        try:
+            sub_q = engine.job_manager.subscribe(job)
+        except JobSubscriberLimitError as exc:
+            return _openai_error(429, str(exc))
         needs_snapshot, replay_events = engine.job_manager.get_replay_plan(
             job, eff_after
         )
@@ -6180,10 +6617,14 @@ def create_app(
         if job.is_terminal:
             return _job_public_payload(job)
         job._cancel_requested = True
-        if engine.cancel_queued_waiter(job.job_id):
+        if job.status == "awaiting_client_tool":
+            engine.job_manager.finish_cancelled(job)
+        elif engine.cancel_queued_waiter(job.job_id):
             engine.job_manager.finish_cancelled(job)
         elif engine.is_slot_holder(job.job_id):
             engine.abort_current()
+        elif job.status == "running_tool" and job._task is not None and not job._task.done():
+            job._task.cancel()
         return _job_public_payload(job)
 
     @app.delete(
@@ -6203,7 +6644,13 @@ def create_app(
         "/v1/chat/jobs/{job_id}/tool_result",
         dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
     )
-    async def submit_chat_job_tool_result(job_id: str, body: ToolResultRequest):
+    async def submit_chat_job_tool_result(
+        job_id: str,
+        body: ToolResultRequest,
+        x_rkllm_harness_token: str | None = Header(
+            default=None, alias="X-RKLLM-Harness-Token"
+        ),
+    ):
         job = engine.job_manager.get(job_id)
         if job is None:
             return _openai_error(404, f"Job '{job_id}' not found")
@@ -6219,6 +6666,8 @@ def create_app(
                 f"Job '{job_id}' has no saved request payload for continuation.",
                 code="missing_request_payload",
             )
+        if job.request_payload.get("server_auto_tools") and not engine.config.api_key:
+            _require_harness_token(x_rkllm_harness_token)
 
         updated_payload = dict(job.request_payload)
         msgs = list(updated_payload.get("messages") or [])
@@ -6303,8 +6752,17 @@ def create_app(
         )
 
     @app.post("/v1/chat/completions", dependencies=[Depends(verify_auth)])
-    async def chat_completions(req: ChatCompletionRequest, request: Request):
+    async def chat_completions(
+        req: ChatCompletionRequest,
+        request: Request,
+        x_rkllm_harness_token: str | None = Header(
+            default=None, alias="X-RKLLM-Harness-Token"
+        ),
+    ):
         if req.background:
+            await verify_same_origin(request)
+            if req.server_auto_tools and not engine.config.api_key:
+                _require_harness_token(x_rkllm_harness_token)
             return await _submit_chat_job(req)
 
         validated = _validate_chat_request(req)
@@ -6384,7 +6842,7 @@ def create_app(
                     )
                     await _cleanup_stream()
                     return _openai_error(
-                        500, f"Failed to load model '{target_model}': {exc}"
+                        500, f"Failed to load model '{target_model}'."
                     )
                 enable_thinking = _resolve_enable_thinking(
                     req, engine.config.enable_thinking
@@ -6810,10 +7268,10 @@ def create_app(
                     req_log.on_finish(
                         GenerationStats(error=str(exc)),
                         error_code=500,
-                        error_message=f"Failed to load model '{target_model}': {exc}",
+                        error_message=f"Failed to load model '{target_model}'.",
                     )
                     return _openai_error(
-                        500, f"Failed to load model '{target_model}': {exc}"
+                        500, f"Failed to load model '{target_model}'."
                     )
                 enable_thinking = _resolve_enable_thinking(
                     req, engine.config.enable_thinking
@@ -7061,7 +7519,7 @@ def create_app(
                     )
                     await _cleanup_cmpl_stream()
                     return _openai_error(
-                        500, f"Failed to load model '{target_model}': {exc}"
+                        500, f"Failed to load model '{target_model}'."
                     )
                 sampling_params = _build_sampling_params(
                     engine.config,
@@ -7395,10 +7853,10 @@ def create_app(
                     req_log.on_finish(
                         GenerationStats(error=str(exc)),
                         error_code=500,
-                        error_message=f"Failed to load model '{target_model}': {exc}",
+                        error_message=f"Failed to load model '{target_model}'.",
                     )
                     return _openai_error(
-                        500, f"Failed to load model '{target_model}': {exc}"
+                        500, f"Failed to load model '{target_model}'."
                     )
                 sampling_params = _build_sampling_params(
                     engine.config,
@@ -7516,13 +7974,14 @@ def create_app(
     if webui_root is not None:
         _index_csp = (
             "default-src 'self'; "
-            "script-src 'self' 'unsafe-inline'; "
+            "script-src 'self'; "
             "style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data:; "
             "connect-src 'self'; "
             "frame-src 'self'; "
             "object-src 'none'; "
             "base-uri 'self'; "
+            "form-action 'self'; "
             "frame-ancestors 'self';"
         )
         _sandbox_csp = (
@@ -7548,6 +8007,10 @@ def create_app(
                 },
             ),
             "elm.js": (
+                "application/javascript; charset=utf-8",
+                {"Cache-Control": "no-cache"},
+            ),
+            "app.js": (
                 "application/javascript; charset=utf-8",
                 {"Cache-Control": "no-cache"},
             ),
@@ -7637,6 +8100,10 @@ def create_app(
         @app.get("/elm.js", include_in_schema=False)
         async def webui_elm_js():
             return _serve_asset("elm.js")
+
+        @app.get("/app.js", include_in_schema=False)
+        async def webui_app_js():
+            return _serve_asset("app.js")
 
         @app.get("/manifest.webmanifest", include_in_schema=False)
         async def webui_manifest():

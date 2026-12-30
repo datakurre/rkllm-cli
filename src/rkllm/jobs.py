@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -20,6 +21,8 @@ DEFAULT_JOBS_TTL_SECONDS = 24 * 60 * 60
 DEFAULT_MAX_QUEUED_JOBS = 16
 DEFAULT_MAX_QUEUED_MULTIMODAL_JOBS = 4
 MAX_BUFFERED_EVENTS_PER_JOB = 4096
+MAX_SUBSCRIBERS_PER_JOB = 16
+_JOB_ID_RE = re.compile(r"^job_[a-f0-9]{12,64}$")
 
 TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
 ACTIVE_JOB_STATUSES = frozenset(
@@ -29,6 +32,26 @@ ACTIVE_JOB_STATUSES = frozenset(
 
 class JobQueueFullError(RuntimeError):
     """Raised when the async job queue has reached its configured limit."""
+
+
+class JobSubscriberLimitError(ValueError):
+    """Raised when a job already has the maximum number of SSE subscribers."""
+
+
+def _ensure_private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def _chmod_private_file(path: Path) -> None:
+    try:
+        if path.exists():
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def default_jobs_dir() -> Path:
@@ -265,7 +288,7 @@ class ChatJobManager:
 
     def _init_db(self) -> None:
         try:
-            self.jobs_dir.mkdir(parents=True, exist_ok=True)
+            _ensure_private_dir(self.jobs_dir)
             db_path = self.jobs_dir / "jobs.db"
             conn = sqlite3.connect(str(db_path), check_same_thread=False)
             conn.row_factory = sqlite3.Row
@@ -318,6 +341,8 @@ class ChatJobManager:
                 """
             )
             conn.commit()
+            for suffix in ("", "-wal", "-shm"):
+                _chmod_private_file(self.jobs_dir / f"jobs.db{suffix}")
             self._db = conn
         except OSError:
             logger.warning(
@@ -495,6 +520,9 @@ class ChatJobManager:
                         "code": "server_restarted",
                     }
                     self._persist_job_locked(job)
+                if job.is_terminal and job.request_payload is not None:
+                    self._scrub_finished_locked(job)
+                    self._persist_job_locked(job)
                 self._jobs[job.job_id] = job
                 if job.client_request_id:
                     self._by_client_req_id[job.client_request_id] = job.job_id
@@ -509,6 +537,12 @@ class ChatJobManager:
                     if not isinstance(raw, dict):
                         continue
                     job = ChatJob.from_disk_dict(raw)
+                    if job is not None and not _JOB_ID_RE.match(job.job_id):
+                        logger.warning(
+                            "Skipping legacy job file %s with invalid job_id", path.name
+                        )
+                        path.unlink(missing_ok=True)
+                        continue
                     if job is None or job.job_id in self._jobs:
                         path.unlink(missing_ok=True)
                         continue
@@ -658,6 +692,11 @@ class ChatJobManager:
     def subscribe(self, job: ChatJob) -> asyncio.Queue[dict[str, Any]]:
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1024)
         with self._lock:
+            if len(job._subscribers) >= MAX_SUBSCRIBERS_PER_JOB:
+                raise JobSubscriberLimitError(
+                    f"Too many concurrent event streams for job '{job.job_id}' "
+                    f"(max {MAX_SUBSCRIBERS_PER_JOB})."
+                )
             job._subscribers.add(q)
         return q
 
@@ -861,6 +900,7 @@ class ChatJobManager:
             job.usage = usage
             job.seq += 1
             job._events.clear()
+            self._scrub_finished_locked(job)
             self._persist_job_locked(job)
             self._prune_locked()
             self._broadcast_locked(
@@ -896,6 +936,7 @@ class ChatJobManager:
             }
             job.seq += 1
             job._events.clear()
+            self._scrub_finished_locked(job)
             self._persist_job_locked(job)
             self._prune_locked()
             self._broadcast_locked(
@@ -925,6 +966,7 @@ class ChatJobManager:
                 job.usage = usage
             job.seq += 1
             job._events.clear()
+            self._scrub_finished_locked(job)
             self._persist_job_locked(job)
             self._prune_locked()
             self._broadcast_locked(
@@ -938,6 +980,20 @@ class ChatJobManager:
                     "elapsed_ms": job.elapsed_ms(),
                 },
             )
+
+    def _scrub_finished_locked(self, job: ChatJob) -> None:
+        """Drop prompt payloads and replay events once a job reaches a terminal state."""
+        job.request_payload = None
+        if self.persist_to_disk and self._db is not None:
+            try:
+                self._db.execute("DELETE FROM job_events WHERE job_id = ?", (job.job_id,))
+                self._db.commit()
+            except sqlite3.Error:
+                logger.warning(
+                    "Failed to delete persisted events for job '%s'",
+                    job.job_id,
+                    exc_info=True,
+                )
 
     def get_replay_plan(
         self, job: ChatJob, after_seq: int

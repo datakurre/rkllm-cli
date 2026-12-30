@@ -194,6 +194,7 @@ class ModelProfile:
     audio_start: str | None = None
     audio_end: str | None = None
     audio_content: str | None = None
+    trust_remote_code: bool = False
 
 
 @dataclass
@@ -204,6 +205,8 @@ class ServeFileConfig:
     host: str | None = None
     port: int | None = None
     api_key: str | None = None
+    trusted_proxies: list[str] = field(default_factory=list)
+    trust_remote_code: bool | None = None
     webui: bool | None = None
     webui_dir: str | None = None
     webui_title: str | None = None
@@ -525,6 +528,9 @@ def _parse_model_profile(
         audio_start=_pick(entry, defaults, "audio_start"),
         audio_end=_pick(entry, defaults, "audio_end"),
         audio_content=_pick(entry, defaults, "audio_content"),
+        trust_remote_code=bool(
+            _pick(entry, defaults, "trust_remote_code", fallback=False)
+        ),
     )
 
 
@@ -722,6 +728,26 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
         else None
     )
 
+    raw_trusted_proxies = server_sec.get("trusted_proxies")
+    eff_trusted_proxies: list[str] = []
+    if isinstance(raw_trusted_proxies, list):
+        eff_trusted_proxies = [
+            str(p).strip() for p in raw_trusted_proxies if str(p).strip()
+        ]
+    elif isinstance(raw_trusted_proxies, str) and raw_trusted_proxies.strip():
+        eff_trusted_proxies = [
+            p.strip() for p in raw_trusted_proxies.split(",") if p.strip()
+        ]
+
+    raw_trust_remote = (
+        server_sec.get("trust_remote_code")
+        if "trust_remote_code" in server_sec
+        else defaults_sec.get("trust_remote_code")
+    )
+    eff_trust_remote_code = (
+        bool(raw_trust_remote) if raw_trust_remote is not None else None
+    )
+
     return ServeFileConfig(
         config_path=cfg_path,
         models=models,
@@ -729,6 +755,8 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
         host=str(server_sec["host"]) if "host" in server_sec else None,
         port=int(server_sec["port"]) if "port" in server_sec else None,
         api_key=str(server_sec["api_key"]) if server_sec.get("api_key") else None,
+        trusted_proxies=eff_trusted_proxies,
+        trust_remote_code=eff_trust_remote_code,
         webui=bool(server_sec["webui"]) if "webui" in server_sec else None,
         webui_dir=_resolve_path_value(server_sec.get("webui_dir"), base_dir),
         webui_title=(

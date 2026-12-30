@@ -139,6 +139,12 @@ port onShortcutCompressed : (Encode.Value -> msg) -> Sub msg
 port onBookmarkExtracted : (Encode.Value -> msg) -> Sub msg
 
 
+port onHarnessToken : (String -> msg) -> Sub msg
+
+
+port onExternalStateSync : (Encode.Value -> msg) -> Sub msg
+
+
 
 -- MAIN
 
@@ -166,6 +172,8 @@ type alias Flags =
     { savedState : Maybe PersistedState
     , nowMs : Int
     , browserLanguages : List String
+    , harnessToken : String
+    , sessionApiKey : String
     }
 
 
@@ -251,6 +259,7 @@ type alias Settings =
     , temperature : String
     , maxTokens : String
     , apiKey : String
+    , rememberApiKey : Bool
     , enableWebFetch : Bool
     , enableJsSandbox : Bool
     , enablePySandbox : Bool
@@ -669,6 +678,7 @@ type alias Model =
     , bookmarksLoading : Bool
     , bookmarkSearchQuery : String
     , bookmarkModal : Maybe BookmarkModalState
+    , harnessToken : String
     }
 
 
@@ -679,10 +689,11 @@ defaultSettings =
     , temperature = ""
     , maxTokens = ""
     , apiKey = ""
+    , rememberApiKey = False
     , enableWebFetch = True
     , enableJsSandbox = False
     , enablePySandbox = True
-    , confirmWebFetch = False
+    , confirmWebFetch = True
     , autoTrimContext = True
     , theme = "auto"
     , language = "auto"
@@ -764,7 +775,20 @@ init rawFlags =
     let
         flags =
             Decode.decodeValue flagsDecoder rawFlags
-                |> Result.withDefault { savedState = Nothing, nowMs = 1, browserLanguages = [ "en" ] }
+                |> Result.withDefault
+                    { savedState = Nothing
+                    , nowMs = 1
+                    , browserLanguages = [ "en" ]
+                    , harnessToken = ""
+                    , sessionApiKey = ""
+                    }
+
+        overlaySessionKey s =
+            if String.isEmpty (String.trim s.apiKey) && not (String.isEmpty (String.trim flags.sessionApiKey)) then
+                { s | apiKey = flags.sessionApiKey }
+
+            else
+                s
 
         initState =
             case flags.savedState of
@@ -774,7 +798,7 @@ init rawFlags =
                             first =
                                 newConversation ("chat-" ++ String.fromInt flags.nowMs)
                         in
-                        { conversations = [ first ], activeId = first.id, openTabIds = [ first.id ], settings = saved.settings, shortcuts = saved.shortcuts }
+                        { conversations = [ first ], activeId = first.id, openTabIds = [ first.id ], settings = overlaySessionKey saved.settings, shortcuts = saved.shortcuts }
 
                     else
                         let
@@ -805,14 +829,14 @@ init rawFlags =
                                 else
                                     validOpenTabs ++ [ validActive ]
                         in
-                        { conversations = saved.conversations, activeId = validActive, openTabIds = finalOpenTabs, settings = saved.settings, shortcuts = saved.shortcuts }
+                        { conversations = saved.conversations, activeId = validActive, openTabIds = finalOpenTabs, settings = overlaySessionKey saved.settings, shortcuts = saved.shortcuts }
 
                 Nothing ->
                     let
                         first =
                             newConversation ("chat-" ++ String.fromInt flags.nowMs)
                     in
-                    { conversations = [ first ], activeId = first.id, openTabIds = [ first.id ], settings = defaultSettings, shortcuts = Nothing }
+                    { conversations = [ first ], activeId = first.id, openTabIds = [ first.id ], settings = overlaySessionKey defaultSettings, shortcuts = Nothing }
 
         maxMsgId =
             max
@@ -882,12 +906,13 @@ init rawFlags =
             , bookmarksLoading = False
             , bookmarkSearchQuery = ""
             , bookmarkModal = Nothing
+            , harnessToken = flags.harnessToken
             }
 
         reattachCmds =
             attachPendingJobsCmd model ++ attachActiveConversationBatchesCmd model
     in
-    ( model, Cmd.batch (fetchHealth :: reattachCmds) )
+    ( model, Cmd.batch (fetchHealth (effectiveApiKey model) :: reattachCmds) )
 
 
 
@@ -1005,6 +1030,9 @@ type Msg
     | UpdateTemperature String
     | UpdateMaxTokens String
     | UpdateApiKey String
+    | ToggleRememberApiKey
+    | HarnessTokenUpdated String
+    | ExternalStateSynced Encode.Value
     | UpdateTheme String
     | UpdateLanguage String
     | UpdatePromptLanguage String
@@ -1160,13 +1188,13 @@ update msg model =
                     ( model, Cmd.none )
 
         BrowserReconnected ->
-            ( model, Cmd.batch (fetchHealth :: attachPendingJobsCmd model ++ attachActiveConversationBatchesCmd model) )
+            ( model, Cmd.batch (fetchHealth (effectiveApiKey model) :: attachPendingJobsCmd model ++ attachActiveConversationBatchesCmd model) )
 
         RefreshHealth ->
-            ( model, Cmd.batch (fetchHealth :: attachPendingJobsCmd model ++ attachActiveConversationBatchesCmd model) )
+            ( model, Cmd.batch (fetchHealth (effectiveApiKey model) :: attachPendingJobsCmd model ++ attachActiveConversationBatchesCmd model) )
 
         ToggleQueuePanel ->
-            ( { model | queuePanelOpen = not model.queuePanelOpen }, fetchHealth )
+            ( { model | queuePanelOpen = not model.queuePanelOpen }, fetchHealth (effectiveApiKey model) )
 
         CloseQueuePanel ->
             ( { model | queuePanelOpen = False }, Cmd.none )
@@ -1218,7 +1246,7 @@ update msg model =
                 , errorBanner = Just t.failedSwitchModel
                 , statusNotice = Nothing
               }
-            , fetchHealth
+            , fetchHealth (effectiveApiKey model)
             )
 
         UpdateDraft val ->
@@ -1549,6 +1577,7 @@ update msg model =
                                 if modal.bookmarkEnabled && not (String.isEmpty bmUrl) then
                                     postBookmarkCmd
                                         (effectiveApiKey updated)
+                                        updated.harnessToken
                                         False
                                         { url = bmUrl
                                         , title =
@@ -1886,10 +1915,10 @@ update msg model =
                             cmd =
                                 case modal.mode of
                                     BookmarkEditMode bmId ->
-                                        putBookmarkCmd (effectiveApiKey model) bmId payload
+                                        putBookmarkCmd (effectiveApiKey model) model.harnessToken bmId payload
 
                                     _ ->
-                                        postBookmarkCmd (effectiveApiKey model) True payload
+                                        postBookmarkCmd (effectiveApiKey model) model.harnessToken True payload
                         in
                         ( updateBookmarkModal (\m -> { m | saving = True, error = Nothing }) model
                         , cmd
@@ -1915,7 +1944,7 @@ update msg model =
                 , bookmarkModal = nextModal
                 , statusNotice = Just (t.bookmarkSavedNotice saved.title)
               }
-            , fetchHealth
+            , fetchHealth (effectiveApiKey model)
             )
 
         GotSavedBookmark closeModal (Err _) ->
@@ -1929,11 +1958,11 @@ update msg model =
 
         DeleteBookmark bm ->
             ( { model | bookmarks = List.filter (\b -> b.id /= bm.id) model.bookmarks }
-            , deleteBookmarkCmd (effectiveApiKey model) bm.id bm.title
+            , deleteBookmarkCmd (effectiveApiKey model) model.harnessToken bm.id bm.title
             )
 
         GotDeletedBookmark bmTitle (Ok ()) ->
-            ( { model | statusNotice = Just (t.bookmarkDeletedNotice bmTitle) }, fetchHealth )
+            ( { model | statusNotice = Just (t.bookmarkDeletedNotice bmTitle) }, fetchHealth (effectiveApiKey model) )
 
         GotDeletedBookmark _ (Err _) ->
             ( model, fetchBookmarksCmd (effectiveApiKey model) )
@@ -2297,7 +2326,7 @@ update msg model =
                                     updated
                         in
                         maybeRunNextQueued finalModel
-                            (Cmd.batch [ persist finalModel, fetchHealth, scrollBottom False ])
+                            (Cmd.batch [ persist finalModel, fetchHealth (effectiveApiKey finalModel), scrollBottom False ])
 
                 Ok (StreamAborted elapsedMs) ->
                     let
@@ -2340,11 +2369,11 @@ update msg model =
                             ( nextModel, nextCmd ) =
                                 popAndSendNextQueued updated
                         in
-                        ( nextModel, Cmd.batch [ persist nextModel, fetchHealth, nextCmd ] )
+                        ( nextModel, Cmd.batch [ persist nextModel, fetchHealth (effectiveApiKey nextModel), nextCmd ] )
 
                     else
                         ( updated
-                        , Cmd.batch [ persist updated, fetchHealth ]
+                        , Cmd.batch [ persist updated, fetchHealth (effectiveApiKey updated) ]
                         )
 
                 Ok (StreamError errCode errMsg) ->
@@ -2361,7 +2390,7 @@ update msg model =
                                 , errorBanner = Just localizedErr
                             }
                     in
-                    ( updated, Cmd.batch [ persist updated, fetchHealth ] )
+                    ( updated, Cmd.batch [ persist updated, fetchHealth (effectiveApiKey updated) ] )
 
                 Err _ ->
                     ( model, Cmd.none )
@@ -2480,7 +2509,7 @@ update msg model =
                                     }
                             in
                             maybeRunNextQueued stoppedModel
-                                (Cmd.batch [ persist stoppedModel, fetchHealth, scrollBottom False ])
+                                (Cmd.batch [ persist stoppedModel, fetchHealth (effectiveApiKey stoppedModel), scrollBottom False ])
 
                         else
                             continueAfterToolResult withResult
@@ -3490,7 +3519,66 @@ update msg model =
             updateSettings (\s -> { s | maxTokens = val }) model
 
         UpdateApiKey val ->
-            updateSettings (\s -> { s | apiKey = val }) model
+            let
+                ( updated, saveCmd ) =
+                    updateSettings (\s -> { s | apiKey = val }) model
+            in
+            ( updated, Cmd.batch [ saveCmd, fetchHealth (String.trim val) ] )
+
+        ToggleRememberApiKey ->
+            updateSettings (\s -> { s | rememberApiKey = not s.rememberApiKey }) model
+
+        HarnessTokenUpdated tok ->
+            ( { model | harnessToken = tok }, Cmd.none )
+
+        ExternalStateSynced rawVal ->
+            if model.streaming || model.runningTool /= Nothing then
+                ( model, Cmd.none )
+
+            else
+                case Decode.decodeValue persistedStateDecoder rawVal of
+                    Ok synced ->
+                        let
+                            validIds =
+                                List.map .id synced.conversations
+
+                            safeActive =
+                                if List.member model.activeId validIds then
+                                    model.activeId
+
+                                else if List.member synced.activeId validIds then
+                                    synced.activeId
+
+                                else
+                                    validIds |> List.head |> Maybe.withDefault model.activeId
+
+                            mergedSettings =
+                                let
+                                    s =
+                                        synced.settings
+                                in
+                                if String.isEmpty (String.trim s.apiKey) then
+                                    { s | apiKey = model.settings.apiKey }
+
+                                else
+                                    s
+                        in
+                        ( { model
+                            | conversations =
+                                if List.isEmpty synced.conversations then
+                                    model.conversations
+
+                                else
+                                    synced.conversations
+                            , activeId = safeActive
+                            , openTabIds = synced.openTabIds
+                            , settings = mergedSettings
+                          }
+                        , Cmd.none
+                        )
+
+                    Err _ ->
+                        ( model, Cmd.none )
 
         UpdateTheme val ->
             updateSettings (\s -> { s | theme = val }) model
@@ -3542,7 +3630,7 @@ update msg model =
             )
 
         GotClearKvCache (Ok ()) ->
-            ( { model | statusNotice = Just t.kvCacheCleared }, fetchHealth )
+            ( { model | statusNotice = Just t.kvCacheCleared }, fetchHealth (effectiveApiKey model) )
 
         GotClearKvCache (Err _) ->
             ( { model | errorBanner = Just t.failedClearKvCache }, Cmd.none )
@@ -4954,7 +5042,7 @@ finishAsyncConversationTurn convId msgId stats model =
                         { updated | statusNotice = Nothing }
             in
             maybeRunNextQueued finalModel
-                (Cmd.batch [ persist finalModel, fetchHealth, scrollBottom False ])
+                (Cmd.batch [ persist finalModel, fetchHealth (effectiveApiKey finalModel), scrollBottom False ])
 
     else
         let
@@ -4982,7 +5070,7 @@ finishAsyncConversationTurn convId msgId stats model =
                 { updated | statusNotice = Just noticeText }
         in
         ( finalModel
-        , Cmd.batch [ persist finalModel, fetchHealth ]
+        , Cmd.batch [ persist finalModel, fetchHealth (effectiveApiKey finalModel) ]
         )
 
 
@@ -5009,7 +5097,7 @@ handleJobEvent rawVal model =
                 updated =
                     setConvPendingJob ev.convId (Just nextPending) model
             in
-            ( updated, Cmd.batch [ persist updated, fetchHealth ] )
+            ( updated, Cmd.batch [ persist updated, fetchHealth (effectiveApiKey updated) ] )
 
         Ok (JobSnapshot ev) ->
             let
@@ -5055,7 +5143,7 @@ handleJobEvent rawVal model =
                                     }
                                )
                 in
-                ( updated, Cmd.batch [ persist updated, fetchHealth ] )
+                ( updated, Cmd.batch [ persist updated, fetchHealth (effectiveApiKey updated) ] )
 
             else if ev.status == "cancelled" then
                 let
@@ -5071,7 +5159,7 @@ handleJobEvent rawVal model =
                                     }
                                )
                 in
-                ( updated, Cmd.batch [ persist updated, fetchHealth ] )
+                ( updated, Cmd.batch [ persist updated, fetchHealth (effectiveApiKey updated) ] )
 
             else
                 let
@@ -5214,10 +5302,10 @@ handleJobEvent rawVal model =
                     ( nextModel, nextCmd ) =
                         popAndSendNextQueued updated
                 in
-                ( nextModel, Cmd.batch [ persist nextModel, fetchHealth, nextCmd ] )
+                ( nextModel, Cmd.batch [ persist nextModel, fetchHealth (effectiveApiKey nextModel), nextCmd ] )
 
             else
-                ( updated, Cmd.batch [ persist updated, fetchHealth ] )
+                ( updated, Cmd.batch [ persist updated, fetchHealth (effectiveApiKey updated) ] )
 
         Ok (JobError ev) ->
             let
@@ -5236,7 +5324,7 @@ handleJobEvent rawVal model =
                                 }
                            )
             in
-            ( updated, Cmd.batch [ persist updated, fetchHealth ] )
+            ( updated, Cmd.batch [ persist updated, fetchHealth (effectiveApiKey updated) ] )
 
         Ok (JobDisconnected ev) ->
             let
@@ -5258,7 +5346,7 @@ handleJobEvent rawVal model =
                                 }
                            )
             in
-            ( updated, Cmd.batch [ persist updated, fetchHealth ] )
+            ( updated, Cmd.batch [ persist updated, fetchHealth (effectiveApiKey updated) ] )
 
         Err _ ->
             ( model, Cmd.none )
@@ -5434,7 +5522,7 @@ processNextToolCall model =
                                 }
                         in
                         maybeRunNextQueued stoppedModel
-                            (Cmd.batch [ persist stoppedModel, fetchHealth, scrollBottom False ])
+                            (Cmd.batch [ persist stoppedModel, fetchHealth (effectiveApiKey stoppedModel), scrollBottom False ])
 
                     else
                         continueAfterToolResult withResult
@@ -5521,10 +5609,19 @@ processNextToolCall model =
                         else
                             []
 
+                    latestUserPromptText =
+                        (activeConversation model).messages
+                            |> List.reverse
+                            |> List.filter (\m -> m.role == UserRole)
+                            |> List.head
+                            |> Maybe.map .content
+                            |> Maybe.withDefault model.lastUserPrompt
+
                     userExplicitlyTypedUrl =
-                        List.isEmpty actionSummaries
+                        not isBrowse
+                            && List.isEmpty actionSummaries
                             && not (String.isEmpty targetUrl)
-                            && promptContainsExactUrl targetUrl model.lastUserPrompt
+                            && promptContainsExactUrl targetUrl latestUserPromptText
                 in
                 if model.settings.confirmWebFetch && not userExplicitlyTypedUrl then
                     let
@@ -5747,6 +5844,23 @@ extractQueryArg rawArgs =
 extractActionsSummary : String -> List String
 extractActionsSummary rawArgs =
     let
+        scalarStringDecoder : Decoder String
+        scalarStringDecoder =
+            Decode.oneOf
+                [ Decode.string
+                , Decode.int |> Decode.map String.fromInt
+                , Decode.float |> Decode.map String.fromFloat
+                , Decode.bool
+                    |> Decode.map
+                        (\b ->
+                            if b then
+                                "true"
+
+                            else
+                                "false"
+                        )
+                ]
+
         actionLineDecoder : Decoder String
         actionLineDecoder =
             Decode.map5
@@ -5754,6 +5868,13 @@ extractActionsSummary rawArgs =
                     let
                         t =
                             String.toLower (String.trim atype)
+
+                        effectiveKey =
+                            if String.isEmpty (String.trim key) then
+                                val
+
+                            else
+                                key
                     in
                     case t of
                         "fill" ->
@@ -5767,10 +5888,10 @@ extractActionsSummary rawArgs =
 
                         "press" ->
                             if String.isEmpty target then
-                                "press " ++ key
+                                "press " ++ effectiveKey
 
                             else
-                                "press " ++ key ++ " on \"" ++ target ++ "\""
+                                "press " ++ effectiveKey ++ " on \"" ++ target ++ "\""
 
                         "wait" ->
                             "wait " ++ String.fromInt ms ++ "ms"
@@ -5780,8 +5901,8 @@ extractActionsSummary rawArgs =
                 )
                 (optionalField "type" Decode.string "")
                 (optionalField "target" Decode.string "")
-                (optionalField "value" Decode.string "")
-                (optionalField "key" Decode.string "")
+                (optionalField "value" scalarStringDecoder "")
+                (optionalField "key" scalarStringDecoder "")
                 (optionalField "ms" Decode.int 1000)
     in
     Decode.decodeString (Decode.field "actions" (Decode.list actionLineDecoder)) rawArgs
@@ -5800,9 +5921,67 @@ isSafeDataImageUrl url =
         || String.startsWith "data:image/webp;base64," url
 
 
+safeDataFileMimePrefixes : List String
+safeDataFileMimePrefixes =
+    [ "data:image/png;base64,"
+    , "data:image/jpeg;base64,"
+    , "data:image/webp;base64,"
+    , "data:image/gif;base64,"
+    , "data:text/csv;base64,"
+    , "data:text/tab-separated-values;base64,"
+    , "data:text/plain;base64,"
+    , "data:application/json;base64,"
+    , "data:application/pdf;base64,"
+    , "data:application/vnd.openxmlformats-officedocument."
+    , "data:application/vnd.oasis.opendocument."
+    , "data:application/zip;base64,"
+    , "data:application/octet-stream;base64,"
+    ]
+
+
+safeDownloadExtensions : List String
+safeDownloadExtensions =
+    [ ".png", ".jpg", ".jpeg", ".webp", ".gif", ".csv", ".tsv", ".txt", ".json", ".pdf", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".zip" ]
+
+
+sanitizeDownloadFilename : String -> String
+sanitizeDownloadFilename rawName =
+    let
+        isBidiOrControl c =
+            let
+                code =
+                    Char.toCode c
+            in
+            code < 32
+                || code == 127
+                || (code >= 0x202A && code <= 0x202E)
+                || (code >= 0x2066 && code <= 0x2069)
+                || code == 0x200E
+                || code == 0x200F
+
+        cleaned =
+            rawName
+                |> String.trim
+                |> String.filter (\c -> not (isBidiOrControl c) && c /= '/' && c /= '\\')
+
+        lower =
+            String.toLower cleaned
+    in
+    if List.any (\ext -> String.endsWith ext lower) safeDownloadExtensions then
+        cleaned
+
+    else
+        ""
+
+
 isSafeDataFileUrl : String -> Bool
 isSafeDataFileUrl url =
-    String.startsWith "data:" url && String.contains ";base64," url
+    let
+        lower =
+            String.toLower (String.trim url)
+    in
+    String.contains ";base64," lower
+        && List.any (\prefix -> String.startsWith prefix lower) safeDataFileMimePrefixes
 
 
 promptContainsExactUrl : String -> String -> Bool
@@ -6243,11 +6422,16 @@ buildEnabledTools model =
 -- HTTP & PERSISTENCE
 
 
-fetchHealth : Cmd Msg
-fetchHealth =
-    Http.get
-        { url = "/health"
+fetchHealth : String -> Cmd Msg
+fetchHealth apiKey =
+    Http.request
+        { method = "GET"
+        , headers = authHttpHeaders apiKey
+        , url = "/health"
+        , body = Http.emptyBody
         , expect = Http.expectJson GotHealth healthDecoder
+        , timeout = Just 15000
+        , tracker = Nothing
         }
 
 
@@ -6258,6 +6442,21 @@ authHttpHeaders apiKey =
 
     else
         [ Http.header "Authorization" ("Bearer " ++ String.trim apiKey) ]
+
+
+harnessHttpHeaders : String -> String -> List Http.Header
+harnessHttpHeaders harnessToken apiKey =
+    let
+        tok =
+            String.trim harnessToken
+    in
+    authHttpHeaders apiKey
+        ++ (if String.isEmpty tok then
+                []
+
+            else
+                [ Http.header "X-RKLLM-Harness-Token" tok ]
+           )
 
 
 fetchBookmarksCmd : String -> Cmd Msg
@@ -6273,11 +6472,11 @@ fetchBookmarksCmd apiKey =
         }
 
 
-postBookmarkCmd : String -> Bool -> { url : String, title : String, description : String, tags : List String } -> Cmd Msg
-postBookmarkCmd apiKey closeModal payload =
+postBookmarkCmd : String -> String -> Bool -> { url : String, title : String, description : String, tags : List String } -> Cmd Msg
+postBookmarkCmd apiKey harnessToken closeModal payload =
     Http.request
         { method = "POST"
-        , headers = authHttpHeaders apiKey
+        , headers = harnessHttpHeaders harnessToken apiKey
         , url = "/v1/bookmarks"
         , body =
             Http.jsonBody
@@ -6294,11 +6493,11 @@ postBookmarkCmd apiKey closeModal payload =
         }
 
 
-putBookmarkCmd : String -> String -> { url : String, title : String, description : String, tags : List String } -> Cmd Msg
-putBookmarkCmd apiKey bookmarkId payload =
+putBookmarkCmd : String -> String -> String -> { url : String, title : String, description : String, tags : List String } -> Cmd Msg
+putBookmarkCmd apiKey harnessToken bookmarkId payload =
     Http.request
         { method = "PUT"
-        , headers = authHttpHeaders apiKey
+        , headers = harnessHttpHeaders harnessToken apiKey
         , url = "/v1/bookmarks/" ++ bookmarkId
         , body =
             Http.jsonBody
@@ -6315,11 +6514,11 @@ putBookmarkCmd apiKey bookmarkId payload =
         }
 
 
-deleteBookmarkCmd : String -> String -> String -> Cmd Msg
-deleteBookmarkCmd apiKey bookmarkId bmTitle =
+deleteBookmarkCmd : String -> String -> String -> String -> Cmd Msg
+deleteBookmarkCmd apiKey harnessToken bookmarkId bmTitle =
     Http.request
         { method = "DELETE"
-        , headers = authHttpHeaders apiKey
+        , headers = harnessHttpHeaders harnessToken apiKey
         , url = "/v1/bookmarks/" ++ bookmarkId
         , body = Http.emptyBody
         , expect = Http.expectWhatever (GotDeletedBookmark bmTitle)
@@ -6418,6 +6617,8 @@ subscriptions _ =
         , onAudioEvent AudioEventReceived
         , onShortcutCompressed ShortcutCompressedReceived
         , onBookmarkExtracted BookmarkExtractedReceived
+        , onHarnessToken HarnessTokenUpdated
+        , onExternalStateSync ExternalStateSynced
         ]
 
 
@@ -7243,6 +7444,19 @@ viewDrawerSettings model caps =
                                 , Events.onInput UpdateApiKey
                                 ]
                                 []
+                            , div [ Attr.class "field-header" ]
+                                [ label [ Attr.class "toggle" ]
+                                    [ input
+                                        [ Attr.type_ "checkbox"
+                                        , Attr.checked model.settings.rememberApiKey
+                                        , Events.onCheck (\_ -> ToggleRememberApiKey)
+                                        ]
+                                        []
+                                    , span [] [ text t.rememberApiKey ]
+                                    ]
+                                , viewSettingHelpButton model "rememberApiKey" t.rememberApiKey
+                                ]
+                            , viewSettingHelpBox model "rememberApiKey" t.helpRememberApiKey
                             ]
 
                       else
@@ -7335,13 +7549,17 @@ viewBookmarksSettingsGroup model =
                                         [ Icons.trash 12 ]
                                     ]
                                 ]
-                            , a
-                                [ Attr.class "bookmark-card-url"
-                                , Attr.href bm.url
-                                , Attr.target "_blank"
-                                , Attr.rel "noopener noreferrer"
-                                ]
-                                [ text bm.url ]
+                            , if isSafeMarkdownLinkUrl bm.url then
+                                a
+                                    [ Attr.class "bookmark-card-url"
+                                    , Attr.href bm.url
+                                    , Attr.target "_blank"
+                                    , Attr.rel "noopener noreferrer"
+                                    ]
+                                    [ text bm.url ]
+
+                              else
+                                span [ Attr.class "bookmark-card-url" ] [ text bm.url ]
                             , if String.isEmpty bm.description then
                                 text ""
 
@@ -8202,6 +8420,55 @@ viewApprovalCard model t pending =
         isBrowse =
             pending.call.name == "web_browse"
 
+        extractUrlHost : String -> String
+        extractUrlHost raw =
+            let
+                trimmed =
+                    String.trim raw
+
+                afterScheme =
+                    case String.indexes "://" trimmed of
+                        idx :: _ ->
+                            String.dropLeft (idx + 3) trimmed
+
+                        [] ->
+                            trimmed
+
+                authority =
+                    afterScheme
+                        |> String.split "/"
+                        |> List.head
+                        |> Maybe.withDefault ""
+                        |> String.split "?"
+                        |> List.head
+                        |> Maybe.withDefault ""
+                        |> String.split "#"
+                        |> List.head
+                        |> Maybe.withDefault ""
+
+                hostPort =
+                    authority
+                        |> String.split "@"
+                        |> List.reverse
+                        |> List.head
+                        |> Maybe.withDefault ""
+            in
+            if String.startsWith "[" hostPort then
+                hostPort
+
+            else
+                hostPort
+                    |> String.split ":"
+                    |> List.head
+                    |> Maybe.withDefault ""
+
+        targetHost =
+            extractUrlHost pending.url
+
+        hasIdnOrPunycode =
+            String.contains "xn--" (String.toLower targetHost)
+                || String.any (\c -> Char.toCode c > 127) targetHost
+
         ( baseUrl, queryPart ) =
             case String.split "?" pending.url of
                 base :: q :: rest ->
@@ -8248,7 +8515,19 @@ viewApprovalCard model t pending =
 
           else
             div [ Attr.class "approval-url" ]
-                [ span [] [ text baseUrl ]
+                [ if String.isEmpty targetHost then
+                    text ""
+
+                  else
+                    div [ Attr.class "approval-host" ]
+                        [ text (t.approvalHostLabel ++ " " ++ targetHost)
+                        , if hasIdnOrPunycode then
+                            span [ Attr.class "approval-idn-warn" ] [ text (" — " ++ t.approvalIdnWarning) ]
+
+                          else
+                            text ""
+                        ]
+                , span [] [ text baseUrl ]
                 , if String.isEmpty queryPart then
                     text ""
 
@@ -8711,7 +8990,19 @@ viewMessage lang copiedBlockId isActiveStream canSaveAsShortcut canBookmarkServi
                             )
                     , let
                         safeOutFiles =
-                            List.filter (\f -> isSafeDataFileUrl f.dataUrl && not (String.isEmpty f.name)) message.generatedFiles
+                            message.generatedFiles
+                                |> List.filterMap
+                                    (\f ->
+                                        let
+                                            safeName =
+                                                sanitizeDownloadFilename f.name
+                                        in
+                                        if isSafeDataFileUrl f.dataUrl && not (String.isEmpty safeName) then
+                                            Just { f | name = safeName }
+
+                                        else
+                                            Nothing
+                                    )
                       in
                       if List.isEmpty safeOutFiles then
                         text ""
@@ -10579,12 +10870,20 @@ renderInline str =
 isSafeMarkdownLinkUrl : String -> Bool
 isSafeMarkdownLinkUrl url =
     let
+        trimmed =
+            String.trim url
+
         lower =
-            String.toLower (String.trim url)
+            String.toLower trimmed
+
+        hasControlOrSpace =
+            String.any (\c -> Char.toCode c <= 32 || Char.toCode c == 127) trimmed
     in
-    String.startsWith "https://" lower
-        || String.startsWith "http://" lower
-        || String.startsWith "mailto:" lower
+    not hasControlOrSpace
+        && (String.startsWith "https://" lower
+                || String.startsWith "http://" lower
+                || String.startsWith "mailto:" lower
+           )
 
 
 renderLinks : String -> List (Html Msg)
@@ -10704,10 +11003,12 @@ renderItalic str =
 
 flagsDecoder : Decoder Flags
 flagsDecoder =
-    Decode.map3 Flags
+    Decode.map5 Flags
         (Decode.field "savedState" (Decode.nullable persistedStateDecoder))
         (Decode.field "nowMs" Decode.int)
         (optionalField "browserLanguages" (Decode.list Decode.string) [ "en" ])
+        (optionalField "harnessToken" Decode.string "")
+        (optionalField "sessionApiKey" Decode.string "")
 
 
 persistedStateDecoder : Decoder PersistedState
@@ -10733,6 +11034,7 @@ settingsDecoder =
         |> andMap (optionalField "temperature" Decode.string defaultSettings.temperature)
         |> andMap (optionalField "maxTokens" Decode.string defaultSettings.maxTokens)
         |> andMap (optionalField "apiKey" Decode.string defaultSettings.apiKey)
+        |> andMap (optionalField "rememberApiKey" Decode.bool defaultSettings.rememberApiKey)
         |> andMap (optionalField "enableWebFetch" Decode.bool defaultSettings.enableWebFetch)
         |> andMap (optionalField "enableJsSandbox" Decode.bool defaultSettings.enableJsSandbox)
         |> andMap (optionalField "enablePySandbox" Decode.bool defaultSettings.enablePySandbox)
@@ -10939,19 +11241,19 @@ healthDecoder : Decoder HealthInfo
 healthDecoder =
     Decode.succeed HealthInfo
         |> andMap (Decode.field "status" Decode.string)
-        |> andMap (Decode.field "model" Decode.string)
+        |> andMap (optionalField "model" Decode.string "")
         |> andMap (optionalField "models" (Decode.list Decode.string) [])
         |> andMap (optionalField "models_info" (Decode.list modelCapabilityDecoder) [])
         |> andMap (optionalField "switching_to" (Decode.nullable Decode.string) Nothing)
-        |> andMap (Decode.field "busy" Decode.bool)
-        |> andMap (Decode.field "queued" Decode.int)
+        |> andMap (optionalField "busy" Decode.bool False)
+        |> andMap (optionalField "queued" Decode.int 0)
         |> andMap (optionalField "queue" queueInfoDecoder emptyQueueInfo)
         |> andMap (optionalField "async_jobs" Decode.bool False)
         |> andMap (optionalField "batches" (Decode.nullable batchesHealthDecoder) Nothing)
         |> andMap (optionalField "image_metadata" imageMetadataCapsDecoder defaultImageMetadataCaps)
-        |> andMap (Decode.field "max_context_len" Decode.int)
-        |> andMap (Decode.field "chat_template" Decode.string)
-        |> andMap (Decode.field "checkpoint" Decode.bool)
+        |> andMap (optionalField "max_context_len" Decode.int 0)
+        |> andMap (optionalField "chat_template" Decode.string "auto")
+        |> andMap (optionalField "checkpoint" Decode.bool False)
         |> andMap (optionalField "offline" Decode.bool False)
         |> andMap (optionalField "web_fetch" Decode.bool False)
         |> andMap (optionalField "web_fetch_backend" Decode.string "auto")
@@ -11408,6 +11710,7 @@ encodeSettings s =
         , ( "temperature", Encode.string s.temperature )
         , ( "maxTokens", Encode.string s.maxTokens )
         , ( "apiKey", Encode.string s.apiKey )
+        , ( "rememberApiKey", Encode.bool s.rememberApiKey )
         , ( "enableWebFetch", Encode.bool s.enableWebFetch )
         , ( "enableJsSandbox", Encode.bool s.enableJsSandbox )
         , ( "enablePySandbox", Encode.bool s.enablePySandbox )
@@ -12709,7 +13012,7 @@ handleBatchEvent rawVal model =
                                 , errorBanner = Nothing
                             }
                     in
-                    ( updatedModel, Cmd.batch [ persist updatedModel, fetchHealth, scrollBottom True ] )
+                    ( updatedModel, Cmd.batch [ persist updatedModel, fetchHealth (effectiveApiKey updatedModel), scrollBottom True ] )
 
                 Err _ ->
                     ( { model
@@ -12719,7 +13022,7 @@ handleBatchEvent rawVal model =
                         , batchLoading = False
                         , statusNotice = Just t.batchStartedShortNotice
                       }
-                    , fetchHealth
+                    , fetchHealth (effectiveApiKey model)
                     )
 
         Ok "list_loaded" ->
@@ -12775,7 +13078,7 @@ handleBatchEvent rawVal model =
                 , missingBatchIds = Set.insert deletedId model.missingBatchIds
                 , statusNotice = Just t.batchDeletedNotice
               }
-            , fetchHealth
+            , fetchHealth (effectiveApiKey model)
             )
 
         Ok "export_done" ->

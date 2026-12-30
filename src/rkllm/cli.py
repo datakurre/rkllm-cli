@@ -6,8 +6,10 @@ from rkllm.types import RKLLMCheckpointParam
 from typing import Annotated
 import ctypes
 import os
+import re
 import sys
 import typer
+
 
 cli = typer.Typer(help="RKLLM Runtime v2.0.0 CLI")
 
@@ -241,6 +243,14 @@ def repl(
             help="Tokenize with Hugging Face AutoTokenizer instead of RKLLM's built-in tokenizer.",
         ),
     ] = False,
+    trust_remote_code: Annotated[
+        bool,
+        typer.Option(
+            "--trust-remote-code/--no-trust-remote-code",
+            envvar="RKLLM_TRUST_REMOTE_CODE",
+            help="Allow Hugging Face tokenizer repos to execute custom Python code (disabled by default for security).",
+        ),
+    ] = False,
     perf: Annotated[
         bool,
         typer.Option(
@@ -283,7 +293,7 @@ def repl(
         from transformers import AutoTokenizer
 
         tokenizer = AutoTokenizer.from_pretrained(
-            model, trust_remote_code=True, local_files_only=offline
+            model, trust_remote_code=trust_remote_code, local_files_only=offline
         )
 
     checkpoint_params = None
@@ -430,6 +440,14 @@ def serve(
             help="Optional Hugging Face repo ID or local directory for AutoTokenizer.apply_chat_template."
         ),
     ] = None,
+    trust_remote_code: Annotated[
+        bool,
+        typer.Option(
+            "--trust-remote-code/--no-trust-remote-code",
+            envvar="RKLLM_TRUST_REMOTE_CODE",
+            help="Allow Hugging Face tokenizer repos to execute custom Python code (disabled by default for security).",
+        ),
+    ] = False,
     max_context_len: Annotated[
         int,
         typer.Option(
@@ -624,6 +642,14 @@ def serve(
         typer.Option(
             envvar="RKLLM_API_KEY",
             help="Optional Bearer API key required on /v1/* endpoints.",
+        ),
+    ] = None,
+    trusted_proxy: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--trusted-proxy",
+            envvar="RKLLM_TRUSTED_PROXIES",
+            help="Trusted reverse-proxy IP or CIDR allowed to supply X-Forwarded-Host/Proto (repeatable or comma-separated).",
         ),
     ] = None,
     webui: Annotated[
@@ -926,6 +952,32 @@ def serve(
             msg = record.getMessage()
             return not ('"GET /health ' in msg and msg.rstrip().endswith(" 200"))
 
+    class _SensitiveQueryScrubFilter(logging.Filter):
+        _SECRET_QS_RE = re.compile(r"((?:api_key|ticket)=)[^&\s]+", re.IGNORECASE)
+
+        def filter(self, record: logging.LogRecord) -> bool:
+            if isinstance(record.msg, str) and (
+                "api_key=" in record.msg or "ticket=" in record.msg
+            ):
+                record.msg = self._SECRET_QS_RE.sub(r"\1<redacted>", record.msg)
+            if isinstance(record.args, tuple) and record.args:
+                record.args = tuple(
+                    self._SECRET_QS_RE.sub(r"\1<redacted>", a)
+                    if isinstance(a, str)
+                    else a
+                    for a in record.args
+                )
+            elif isinstance(record.args, dict) and record.args:
+                record.args = {
+                    k: (
+                        self._SECRET_QS_RE.sub(r"\1<redacted>", v)
+                        if isinstance(v, str)
+                        else v
+                    )
+                    for k, v in record.args.items()
+                }
+            return True
+
     def _configure_server_logging(level_name: str) -> None:
         level = getattr(logging, level_name.upper(), logging.INFO)
         rkllm_logger = logging.getLogger("rkllm")
@@ -940,8 +992,12 @@ def serve(
             )
             rkllm_logger.addHandler(handler)
             rkllm_logger.propagate = False
+        access_logger = logging.getLogger("uvicorn.access")
+        if not any(
+            isinstance(f, _SensitiveQueryScrubFilter) for f in access_logger.filters
+        ):
+            access_logger.addFilter(_SensitiveQueryScrubFilter())
         if level > logging.DEBUG:
-            access_logger = logging.getLogger("uvicorn.access")
             if not any(
                 isinstance(f, _HealthAccessLogFilter) for f in access_logger.filters
             ):
@@ -959,7 +1015,33 @@ def serve(
         return log_cfg
 
     def _from_cli(param_name: str) -> bool:
-        return ctx.get_parameter_source(param_name) == ParameterSource.COMMANDLINE
+        return ctx.get_parameter_source(param_name) in (
+            ParameterSource.COMMANDLINE,
+            ParameterSource.ENVIRONMENT,
+        )
+
+    def _parse_trusted_proxies(values: list[str] | None) -> list[str]:
+        out: list[str] = []
+        for item in values or []:
+            for part in str(item).split(","):
+                cleaned = part.strip()
+                if cleaned and cleaned not in out:
+                    out.append(cleaned)
+        return out
+
+    def _warn_insecure_config_perms(file_cfg_obj) -> None:
+        if not (file_cfg_obj.api_key or file_cfg_obj.web_search_brave_api_key):
+            return
+        try:
+            mode = file_cfg_obj.config_path.stat().st_mode
+            if mode & 0o077:
+                print(
+                    f"[warn] Config file '{file_cfg_obj.config_path}' contains API secrets and is "
+                    f"readable/writable by group or others (mode {oct(mode & 0o777)}); run chmod 600.",
+                    file=sys.stderr,
+                )
+        except OSError:
+            pass
 
     def _resolve_tls_files(cert_raw: str | None, key_raw: str | None) -> dict[str, str]:
         if not cert_raw and not key_raw:
@@ -981,6 +1063,7 @@ def serve(
             file_cfg = load_serve_config(config)
         except ConfigError as exc:
             raise typer.BadParameter(str(exc)) from exc
+        _warn_insecure_config_perms(file_cfg)
 
         eff_host = (
             host if (_from_cli("host") or file_cfg.host is None) else file_cfg.host
@@ -992,6 +1075,16 @@ def serve(
             api_key
             if (_from_cli("api_key") or file_cfg.api_key is None)
             else file_cfg.api_key
+        )
+        eff_trusted_proxies = (
+            _parse_trusted_proxies(trusted_proxy)
+            if (_from_cli("trusted_proxy") or not file_cfg.trusted_proxies)
+            else list(file_cfg.trusted_proxies)
+        )
+        eff_trust_remote_code = (
+            trust_remote_code
+            if (_from_cli("trust_remote_code") or file_cfg.trust_remote_code is None)
+            else bool(file_cfg.trust_remote_code)
         )
         eff_webui = (
             webui if (_from_cli("webui") or file_cfg.webui is None) else file_cfg.webui
@@ -1339,6 +1432,8 @@ def serve(
             asr_model=eff_asr_model,
             asr_timeout_seconds=eff_asr_timeout_seconds,
             api_key=eff_api_key,
+            trusted_proxies=eff_trusted_proxies,
+            trust_remote_code=eff_trust_remote_code or selected_profile.trust_remote_code,
             webui_dir=eff_webui_dir if eff_webui else None,
             webui_title=eff_webui_title,
             enable_web_fetch=eff_web_fetch,
@@ -1483,6 +1578,8 @@ def serve(
             image_end=image_end,
             image_content=image_content,
             api_key=api_key,
+            trusted_proxies=_parse_trusted_proxies(trusted_proxy),
+            trust_remote_code=trust_remote_code,
             webui_dir=webui_dir if webui else None,
             webui_title=webui_title,
             enable_web_fetch=False if offline else web_fetch,
@@ -1720,6 +1817,7 @@ def build_prompt_cache_file(
     prompt_cache_key: str | None = None,
     pinned: bool = True,
     offline: bool = False,
+    trust_remote_code: bool = False,
     rkllm_lib=None,
 ) -> dict:
     """Prefill a prompt prefix with RKLLM and write a standalone or managed `.bin` cache."""
@@ -1736,7 +1834,7 @@ def build_prompt_cache_file(
         from transformers import AutoTokenizer
 
         hf_tokenizer = AutoTokenizer.from_pretrained(
-            tokenizer, trust_remote_code=True, local_files_only=offline
+            tokenizer, trust_remote_code=trust_remote_code, local_files_only=offline
         )
 
     model_hint = f"{model_name} {model_path}"
@@ -1896,7 +1994,7 @@ def build_prompt_cache_file(
         )
     return {
         "status": "saved",
-        "entry": entry.to_public_dict(manager.cache_dir),
+        "entry": entry.to_public_dict(manager.cache_dir, include_paths=True),
         "prefill_tokens": prefill_tokens,
         "prompt_tokens": prompt_tokens,
         "prefill_time_ms": round(prefill_time_ms, 1),
@@ -2077,6 +2175,7 @@ def cache_save(
             file_cfg = load_serve_config(config)
         except ConfigError as exc:
             raise typer.BadParameter(str(exc)) from exc
+        _warn_insecure_config_perms(file_cfg)
         selected_name = model_name or model or file_cfg.default_model
         assert selected_name is not None
         if selected_name not in file_cfg.models:
@@ -2191,14 +2290,17 @@ def cache_list(
 
     mgr = PromptCacheManager(cache_dir=cache_dir)
     entries = mgr.list_entries(model_name=model)
-    summary = mgr.stats_summary()
+    summary = mgr.stats_summary(include_paths=True)
 
     if json_output:
         print(
             json.dumps(
                 {
                     "summary": summary,
-                    "entries": [e.to_public_dict(mgr.cache_dir) for e in entries],
+                    "entries": [
+                        e.to_public_dict(mgr.cache_dir, include_paths=True)
+                        for e in entries
+                    ],
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -2250,7 +2352,7 @@ def cache_inspect(
     mgr = PromptCacheManager(cache_dir=cache_dir)
     entry = mgr.get(target)
     if entry is not None:
-        info = entry.to_public_dict(mgr.cache_dir)
+        info = entry.to_public_dict(mgr.cache_dir, include_paths=True)
         if json_output:
             print(json.dumps(info, ensure_ascii=False, indent=2))
             return
@@ -2784,6 +2886,14 @@ def prefetch(
         int,
         typer.Option(help="Maximum disk quota (MiB) for the Pyodide cache."),
     ] = 500,
+    trust_remote_code: Annotated[
+        bool,
+        typer.Option(
+            "--trust-remote-code/--no-trust-remote-code",
+            envvar="RKLLM_TRUST_REMOTE_CODE",
+            help="Allow Hugging Face tokenizer repos to execute custom Python code (disabled by default).",
+        ),
+    ] = False,
     json_output: Annotated[
         bool,
         typer.Option("--json", help="Print machine-readable JSON summary."),
@@ -2810,6 +2920,7 @@ def prefetch(
             file_cfg = load_serve_config(config)
         except ConfigError as exc:
             raise typer.BadParameter(str(exc)) from exc
+        _warn_insecure_config_perms(file_cfg)
         profiles.extend(file_cfg.models.values())
         if eff_pyodide_dir is None and file_cfg.pyodide_cache_dir:
             eff_pyodide_dir = file_cfg.pyodide_cache_dir
@@ -2858,7 +2969,10 @@ def prefetch(
         if prof.tokenizer and prof.tokenizer not in prefetched_tokenizers:
             from transformers import AutoTokenizer
 
-            AutoTokenizer.from_pretrained(prof.tokenizer, trust_remote_code=True)
+            AutoTokenizer.from_pretrained(
+                prof.tokenizer,
+                trust_remote_code=bool(trust_remote_code or prof.trust_remote_code),
+            )
             prefetched_tokenizers.append(prof.tokenizer)
 
     pyodide_summary: dict | None = None

@@ -58,6 +58,11 @@ _SAFE_ITEM_ID_RE = re.compile(r"^item_[0-9]{4,8}$")
 
 _MAX_ZIP_ENTRIES = 500
 _MAX_ZIP_UNCOMPRESSED_BYTES = 25 * 1024 * 1024
+_MAX_SHARED_STRINGS = 100_000
+_MAX_SHARED_STRING_CHARS = 10 * 1024 * 1024
+_MAX_ACTIVE_BATCHES = 32
+_MAX_SUBSCRIBERS_PER_BATCH = 16
+_XML_DTD_ENTITY_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 
 
 class BatchError(Exception):
@@ -67,6 +72,22 @@ class BatchError(Exception):
         self.status_code = status_code
 
 
+def _ensure_private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def _chmod_private_file(path: Path) -> None:
+    try:
+        if path.exists():
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
 def default_batches_dir() -> Path:
     xdg = os.environ.get("XDG_CACHE_HOME")
     base = Path(xdg) if xdg else (Path.home() / ".cache")
@@ -74,11 +95,14 @@ def default_batches_dir() -> Path:
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_private_dir(path.parent)
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex[:8]}.tmp"
     payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
-    tmp.write_bytes(payload)
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as fp:
+        fp.write(payload)
     os.replace(tmp, path)
+    _chmod_private_file(path)
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
@@ -112,18 +136,22 @@ def _sanitize_filename(name: str | None, fallback: str) -> str:
     return base[:200]
 
 
-def _extract_office_zip_text(raw_bytes: bytes, suffix: str) -> str:
+def _extract_office_zip_text(
+    raw_bytes: bytes, suffix: str, *, max_chars: int = 200_000
+) -> str:
     """Extract readable text from DOCX, PPTX, XLSX, ODT, ODS, ODP safely via stdlib zipfile."""
     try:
         zf = zipfile.ZipFile(io.BytesIO(raw_bytes))
     except zipfile.BadZipFile as exc:
         raise BatchError(f"Invalid Office/OpenDocument archive: {exc}") from exc
 
+    char_budget = max(1, int(max_chars))
     with zf:
         infos = zf.infolist()
         if len(infos) > _MAX_ZIP_ENTRIES:
             raise BatchError("Archive exceeds maximum entry count.", status_code=413)
         total_uncompressed = 0
+        total_chars = 0
         sections: list[str] = []
 
         def _read_xml(member_name: str) -> ET.Element | None:
@@ -145,6 +173,11 @@ def _extract_office_zip_text(raw_bytes: bytes, suffix: str) -> str:
                     "Archive exceeds maximum uncompressed XML size.",
                     status_code=413,
                 )
+            if _XML_DTD_ENTITY_RE.search(data):
+                raise BatchError(
+                    "Blocked XML archive entry containing DTD/ENTITY declaration.",
+                    status_code=400,
+                )
             total_uncompressed += len(data)
             try:
                 return ET.fromstring(data)
@@ -158,44 +191,75 @@ def _extract_office_zip_text(raw_bytes: bytes, suffix: str) -> str:
                     parts.append(el.text)
             return "".join(parts)
 
+        def _iter_top_level_blocks(
+            root: ET.Element, tag_suffixes: tuple[str, ...]
+        ):
+            stack = list(reversed(list(root)))
+            while stack:
+                el = stack.pop()
+                if any(el.tag.endswith(sfx) for sfx in tag_suffixes):
+                    yield el
+                else:
+                    children = list(el)
+                    for child in reversed(children):
+                        stack.append(child)
+
         names = [i.filename for i in infos]
         if suffix == ".docx":
             root = _read_xml("word/document.xml")
             if root is not None:
-                for p in root.iter():
-                    if p.tag.endswith("}p"):
-                        line = _collect_text(p, "}t").strip()
-                        if line:
-                            sections.append(line)
+                for p in _iter_top_level_blocks(root, ("}p",)):
+                    line = _collect_text(p, "}t").strip()
+                    if line:
+                        sections.append(line)
+                        total_chars += len(line) + 2
+                        if total_chars >= char_budget:
+                            break
         elif suffix == ".pptx":
             slides = sorted(
                 (n for n in names if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)),
                 key=lambda s: int(re.findall(r"\d+", s)[-1]),
             )
             for idx, sname in enumerate(slides, start=1):
+                if total_chars >= char_budget:
+                    break
                 root = _read_xml(sname)
                 if root is None:
                     continue
                 lines: list[str] = []
-                for p in root.iter():
-                    if p.tag.endswith("}p"):
-                        txt = _collect_text(p, "}t").strip()
-                        if txt:
-                            lines.append(txt)
+                for p in _iter_top_level_blocks(root, ("}p",)):
+                    txt = _collect_text(p, "}t").strip()
+                    if txt:
+                        lines.append(txt)
+                        total_chars += len(txt) + 1
+                        if total_chars >= char_budget:
+                            break
                 if lines:
                     sections.append(f"## Slide {idx}\n" + "\n".join(lines))
         elif suffix == ".xlsx":
             shared: list[str] = []
+            shared_chars = 0
             ss_root = _read_xml("xl/sharedStrings.xml")
             if ss_root is not None:
                 for si in ss_root.iter():
                     if si.tag.endswith("}si"):
-                        shared.append(_collect_text(si, "}t"))
+                        if len(shared) >= _MAX_SHARED_STRINGS:
+                            break
+                        sval = _collect_text(si, "}t")
+                        shared_chars += len(sval)
+                        if shared_chars > _MAX_SHARED_STRING_CHARS:
+                            raise BatchError(
+                                "Spreadsheet sharedStrings exceeds maximum size.",
+                                status_code=413,
+                            )
+                        shared.append(sval)
             sheets = sorted(
                 (n for n in names if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", n)),
                 key=lambda s: int(re.findall(r"\d+", s)[-1]),
             )
             for idx, sh_name in enumerate(sheets, start=1):
+                if total_chars >= char_budget:
+                    break
                 root = _read_xml(sh_name)
                 if root is None:
                     continue
@@ -207,6 +271,8 @@ def _extract_office_zip_text(raw_bytes: bytes, suffix: str) -> str:
                     for c in row:
                         if not c.tag.endswith("}c"):
                             continue
+                        if len(vals) >= 1024:
+                            break
                         ctype = c.attrib.get("t", "")
                         val = ""
                         if ctype == "inlineStr":
@@ -224,21 +290,27 @@ def _extract_office_zip_text(raw_bytes: bytes, suffix: str) -> str:
                                     break
                         vals.append(val.strip())
                     if any(vals):
-                        rows_out.append("\t".join(vals))
+                        row_line = "\t".join(vals)
+                        rows_out.append(row_line)
+                        total_chars += len(row_line) + 1
+                        if total_chars >= char_budget:
+                            break
                 if rows_out:
                     sections.append(f"## Sheet {idx}\n" + "\n".join(rows_out))
         elif suffix in (".odt", ".ods", ".odp"):
             root = _read_xml("content.xml")
             if root is not None:
-                for p in root.iter():
-                    if p.tag.endswith("}p") or p.tag.endswith("}h"):
-                        txt = "".join(p.itertext()).strip()
-                        if txt:
-                            sections.append(txt)
+                for p in _iter_top_level_blocks(root, ("}p", "}h")):
+                    txt = "".join(p.itertext()).strip()
+                    if txt:
+                        sections.append(txt)
+                        total_chars += len(txt) + 2
+                        if total_chars >= char_budget:
+                            break
         else:
             raise BatchError(f"Unsupported archive format: {suffix}")
 
-        return "\n\n".join(sections).strip()
+        return "\n\n".join(sections).strip()[:char_budget]
 
 
 def _extract_document_text_via_libreoffice(
@@ -323,27 +395,10 @@ def extract_document_text_from_bytes(
         "ods",
         "odp",
     ):
-        zip_err: BatchError | None = None
-        try:
-            text = _extract_office_zip_text(raw_bytes, f".{sniffed.format}")
-            if text:
-                return text[:max_chars]
-        except BatchError as exc:
-            if exc.status_code == 413 or "exceeds maximum" in exc.message.lower():
-                raise
-            zip_err = exc
-        if find_libreoffice_binary() is not None:
-            lo_text = _extract_document_text_via_libreoffice(
-                raw_bytes,
-                filename=filename,
-                sniffed=sniffed,
-                max_chars=max_chars,
-            )
-            if lo_text:
-                return lo_text
-        if zip_err is not None:
-            raise zip_err
-        return ""
+        text = _extract_office_zip_text(
+            raw_bytes, f".{sniffed.format}", max_chars=max_chars
+        )
+        return text[:max_chars]
 
     if is_libreoffice_convertible(filename, sniffed):
         return _extract_document_text_via_libreoffice(
@@ -468,6 +523,11 @@ class BatchQueueManager:
         self._subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wakeup_event: asyncio.Event | None = None
+        self._export_zip_sem = threading.Semaphore(2)
+        try:
+            _ensure_private_dir(self.batches_dir)
+        except OSError:
+            pass
 
     def bind_event_loop(self, loop: asyncio.AbstractEventLoop) -> asyncio.Event:
         self._loop = loop
@@ -484,7 +544,14 @@ class BatchQueueManager:
     def subscribe(self, batch_id: str) -> asyncio.Queue[dict[str, Any]]:
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
         with self._lock:
-            self._subscribers.setdefault(batch_id, set()).add(q)
+            subs = self._subscribers.setdefault(batch_id, set())
+            if len(subs) >= _MAX_SUBSCRIBERS_PER_BATCH:
+                raise BatchError(
+                    f"Too many concurrent event streams for batch '{batch_id}' "
+                    f"(max {_MAX_SUBSCRIBERS_PER_BATCH}).",
+                    status_code=429,
+                )
+            subs.add(q)
         return q
 
     def unsubscribe(self, batch_id: str, q: asyncio.Queue[dict[str, Any]]) -> None:
@@ -679,7 +746,7 @@ class BatchQueueManager:
         recovered_batches = 0
         recovered_items = 0
         with self._lock:
-            self.batches_dir.mkdir(parents=True, exist_ok=True)
+            _ensure_private_dir(self.batches_dir)
             for entry in sorted(self.batches_dir.iterdir()):
                 if not entry.is_dir() or not _SAFE_BATCH_ID_RE.fullmatch(entry.name):
                     continue
@@ -743,9 +810,7 @@ class BatchQueueManager:
         if ttl_hours is not None:
             if ttl_hours <= 0:
                 raise BatchError("ttl_hours must be > 0.")
-            # Clamp to server configured max TTL * 4 or at least 30 days max safety bound
-            max_allowed = max(self.ttl_seconds, 30 * 24 * 3600.0)
-            eff_ttl_seconds = min(float(ttl_hours) * 3600.0, max_allowed)
+            eff_ttl_seconds = min(float(ttl_hours) * 3600.0, self.ttl_seconds)
 
         fields = [
             f.strip() for f in (schema_fields or []) if isinstance(f, str) and f.strip()
@@ -787,8 +852,26 @@ class BatchQueueManager:
             "error": None,
         }
         with self._lock:
+            active_batches = sum(
+                1
+                for b in self.list_batches()
+                if str(b.get("status") or "") in ("uploading", "queued", "running", "paused")
+            )
+            if active_batches >= _MAX_ACTIVE_BATCHES:
+                self.cleanup()
+                active_batches = sum(
+                    1
+                    for b in self.list_batches()
+                    if str(b.get("status") or "") in ("uploading", "queued", "running", "paused")
+                )
+            if active_batches >= _MAX_ACTIVE_BATCHES:
+                raise BatchError(
+                    f"Maximum number of active/uploading batches ({_MAX_ACTIVE_BATCHES}) reached.",
+                    status_code=429,
+                )
             bdir = self._batch_dir(batch_id)
-            (bdir / "items").mkdir(parents=True, exist_ok=True)
+            _ensure_private_dir(bdir)
+            _ensure_private_dir(bdir / "items")
             _atomic_write_json(self._manifest_path(batch_id), manifest)
         return dict(manifest)
 
@@ -841,6 +924,16 @@ class BatchQueueManager:
                     status_code=400,
                 )
 
+            used_bytes = _dir_size_bytes(self.batches_dir)
+            if used_bytes + len(payload_bytes) > self.max_bytes:
+                self.cleanup()
+                used_bytes = _dir_size_bytes(self.batches_dir)
+            if used_bytes + len(payload_bytes) > self.max_bytes:
+                raise BatchError(
+                    f"Batch storage quota ({self.max_bytes} bytes) exceeded.",
+                    status_code=507,
+                )
+
             idx = int(manifest.get("next_item_index") or (len(existing_items) + 1))
             item_id = f"item_{idx:04d}"
             safe_name = _sanitize_filename(
@@ -852,9 +945,13 @@ class BatchQueueManager:
             now = round(time.time(), 3)
 
             in_path = self._item_input_path(batch_id, item_id)
+            _ensure_private_dir(in_path.parent)
             tmp_in = in_path.parent / f".{in_path.name}.{uuid.uuid4().hex[:8]}.tmp"
-            tmp_in.write_bytes(payload_bytes)
+            fd_in = os.open(str(tmp_in), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd_in, "wb") as fp_in:
+                fp_in.write(payload_bytes)
             os.replace(tmp_in, in_path)
+            _chmod_private_file(in_path)
 
             if source_url:
                 detected_kind, detected_format = "text", "url"
@@ -1645,105 +1742,115 @@ class BatchQueueManager:
         items = batch.get("items") or []
         model_name = str(batch.get("model") or "")
 
-        tmp_dir = self._exports_tmp_dir()
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-        tmp_path = tmp_dir / f"{batch_id}-{uuid.uuid4().hex[:8]}-images.zip"
-
-        included_images = 0
-        report_lines: list[str] = []
-        used_names: set[str] = set()
-
-        def _unique_arcname(candidate: str) -> str:
-            if candidate not in used_names:
-                used_names.add(candidate)
-                return candidate
-            stem, dot, ext = candidate.rpartition(".")
-            if not dot:
-                stem, ext = candidate, ""
-            idx = 2
-            while True:
-                alt = f"{stem}_{idx}.{ext}" if ext else f"{stem}_{idx}"
-                if alt not in used_names:
-                    used_names.add(alt)
-                    return alt
-                idx += 1
-
-        try:
-            with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_STORED) as zf:
-                for it in items:
-                    if str(it.get("status") or "") != "completed":
-                        continue
-                    if str(it.get("detected_kind") or "") != "image":
-                        continue
-                    item_id = str(it.get("item_id") or "")
-                    if not _SAFE_ITEM_ID_RE.fullmatch(item_id):
-                        continue
-                    in_path = self._item_input_path(batch_id, item_id)
-                    if bool(it.get("input_deleted")) or not in_path.is_file():
-                        report_lines.append(
-                            f"{it.get('filename') or item_id}: skipped (original input deleted)"
-                        )
-                        continue
-                    res = it.get("result")
-                    if not isinstance(res, dict):
-                        continue
-                    fname = _sanitize_filename(
-                        str(it.get("filename") or ""), fallback=f"{item_id}.jpg"
-                    )
-                    raw_bytes = in_path.read_bytes()
-                    desc_res = self._build_image_description_result(
-                        filename=fname,
-                        model=model_name,
-                        result_obj=res,
-                    )
-                    if not desc_res.description.strip():
-                        continue
-                    arc_name = _unique_arcname(fname)
-                    try:
-                        updated_bytes, _used_be, _fields, _mime = (
-                            embed_image_metadata_bytes(
-                                raw_bytes,
-                                filename=fname,
-                                result=desc_res,
-                                backend=backend,
-                                structured=True,
-                                exiftool_bin=exiftool_bin,
-                                isolated=True,
-                            )
-                        )
-                        zf.writestr(arc_name, updated_bytes)
-                        included_images += 1
-                    except DescribeError as exc:
-                        # Format does not allow lossless embedded metadata: preserve original + XMP sidecar
-                        zf.writestr(arc_name, raw_bytes)
-                        xmp_name = _unique_arcname(f"{arc_name}.xmp")
-                        zf.writestr(xmp_name, format_xmp(desc_res).encode("utf-8"))
-                        included_images += 1
-                        report_lines.append(
-                            f"{arc_name}: original preserved + {xmp_name} sidecar ({exc.message})"
-                        )
-
-                if included_images == 0:
+        with self._export_zip_sem:
+            with self._lock:
+                self.cleanup()
+                if _dir_size_bytes(self.batches_dir) >= self.max_bytes:
                     raise BatchError(
-                        "No completed image items with retained inputs available for metadata export.",
-                        status_code=400,
+                        "Batch storage quota exceeded; cannot build image ZIP export.",
+                        status_code=507,
                     )
-                if report_lines:
-                    report_body = (
-                        "Files that could not have embedded metadata written directly:\n"
-                        + "\n".join(report_lines)
-                        + "\n"
-                    )
-                    zf.writestr(
-                        "_metadata_report.txt",
-                        report_body.encode("utf-8"),
-                        compress_type=zipfile.ZIP_DEFLATED,
-                    )
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
 
-        return tmp_path, f"{batch_id}-images.zip"
+            tmp_dir = self._exports_tmp_dir()
+            _ensure_private_dir(tmp_dir)
+            tmp_path = tmp_dir / f"{batch_id}-{uuid.uuid4().hex[:8]}-images.zip"
+
+            included_images = 0
+            report_lines: list[str] = []
+            used_names: set[str] = set()
+
+            def _unique_arcname(candidate: str) -> str:
+                if candidate not in used_names:
+                    used_names.add(candidate)
+                    return candidate
+                stem, dot, ext = candidate.rpartition(".")
+                if not dot:
+                    stem, ext = candidate, ""
+                idx = 2
+                while True:
+                    alt = f"{stem}_{idx}.{ext}" if ext else f"{stem}_{idx}"
+                    if alt not in used_names:
+                        used_names.add(alt)
+                        return alt
+                    idx += 1
+
+            try:
+                with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_STORED) as zf:
+                    for it in items:
+                        if str(it.get("status") or "") != "completed":
+                            continue
+                        if str(it.get("detected_kind") or "") != "image":
+                            continue
+                        item_id = str(it.get("item_id") or "")
+                        if not _SAFE_ITEM_ID_RE.fullmatch(item_id):
+                            continue
+                        in_path = self._item_input_path(batch_id, item_id)
+                        if bool(it.get("input_deleted")) or not in_path.is_file():
+                            report_lines.append(
+                                f"{it.get('filename') or item_id}: skipped (original input deleted)"
+                            )
+                            continue
+                        res = it.get("result")
+                        if not isinstance(res, dict):
+                            continue
+                        fname = _sanitize_filename(
+                            str(it.get("filename") or ""), fallback=f"{item_id}.jpg"
+                        )
+                        raw_bytes = in_path.read_bytes()
+                        desc_res = self._build_image_description_result(
+                            filename=fname,
+                            model=model_name,
+                            result_obj=res,
+                        )
+                        if not desc_res.description.strip():
+                            continue
+                        arc_name = _unique_arcname(fname)
+                        try:
+                            updated_bytes, _used_be, _fields, _mime = (
+                                embed_image_metadata_bytes(
+                                    raw_bytes,
+                                    filename=fname,
+                                    result=desc_res,
+                                    backend=backend,
+                                    structured=True,
+                                    exiftool_bin=exiftool_bin,
+                                    isolated=True,
+                                )
+                            )
+                            zf.writestr(arc_name, updated_bytes)
+                            included_images += 1
+                        except DescribeError as exc:
+                            # Format does not allow lossless embedded metadata: preserve original + XMP sidecar
+                            zf.writestr(arc_name, raw_bytes)
+                            xmp_name = _unique_arcname(f"{arc_name}.xmp")
+                            zf.writestr(xmp_name, format_xmp(desc_res).encode("utf-8"))
+                            included_images += 1
+                            report_lines.append(
+                                f"{arc_name}: original preserved + {xmp_name} sidecar ({exc.message})"
+                            )
+
+                    if included_images == 0:
+                        raise BatchError(
+                            "No completed image items with retained inputs available for metadata export.",
+                            status_code=400,
+                        )
+                    if report_lines:
+                        report_body = (
+                            "Files that could not have embedded metadata written directly:\n"
+                            + "\n".join(report_lines)
+                            + "\n"
+                        )
+                        zf.writestr(
+                            "_metadata_report.txt",
+                            report_body.encode("utf-8"),
+                            compress_type=zipfile.ZIP_DEFLATED,
+                        )
+                _chmod_private_file(tmp_path)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
+
+            return tmp_path, f"{batch_id}-images.zip"
 
     def cleanup(self, *, now: float | None = None) -> dict[str, int]:
         """Reap expired uploads, expired paused/terminal batches, orphan dirs/exports, and enforce disk quota."""
@@ -1798,14 +1905,10 @@ class BatchQueueManager:
 
                 manifest = _read_json(self._manifest_path(entry.name))
                 if manifest is None:
-                    # Directory without valid manifest -> orphan if older than 5 min
-                    try:
-                        age = ref_now - entry.stat().st_mtime
-                    except OSError:
-                        age = 999999.0
-                    if age > 300.0:
-                        shutil.rmtree(entry, ignore_errors=True)
-                        orphans_removed += 1
+                    # Directory without valid manifest -> orphan (create_batch writes
+                    # manifest.json atomically before releasing self._lock)
+                    shutil.rmtree(entry, ignore_errors=True)
+                    orphans_removed += 1
                     continue
 
                 status = str(manifest.get("status") or "")

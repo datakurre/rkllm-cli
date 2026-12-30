@@ -7,6 +7,7 @@ from rkllm.file_convert import run_isolated_subprocess
 from rkllm.file_convert import sniff_file_format
 from typing import Any
 from typing import Callable
+from urllib.parse import urlparse
 from xml.sax.saxutils import escape as xml_escape
 import base64
 import csv
@@ -17,12 +18,14 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import unicodedata
 import urllib.error
 import urllib.request
 import zlib
+
 
 DEFAULT_API_URL = "http://127.0.0.1:8080"
 DEFAULT_TIMEOUT_SECONDS = 300.0
@@ -404,12 +407,58 @@ def parse_structured_response(raw_text: str) -> tuple[str | None, str, list[str]
     return title, description, keywords
 
 
+_MAX_HTTP_RESPONSE_BYTES = 32 * 1024 * 1024
+_LOOPBACK_HTTP_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+class _SafeNoCrossOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old_p = urlparse(req.full_url)
+        new_p = urlparse(newurl)
+        if (
+            new_p.scheme not in ("http", "https")
+            or (old_p.scheme == "https" and new_p.scheme == "http")
+            or old_p.scheme != new_p.scheme
+            or old_p.netloc.lower() != new_p.netloc.lower()
+        ):
+            raise urllib.error.HTTPError(
+                newurl,
+                code,
+                "Blocked cross-origin or insecure HTTP redirect.",
+                headers,
+                fp,
+            )
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                for key in list(hdr_map.keys()):
+                    if key.lower() in ("authorization", "x-rkllm-harness-token"):
+                        del hdr_map[key]
+        return new_req
+
+
+def _warn_insecure_auth_url(url: str, headers: dict[str, str]) -> None:
+    has_secret = any(
+        k.lower() in ("authorization", "x-rkllm-harness-token") and str(v).strip()
+        for k, v in headers.items()
+    )
+    if not has_secret:
+        return
+    p = urlparse(url)
+    host = (p.hostname or "").lower()
+    if p.scheme == "http" and host not in _LOOPBACK_HTTP_HOSTS:
+        sys.stderr.write(
+            f"[warn] Sending API credentials over unencrypted HTTP to '{p.netloc}'.\n"
+        )
+
+
 def _default_http_post_json(
     endpoint_url: str,
     payload: dict[str, Any],
     headers: dict[str, str],
     timeout: float,
 ) -> tuple[int, bytes]:
+    _warn_insecure_auth_url(endpoint_url, headers)
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         endpoint_url,
@@ -417,13 +466,19 @@ def _default_http_post_json(
         headers=headers,
         method="POST",
     )
+    opener = urllib.request.build_opener(_SafeNoCrossOriginRedirectHandler())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return int(resp.status), resp.read()
+        with opener.open(req, timeout=timeout) as resp:
+            data = resp.read(_MAX_HTTP_RESPONSE_BYTES + 1)
+            if len(data) > _MAX_HTTP_RESPONSE_BYTES:
+                raise DescribeError(
+                    f"Response from {endpoint_url} exceeded 32 MiB limit."
+                )
+            return int(resp.status), data
     except urllib.error.HTTPError as exc:
         err_body = b""
         try:
-            err_body = exc.read()
+            err_body = exc.read(1024 * 1024)
         except Exception:
             pass
         return int(exc.code), err_body
@@ -878,7 +933,13 @@ def _write_jpeg_exif_lossless(
 
     exif = Image.Exif()
     if exif_seg_span is not None:
-        exif.load(exif_seg_span[2])
+        try:
+            exif.load(exif_seg_span[2])
+        except Exception as exc:
+            raise DescribeError(
+                f"Malformed EXIF segment in JPEG '{path}': {exc}",
+                status_code=400,
+            ) from exc
 
     written = _apply_exif_fields_to_pil(exif, result, fields)
     new_payload = exif.tobytes()
@@ -952,7 +1013,13 @@ def _write_png_exif_lossless(
 
     exif = Image.Exif()
     if existing_exif_tiff is not None:
-        exif.load(b"Exif\x00\x00" + existing_exif_tiff)
+        try:
+            exif.load(b"Exif\x00\x00" + existing_exif_tiff)
+        except Exception as exc:
+            raise DescribeError(
+                f"Malformed EXIF chunk in PNG '{path}': {exc}",
+                status_code=400,
+            ) from exc
 
     written = _apply_exif_fields_to_pil(exif, result, fields)
     exif_bytes = exif.tobytes()
@@ -1043,10 +1110,16 @@ def _write_webp_exif_lossless(
 
     exif = Image.Exif()
     if existing_exif is not None:
-        if existing_exif.startswith(b"Exif\x00\x00"):
-            exif.load(existing_exif)
-        else:
-            exif.load(b"Exif\x00\x00" + existing_exif)
+        try:
+            if existing_exif.startswith(b"Exif\x00\x00"):
+                exif.load(existing_exif)
+            else:
+                exif.load(b"Exif\x00\x00" + existing_exif)
+        except Exception as exc:
+            raise DescribeError(
+                f"Malformed EXIF chunk in WebP '{path}': {exc}",
+                status_code=400,
+            ) from exc
 
     written = _apply_exif_fields_to_pil(exif, result, fields)
     exif_bytes = exif.tobytes()
@@ -1359,7 +1432,7 @@ def embed_image_metadata_bytes(
     if not raw_bytes:
         raise DescribeError("Image file is empty.", status_code=400)
 
-    sniffed = sniff_file_format(raw_bytes, filename=filename)
+    sniffed = sniff_file_format(raw_bytes, magic_only=True)
     support = check_image_metadata_support(
         sniffed.format,
         detected_kind=sniffed.kind,
@@ -1541,26 +1614,34 @@ def _csv_headers(structured: bool) -> list[str]:
     return ["file", "description", "model", "exif_written"]
 
 
+def _safe_csv_cell(value: str) -> str:
+    clean = value or ""
+    if clean and clean[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + clean
+    return clean
+
+
 def _csv_row(result: ImageDescriptionResult, *, structured: bool) -> list[str]:
     if structured:
         return [
-            result.file,
-            result.title or "",
-            result.description,
-            "; ".join(result.keywords),
-            result.model or "",
+            _safe_csv_cell(result.file),
+            _safe_csv_cell(result.title or ""),
+            _safe_csv_cell(result.description),
+            _safe_csv_cell("; ".join(result.keywords)),
+            _safe_csv_cell(result.model or ""),
             "true" if result.exif_written else "false",
         ]
     return [
-        result.file,
-        result.description,
-        result.model or "",
+        _safe_csv_cell(result.file),
+        _safe_csv_cell(result.description),
+        _safe_csv_cell(result.model or ""),
         "true" if result.exif_written else "false",
     ]
 
 
 def _sanitize_tsv_cell(value: str) -> str:
-    return re.sub(r"[\t\r\n]+", " ", value).strip()
+    cleaned = re.sub(r"[\t\r\n]+", " ", value).strip()
+    return _safe_csv_cell(cleaned)
 
 
 def format_results(

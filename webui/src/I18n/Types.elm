@@ -150,6 +150,10 @@ type alias Translations =
     , languageFi : String
     , apiKey : String
     , apiKeyPlaceholder : String
+    , rememberApiKey : String
+    , helpRememberApiKey : String
+    , approvalHostLabel : String
+    , approvalIdnWarning : String
 
     -- Context banner & approval card
     , contextBannerText : Int -> String -> String -> Bool -> String

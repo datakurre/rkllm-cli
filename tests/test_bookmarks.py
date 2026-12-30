@@ -1,7 +1,3 @@
-import asyncio
-import json
-import time
-
 from rkllm.bookmarks import BookmarkStore
 from rkllm.bookmarks import normalize_bookmark_tags
 from rkllm.bookmarks import normalize_bookmark_url
@@ -13,9 +9,11 @@ from rkllm.web_fetch import merge_bookmark_search_results
 from rkllm.web_fetch import WebFetchError
 from rkllm.web_fetch import WebSearchItem
 from rkllm.web_fetch import WebSearchResult
-
 from tests.test_server import asgi_request
 from tests.test_server import MockStreamingRKLLMLib
+import asyncio
+import json
+import time
 
 
 def test_bookmark_store_crud_and_persistence(tmp_path):
@@ -160,7 +158,7 @@ def test_merge_bookmark_search_results_prioritizes_and_deduplicates():
     assert merged.results[0].url == "https://www.vr.fi/en"
     assert merged.results[0].source == "bookmark"
     assert "[Bookmark] VR Train Timetables" in merged.wrapped_content
-    assert "prioritized on this server" in merged.wrapped_content
+    assert "user-saved service hints" in merged.wrapped_content
 
 
 def test_bookmarks_api_and_web_search_prioritization(tmp_path):
@@ -220,11 +218,25 @@ def test_bookmarks_api_and_web_search_prioritization(tmp_path):
     engine = RKLLMServerEngine(cfg, rkllm_lib=fake_llm)
 
     async def scenario(app):
-        # 1. Create shared bookmark via POST /v1/bookmarks
+        harness = {"X-RKLLM-Harness-Token": app.state.harness_token}
+
+        # 1. Create shared bookmark via POST /v1/bookmarks (requires harness token)
+        s_unauth, _, _ = await asgi_request(
+            app,
+            "POST",
+            "/v1/bookmarks",
+            json_body={
+                "url": "https://www.vr.fi/en/",
+                "title": "VR Train Timetables",
+            },
+        )
+        assert s_unauth == 401
+
         s_create, _, b_create = await asgi_request(
             app,
             "POST",
             "/v1/bookmarks",
+            headers=harness,
             json_body={
                 "url": "https://www.vr.fi/en/",
                 "title": "VR Train Timetables",
@@ -258,6 +270,7 @@ def test_bookmarks_api_and_web_search_prioritization(tmp_path):
             app,
             "POST",
             "/v1/tools/search",
+            headers=harness,
             json_body={"query": "VR train timetable", "max_results": 5},
         )
         assert s_ws == 200
@@ -275,6 +288,7 @@ def test_bookmarks_api_and_web_search_prioritization(tmp_path):
             app,
             "POST",
             "/v1/chat/jobs",
+            headers=harness,
             json_body={
                 "model": "Qwen/Qwen3.5-4B",
                 "messages": [{"role": "user", "content": "When is the next VR train?"}],
@@ -307,14 +321,19 @@ def test_bookmarks_api_and_web_search_prioritization(tmp_path):
             app,
             "PUT",
             f"/v1/bookmarks/{bm_id}",
+            headers=harness,
             json_body={"title": "VR Trains Finland"},
         )
         assert s_upd == 200
         assert json.loads(b_upd)["bookmark"]["title"] == "VR Trains Finland"
 
-        s_del, _, _ = await asgi_request(app, "DELETE", f"/v1/bookmarks/{bm_id}")
+        s_del, _, _ = await asgi_request(
+            app, "DELETE", f"/v1/bookmarks/{bm_id}", headers=harness
+        )
         assert s_del == 200
-        s_del2, _, _ = await asgi_request(app, "DELETE", f"/v1/bookmarks/{bm_id}")
+        s_del2, _, _ = await asgi_request(
+            app, "DELETE", f"/v1/bookmarks/{bm_id}", headers=harness
+        )
         assert s_del2 == 404
 
     async def runner():
@@ -352,10 +371,12 @@ def test_web_search_falls_back_to_bookmarks_when_live_search_fails(tmp_path):
     async def runner():
         app = create_app(engine, web_searcher=failing_search)
         async with app.router.lifespan_context(app):
+            harness = {"X-RKLLM-Harness-Token": app.state.harness_token}
             s, _, b = await asgi_request(
                 app,
                 "POST",
                 "/v1/tools/search",
+                headers=harness,
                 json_body={"query": "HSL helsinki bus"},
             )
             assert s == 200
@@ -369,6 +390,7 @@ def test_web_search_falls_back_to_bookmarks_when_live_search_fails(tmp_path):
                 app,
                 "POST",
                 "/v1/tools/search",
+                headers=harness,
                 json_body={"query": "completely unrelated astrophysics"},
             )
             assert s2 == 502

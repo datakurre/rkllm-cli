@@ -41,18 +41,55 @@
     return safe;
   }
 
-  const DATA_FILE_RE = /^data:[a-z0-9.+/-]+(?:;[a-z0-9.+-]+=[^;,]+)*;base64,[A-Za-z0-9+/=]+$/i;
+  const ALLOWED_OUTPUT_EXT_MIME = new Map([
+    [".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
+    [".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
+    [".pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"],
+    [".pdf", "application/pdf"],
+    [".csv", "text/csv"],
+    [".tsv", "text/tab-separated-values"],
+    [".json", "application/json"],
+    [".txt", "text/plain"],
+    [".md", "text/markdown"],
+    [".png", "image/png"],
+    [".jpg", "image/jpeg"],
+    [".jpeg", "image/jpeg"],
+    [".webp", "image/webp"],
+    [".zip", "application/zip"]
+  ]);
+
+  function sanitizeGeneratedFilename(rawName) {
+    const cleaned = String(rawName || "")
+      .replace(/[\\/]/g, "_")
+      .replace(/[\x00-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]+/g, "")
+      .trim();
+    if (!cleaned || cleaned === "." || cleaned === "..") return "";
+    return cleaned.slice(0, 180);
+  }
+
+  function isAllowedOutputFile(name, dataUrl) {
+    const dot = name.lastIndexOf(".");
+    if (dot <= 0) return false;
+    const ext = name.slice(dot).toLowerCase();
+    const expectedMime = ALLOWED_OUTPUT_EXT_MIME.get(ext);
+    if (!expectedMime) return false;
+    const m = /^data:([a-z0-9.+/-]+)(?:;[a-z0-9.+-]+=[^;,]+)*;base64,[A-Za-z0-9+/=]+$/i.exec(dataUrl);
+    if (!m) return false;
+    const actualMime = m[1].toLowerCase();
+    return actualMime === expectedMime || actualMime === "application/octet-stream";
+  }
+
   function sanitizeFiles(list) {
     if (!Array.isArray(list)) return [];
     const safe = [];
     for (const item of list) {
       if (safe.length >= 6) break;
       if (!item || typeof item !== "object") continue;
-      const name = typeof item.name === "string" ? item.name.trim() : "";
+      const name = sanitizeGeneratedFilename(item.name);
       const dataUrl = typeof item.dataUrl === "string" ? item.dataUrl : "";
       const mime = typeof item.mime === "string" ? item.mime : "application/octet-stream";
       const size = Number(item.size) || 0;
-      if (!name || !DATA_FILE_RE.test(dataUrl) || dataUrl.length > 14 * 1024 * 1024) {
+      if (!name || dataUrl.length > 14 * 1024 * 1024 || !isAllowedOutputFile(name, dataUrl)) {
         continue;
       }
       safe.push({ name, mime, size, dataUrl });
@@ -518,8 +555,6 @@
           "        '.json': 'application/json;charset=utf-8',",
           "        '.txt': 'text/plain;charset=utf-8',",
           "        '.md': 'text/markdown;charset=utf-8',",
-          "        '.html': 'text/html;charset=utf-8',",
-          "        '.svg': 'image/svg+xml',",
           "        '.png': 'image/png',",
           "        '.jpg': 'image/jpeg',",
           "        '.jpeg': 'image/jpeg',",
@@ -531,11 +566,13 @@
           "    for __p__ in sorted(__odir__.iterdir(), key=lambda p: p.name):",
           "        if not __p__.is_file() or __p__.name.startswith('.'):",
           "            continue",
+          "        __mime__ = _mime_map.get(__p__.suffix.lower())",
+          "        if __mime__ is None:",
+          "            continue",
           "        __raw__ = __p__.read_bytes()",
           "        if not __raw__ or (__total_bytes__ + len(__raw__)) > " + MAX_OUTPUT_FILE_BYTES + ":",
           "            continue",
           "        __total_bytes__ += len(__raw__)",
-          "        __mime__ = _mime_map.get(__p__.suffix.lower(), 'application/octet-stream')",
           "        __out_files__.append({'name': __p__.name, 'mime': __mime__, 'size': len(__raw__), 'dataUrl': 'data:' + __mime__ + ';base64,' + _b64encode(__raw__).decode('ascii')})",
           "        if len(__out_files__) >= " + MAX_OUTPUT_FILES + ":",
           "            break",
@@ -658,18 +695,31 @@
     docsWorker = makeWorker(DOCS_WORKER_SRC);
     docsWorker.onmessage = (ev) => {
       const data = ev.data;
-      if (!data || typeof data.id !== "number") return;
+      if (!data || (typeof data.id !== "number" && typeof data.id !== "string")) return;
       const job = activeJobs.get(data.id);
       if (!job || job.kind !== "docs") return;
       clearTimeout(job.timer);
       activeJobs.delete(data.id);
-      slog("parse-doc done", { id: data.id, ok: Boolean(data.ok), ms: Math.round(performance.now() - job.t0) });
+      let safeDoc = data.doc || null;
+      let docErr = capText(data.error);
+      if (safeDoc) {
+        try {
+          if (JSON.stringify(safeDoc).length > 4 * 1024 * 1024) {
+            safeDoc = null;
+            docErr = "Parsed document exceeded 4 MB JSON size limit.";
+          }
+        } catch (_) {
+          safeDoc = null;
+          docErr = "Failed to serialize parsed document.";
+        }
+      }
+      slog("parse-doc done", { id: data.id, ok: Boolean(data.ok && !docErr), ms: Math.round(performance.now() - job.t0) });
       window.parent.postMessage({
         type: "sandbox-result",
         id: data.id,
-        ok: Boolean(data.ok),
-        doc: data.doc || null,
-        error: capText(data.error)
+        ok: Boolean(data.ok && !docErr),
+        doc: safeDoc,
+        error: docErr
       }, "*");
     };
     docsWorker.onerror = (err) => {
@@ -690,7 +740,7 @@
     quickjsWorker = makeWorker(QUICKJS_WORKER_SRC);
     quickjsWorker.onmessage = (ev) => {
       const data = ev.data;
-      if (!data || typeof data.id !== "number") return;
+      if (!data || (typeof data.id !== "number" && typeof data.id !== "string")) return;
       const job = activeJobs.get(data.id);
       if (!job || job.kind !== "js") return;
       clearTimeout(job.timer);
@@ -741,7 +791,7 @@
         }, "*");
         return;
       }
-      if (typeof data.id !== "number") return;
+      if (typeof data.id !== "number" && typeof data.id !== "string") return;
       const job = activeJobs.get(data.id);
       if (!job || job.kind !== "python") return;
       clearTimeout(job.timer);
@@ -749,18 +799,24 @@
       const safeImgs = sanitizeImages(data.images);
       const safeFiles = sanitizeFiles(data.files);
       slog("run-python done", { id: data.id, ok: Boolean(data.ok), images: safeImgs.length, files: safeFiles.length, ms: Math.round(performance.now() - job.t0) });
-      window.parent.postMessage({
-        type: "sandbox-result",
-        id: data.id,
-        ok: Boolean(data.ok),
-        stdout: capText(data.stdout, job.maxOutputChars),
-        stderr: capText(data.stderr, job.maxOutputChars),
-        result: capText(data.result, job.maxOutputChars),
-        error: capText(data.error, job.maxOutputChars),
-        images: safeImgs,
-        files: safeFiles,
-        pyodideReady: Boolean(data.pyodideReady)
-      }, "*");
+      try {
+        window.parent.postMessage({
+          type: "sandbox-result",
+          id: data.id,
+          ok: Boolean(data.ok),
+          stdout: capText(data.stdout, job.maxOutputChars),
+          stderr: capText(data.stderr, job.maxOutputChars),
+          result: capText(data.result, job.maxOutputChars),
+          error: capText(data.error, job.maxOutputChars),
+          images: safeImgs,
+          files: safeFiles,
+          pyodideReady: false
+        }, "*");
+      } finally {
+        // Terminate and discard the Pyodide worker after every run so `import js`
+        // state, monkey-patched hooks, and background timers cannot persist across turns.
+        resetWorker("python", null);
+      }
     };
     pyodideWorker.onerror = (err) => {
       resetWorker("python", (err && err.message) || "Pyodide worker error");

@@ -1,4 +1,4 @@
-import { unzipSync } from "fflate";
+import { Unzip, UnzipInflate } from "fflate";
 import * as txml from "txml/txml";
 import { definePDFJSModule, extractText, getDocumentProxy } from "unpdf";
 import * as pdfjs from "unpdf/pdfjs";
@@ -10,6 +10,9 @@ const MAX_TOTAL_UNCOMPRESSED = 25 * 1024 * 1024;
 const MAX_ENTRY_UNCOMPRESSED = 12 * 1024 * 1024;
 const MAX_CSV_ROWS_PER_SHEET = 2000;
 const MAX_SECTION_CHARS = 4500;
+const MAX_XLSX_SHEETS = 64;
+const MAX_EXTRACTED_CHARS = 2 * 1024 * 1024;
+const MAX_XML_DEPTH = 128;
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: false });
 
@@ -23,11 +26,11 @@ function decodeEntities(str) {
     if (ent === "apos") return "'";
     if (ent.startsWith("#x") || ent.startsWith("#X")) {
       const cp = parseInt(ent.slice(2), 16);
-      return Number.isFinite(cp) ? String.fromCodePoint(cp) : "";
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
     }
     if (ent.startsWith("#")) {
       const cp = parseInt(ent.slice(1), 10);
-      return Number.isFinite(cp) ? String.fromCodePoint(cp) : "";
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
     }
     return "";
   });
@@ -52,33 +55,55 @@ function isRelevantOfficeXml(name) {
 }
 
 function unzipOfficeXml(bytes) {
+  const files = {};
   let entriesSeen = 0;
-  let totalSize = 0;
-  const files = unzipSync(bytes, {
-    filter(file) {
-      entriesSeen += 1;
-      if (entriesSeen > MAX_ZIP_ENTRIES) {
-        throw new Error("Archive exceeds maximum entry limit (" + MAX_ZIP_ENTRIES + ").");
-      }
-      if (!isRelevantOfficeXml(file.name)) return false;
-      const orig = file.originalSize || 0;
-      if (orig > MAX_ENTRY_UNCOMPRESSED) {
-        throw new Error("Archive XML entry exceeds size limit: " + file.name);
-      }
-      totalSize += orig;
-      if (totalSize > MAX_TOTAL_UNCOMPRESSED) {
-        throw new Error("Archive decompressed XML size exceeds 25 MB safety limit.");
-      }
-      return true;
-    },
-  });
   let actualTotal = 0;
-  for (const data of Object.values(files)) {
-    actualTotal += data.byteLength;
-    if (actualTotal > MAX_TOTAL_UNCOMPRESSED) {
-      throw new Error("Archive decompressed XML size exceeds 25 MB safety limit.");
+  let fatalErr = null;
+
+  const unzipper = new Unzip((file) => {
+    if (fatalErr) return;
+    entriesSeen += 1;
+    if (entriesSeen > MAX_ZIP_ENTRIES) {
+      fatalErr = new Error("Archive exceeds maximum entry limit (" + MAX_ZIP_ENTRIES + ").");
+      return;
     }
-  }
+    if (!isRelevantOfficeXml(file.name)) return;
+    const chunks = [];
+    let entryBytes = 0;
+    file.ondata = (err, data, final) => {
+      if (fatalErr) return;
+      if (err) {
+        fatalErr = err;
+        return;
+      }
+      if (data && data.byteLength > 0) {
+        entryBytes += data.byteLength;
+        if (entryBytes > MAX_ENTRY_UNCOMPRESSED) {
+          fatalErr = new Error("Archive XML entry exceeds size limit: " + file.name);
+          return;
+        }
+        actualTotal += data.byteLength;
+        if (actualTotal > MAX_TOTAL_UNCOMPRESSED) {
+          fatalErr = new Error("Archive decompressed XML size exceeds 25 MB safety limit.");
+          return;
+        }
+        chunks.push(data);
+      }
+      if (final) {
+        const merged = new Uint8Array(entryBytes);
+        let off = 0;
+        for (const c of chunks) {
+          merged.set(c, off);
+          off += c.byteLength;
+        }
+        files[file.name] = merged;
+      }
+    };
+    file.start();
+  });
+  unzipper.register(UnzipInflate);
+  unzipper.push(bytes, true);
+  if (fatalErr) throw fatalErr;
   return files;
 }
 
@@ -101,14 +126,15 @@ function localName(tag) {
 
 function collectText(nodes, targetTagNames) {
   const out = [];
-  function walk(node) {
+  function walk(node, depth) {
+    if (depth > MAX_XML_DEPTH) return;
     if (typeof node === "string") {
       if (!targetTagNames) out.push(decodeEntities(node));
       return;
     }
     if (!node || typeof node !== "object") return;
     if (Array.isArray(node)) {
-      for (const item of node) walk(item);
+      for (const item of node) walk(item, depth + 1);
       return;
     }
     const ln = localName(node.tagName);
@@ -124,35 +150,36 @@ function collectText(nodes, targetTagNames) {
       if (Array.isArray(node.children)) {
         for (const ch of node.children) {
           if (typeof ch === "string") out.push(decodeEntities(ch));
-          else walk(ch);
+          else walk(ch, depth + 1);
         }
       }
       return;
     }
     if (Array.isArray(node.children)) {
-      for (const ch of node.children) walk(ch);
+      for (const ch of node.children) walk(ch, depth + 1);
     }
   }
-  walk(nodes);
+  walk(nodes, 0);
   return out.join("");
 }
 
 function findNodes(nodes, predicate) {
   const found = [];
-  function walk(node) {
+  function walk(node, depth) {
+    if (depth > MAX_XML_DEPTH) return;
     if (!node || typeof node !== "object") return;
     if (Array.isArray(node)) {
-      for (const item of node) walk(item);
+      for (const item of node) walk(item, depth + 1);
       return;
     }
     if (predicate(node)) {
       found.push(node);
     }
     if (Array.isArray(node.children)) {
-      for (const ch of node.children) walk(ch);
+      for (const ch of node.children) walk(ch, depth + 1);
     }
   }
-  walk(nodes);
+  walk(nodes, 0);
   return found;
 }
 
@@ -385,8 +412,10 @@ function parseXlsx(files) {
   const sections = [];
   const sheetNames = [];
   const tTags = new Set(["t"]);
+  let totalChars = 0;
 
-  for (const spec of sheetSpecs) {
+  for (const spec of sheetSpecs.slice(0, MAX_XLSX_SHEETS)) {
+    if (totalChars >= MAX_EXTRACTED_CHARS) break;
     sheetNames.push(spec.name);
     const tree = parseXml(readXmlText(files, spec.path));
     const rowNodes = findNodes(tree, (n) => localName(n.tagName) === "row");
@@ -394,7 +423,7 @@ function parseXlsx(files) {
     let truncatedRows = false;
 
     for (const row of rowNodes) {
-      if (csvLines.length >= MAX_CSV_ROWS_PER_SHEET) {
+      if (csvLines.length >= MAX_CSV_ROWS_PER_SHEET || totalChars >= MAX_EXTRACTED_CHARS) {
         truncatedRows = true;
         break;
       }
@@ -431,7 +460,9 @@ function parseXlsx(files) {
         nextCol = pos + 1;
       }
       if (rowVals.some((v) => v !== "")) {
-        csvLines.push(rowVals.map(csvEscape).join(","));
+        const line = rowVals.map(csvEscape).join(",");
+        csvLines.push(line);
+        totalChars += line.length + 1;
       }
     }
 
@@ -444,7 +475,10 @@ function parseXlsx(files) {
     });
   }
 
-  const fullText = sections.map((s) => "## Sheet: " + s.name + "\n" + s.text).join("\n\n");
+  let fullText = sections.map((s) => "## Sheet: " + s.name + "\n" + s.text).join("\n\n");
+  if (fullText.length > MAX_EXTRACTED_CHARS) {
+    fullText = fullText.slice(0, MAX_EXTRACTED_CHARS);
+  }
   return {
     kind: "xlsx",
     summary: sheetNames.length + " sheet(s): " + sheetNames.join(", "),

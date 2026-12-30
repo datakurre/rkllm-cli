@@ -2,6 +2,8 @@ from collections import Counter
 from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
+from rkllm.web_fetch import validate_public_url_syntax
+from rkllm.web_fetch import WebFetchError
 from typing import Any
 from urllib.parse import urlparse
 import json
@@ -13,9 +15,6 @@ import sqlite3
 import threading
 import time
 import uuid
-
-from rkllm.web_fetch import WebFetchError
-from rkllm.web_fetch import validate_public_url_syntax
 
 
 logger = logging.getLogger("rkllm.bookmarks")
@@ -86,6 +85,22 @@ _GENERIC_HOST_LABELS = frozenset(
         "www",
     }
 )
+
+
+def _ensure_private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def _chmod_private_file(path: Path) -> None:
+    try:
+        if path.exists():
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def default_bookmarks_dir() -> Path:
@@ -284,7 +299,7 @@ class BookmarkStore:
 
     def _init_db(self) -> None:
         try:
-            self.bookmarks_dir.mkdir(parents=True, exist_ok=True)
+            _ensure_private_dir(self.bookmarks_dir)
             db_path = self.bookmarks_dir / "bookmarks.db"
             conn = sqlite3.connect(str(db_path), check_same_thread=False)
             conn.row_factory = sqlite3.Row
@@ -305,6 +320,8 @@ class BookmarkStore:
                 """
             )
             conn.commit()
+            for suffix in ("", "-wal", "-shm"):
+                _chmod_private_file(self.bookmarks_dir / f"bookmarks.db{suffix}")
             self._db = conn
         except OSError:
             logger.warning(
@@ -386,10 +403,11 @@ class BookmarkStore:
         with self._lock:
             for row in rows:
                 try:
+                    canonical_url = normalize_bookmark_url(str(row["url"]))
                     tags = json.loads(row["tags_json"] or "[]")
                     bm = Bookmark(
                         id=str(row["id"]),
-                        url=str(row["url"]),
+                        url=canonical_url,
                         title=str(row["title"]),
                         description=str(row["description"] or ""),
                         tags=normalize_bookmark_tags(tags),
@@ -570,12 +588,14 @@ class BookmarkStore:
         min_score: float = DEFAULT_BOOKMARK_MIN_SCORE,
     ) -> list[BookmarkMatch]:
         """Hybrid RAG-like search over shared bookmarks (BM25 + prefix + char-trigram + host match)."""
-        clean_query = re.sub(r"\s+", " ", (query or "")).strip()
+        clean_query = re.sub(r"\s+", " ", (query or "")).strip()[:400]
         if not clean_query:
             return []
         clamped_limit = max(1, min(int(limit), 50))
         q_lower = clean_query.lower()
         q_tokens = _tokenize(clean_query)
+        unique_q_tokens = list(dict.fromkeys(q_tokens))[:32]
+        q_tokens = [t for t in q_tokens if t in set(unique_q_tokens)]
         q_trigrams = _char_trigrams(clean_query)
         q_tri_norm = (
             math.sqrt(sum(v * v for v in q_trigrams.values())) if q_trigrams else 0.0

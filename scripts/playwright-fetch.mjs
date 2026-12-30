@@ -50,6 +50,8 @@ async function launchChromium(chromium, opts) {
     "--proxy-bypass-list=<-loopback>",
     "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--disable-quic",
+    "--js-flags=--max-old-space-size=512",
     "--disable-gpu",
     "--disable-dev-shm-usage",
     "--disable-background-networking",
@@ -65,6 +67,11 @@ async function launchChromium(chromium, opts) {
   ];
 
   const forceNoSandbox = process.env.RKLLM_CHROMIUM_NO_SANDBOX === "1";
+  if (forceNoSandbox) {
+    process.stderr.write(
+      "[warn] rkllm-playwright-fetch: RKLLM_CHROMIUM_NO_SANDBOX=1 is active; Chromium renderer sandbox is disabled.\n"
+    );
+  }
   const launchOpts = {
     headless: true,
     handleSIGINT: false,
@@ -84,14 +91,60 @@ async function launchChromium(chromium, opts) {
     return await chromium.launch(launchOpts);
   } catch (err) {
     if (!forceNoSandbox && isSandboxLaunchError(err)) {
-      return await chromium.launch({
-        ...launchOpts,
-        args: [...baseArgs, "--no-sandbox"],
-      });
+      throw new Error(
+        "Chromium sandbox failed to initialize (enable unprivileged user namespaces on this host, or explicitly opt in with RKLLM_CHROMIUM_NO_SANDBOX=1)."
+      );
     }
     throw err;
   }
 }
+
+const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
+  "co.uk",
+  "org.uk",
+  "ac.uk",
+  "gov.uk",
+  "com.au",
+  "net.au",
+  "org.au",
+  "co.jp",
+  "ne.jp",
+  "or.jp",
+  "co.nz",
+  "com.br",
+  "com.cn",
+  "co.in",
+  "co.kr",
+  "com.sg",
+  "com.hk",
+  "co.za",
+  "com.mx",
+  "com.tw",
+  "github.io",
+  "gitlab.io",
+  "pages.dev",
+  "workers.dev",
+  "vercel.app",
+  "netlify.app",
+  "herokuapp.com",
+  "appspot.com",
+  "azurewebsites.net",
+  "cloudfront.net",
+  "amazonaws.com",
+  "firebaseapp.com",
+  "web.app",
+  "fly.dev",
+  "onrender.com",
+  "railway.app",
+  "blogspot.com",
+  "wordpress.com",
+  "tumblr.com",
+  "eu.org",
+  "ddns.net",
+  "duckdns.org",
+  "ngrok.io",
+  "ts.net",
+]);
 
 function hostsShareSite(hostA, hostB) {
   const a = String(hostA || "").trim().toLowerCase().replace(/\.+$/, "");
@@ -101,6 +154,17 @@ function hostsShareSite(hostA, hostB) {
   const partsA = a.split(".");
   const partsB = b.split(".");
   if (partsA.length < 2 || partsB.length < 2) return false;
+  const sufA = partsA.slice(-2).join(".");
+  const sufB = partsB.slice(-2).join(".");
+  if (MULTI_LABEL_PUBLIC_SUFFIXES.has(sufA) || MULTI_LABEL_PUBLIC_SUFFIXES.has(sufB)) {
+    return (
+      partsA.length >= 3 &&
+      partsB.length >= 3 &&
+      partsA[partsA.length - 1] === partsB[partsB.length - 1] &&
+      partsA[partsA.length - 2] === partsB[partsB.length - 2] &&
+      partsA[partsA.length - 3] === partsB[partsB.length - 3]
+    );
+  }
   return (
     partsA[partsA.length - 1] === partsB[partsB.length - 1] &&
     partsA[partsA.length - 2] === partsB[partsB.length - 2]
@@ -181,7 +245,12 @@ async function resolveAccessibleLocator(page, target, kind, timeoutMs) {
       candidates.push(page.getByText(q, { exact: false }));
     }
   }
-  candidates.push(page.locator(clean));
+  const hasDisallowedEnginePrefix = /^(?:xpath|internal|text|role|css|id|data-testid|data-test-id|data-test)=/i.test(
+    clean
+  ) || clean.includes(">>");
+  if (!hasDisallowedEnginePrefix) {
+    candidates.push(page.locator(clean));
+  }
 
   for (const loc of candidates) {
     try {
@@ -205,16 +274,44 @@ async function resolveAccessibleLocator(page, target, kind, timeoutMs) {
 }
 
 async function assertNotSensitiveInput(locator, actionType) {
-  const info = await locator
-    .evaluate((el) => {
-      const tag = (el.tagName || "").toLowerCase();
-      const type = (el.getAttribute("type") || "").toLowerCase();
-      return { tag, type };
-    })
-    .catch(() => ({ tag: "", type: "" }));
+  const info = await locator.evaluate((el) => {
+    const tag = (el.tagName || "").toLowerCase();
+    const type = (el.getAttribute("type") || "").toLowerCase();
+    return { tag, type };
+  });
   if (info.tag === "input" && (info.type === "password" || info.type === "file")) {
     throw new Error(
       `Blocked '${actionType}' on sensitive input[type="${info.type}"].`
+    );
+  }
+}
+
+async function assertActiveElementNotSensitive(page, actionType) {
+  const info = await page.evaluate(() => {
+    const el = document.activeElement;
+    if (!el) return { tag: "", type: "" };
+    return {
+      tag: (el.tagName || "").toLowerCase(),
+      type: (el.getAttribute("type") || "").toLowerCase(),
+    };
+  });
+  if (info.tag === "input" && (info.type === "password" || info.type === "file")) {
+    throw new Error(
+      `Blocked '${actionType}' on sensitive active input[type="${info.type}"].`
+    );
+  }
+}
+
+function assertPageStillOnAllowedSite(page, allowedSiteHost) {
+  let currentHost = "";
+  try {
+    currentHost = new URL(page.url()).hostname;
+  } catch {
+    currentHost = "";
+  }
+  if (!hostsShareSite(currentHost, allowedSiteHost)) {
+    throw new Error(
+      `Aborted action: page navigated off-site to '${currentHost || "unknown"}' (expected '${allowedSiteHost}').`
     );
   }
 }
@@ -232,7 +329,7 @@ async function settleAfterAction(page, deadline, maxSettleMs = 1800) {
   }
 }
 
-async function runDeclarativeActions(page, actions, deadline) {
+async function runDeclarativeActions(page, actions, deadline, allowedSiteHost) {
   const remainingMs = () => Math.max(300, deadline - Date.now());
   for (let i = 0; i < actions.length; i += 1) {
     const step = actions[i];
@@ -249,6 +346,8 @@ async function runDeclarativeActions(page, actions, deadline) {
       continue;
     }
 
+    assertPageStillOnAllowedSite(page, allowedSiteHost);
+
     if (stepType === "press") {
       const key = String(step.key || "").trim();
       if (!key) continue;
@@ -257,6 +356,7 @@ async function runDeclarativeActions(page, actions, deadline) {
         await assertNotSensitiveInput(loc, "press");
         await loc.press(key, { timeout: stepTimeout });
       } else {
+        await assertActiveElementNotSensitive(page, "press");
         await page.keyboard.press(key);
       }
       await settleAfterAction(page, deadline, 1500);
@@ -381,7 +481,27 @@ async function run() {
 
     const page = await context.newPage();
     let mainNavCount = 0;
-    let activeSiteHost = parsedInit.hostname;
+    const allowedSiteHost = parsedInit.hostname;
+
+    await context.addInitScript(() => {
+      try {
+        Object.defineProperty(globalThis, "WebSocket", {
+          configurable: false,
+          writable: false,
+          value: function BlockedWebSocket() {
+            throw new Error("WebSocket is disabled in browser fetch.");
+          },
+        });
+      } catch {}
+    });
+
+    if (typeof context.routeWebSocket === "function") {
+      await context.routeWebSocket("**/*", (ws) => {
+        try {
+          ws.close();
+        } catch {}
+      });
+    }
 
     await context.route("**/*", async (route) => {
       const request = route.request();
@@ -410,8 +530,7 @@ async function run() {
         const sameSite =
           allowSameSitePost &&
           method === "POST" &&
-          (hostsShareSite(parsedReq.hostname, activeSiteHost) ||
-            hostsShareSite(parsedReq.hostname, parsedInit.hostname));
+          hostsShareSite(parsedReq.hostname, allowedSiteHost);
         if (!sameSite) {
           await route.abort("blockedbyclient");
           return;
@@ -431,7 +550,6 @@ async function run() {
           await route.abort("blockedbyclient");
           return;
         }
-        activeSiteHost = parsedReq.hostname || activeSiteHost;
       }
 
       const rtype = String(request.resourceType() || "").toLowerCase();
@@ -439,6 +557,36 @@ async function run() {
         await route.abort("blockedbyclient");
         return;
       }
+
+      if (method === "POST") {
+        try {
+          const resp = await route.fetch({ maxRedirects: 0 });
+          const st = resp.status();
+          if (st >= 300 && st < 400) {
+            const locHeader = resp.headers()["location"] || "";
+            let locUrl;
+            try {
+              locUrl = new URL(locHeader, reqUrl);
+            } catch {
+              await route.abort("blockedbyclient");
+              return;
+            }
+            if (
+              (locUrl.protocol !== "http:" && locUrl.protocol !== "https:") ||
+              (parsedInit.protocol === "https:" && locUrl.protocol === "http:") ||
+              !hostsShareSite(locUrl.hostname, allowedSiteHost)
+            ) {
+              await route.abort("blockedbyclient");
+              return;
+            }
+          }
+          await route.fulfill({ response: resp });
+        } catch {
+          await route.abort("failed");
+        }
+        return;
+      }
+
       await route.continue();
     });
 
@@ -504,7 +652,7 @@ async function run() {
             return Array.from(seen);
           })
           .catch(() => []);
-        await runDeclarativeActions(page, actions, deadline);
+        await runDeclarativeActions(page, actions, deadline, allowedSiteHost);
       }
     }
 

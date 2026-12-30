@@ -28,6 +28,7 @@ import ctypes
 import hashlib
 import io
 import json
+import logging
 import math
 import numpy as np
 import os
@@ -54,9 +55,30 @@ DEFAULT_PARAKEET_MODEL_ID = "parakeet-tdt-0.6b-v3"
 DEFAULT_PARAKEET_DIRECT_MAX_SEC = 25.0
 DEFAULT_ASR_MIN_SAMPLE_RATE = 4000
 DEFAULT_ASR_MAX_SAMPLE_RATE = 384000
-_SAFE_AUDIO_SUFFIX_RE = re.compile(r"^\.[A-Za-z0-9]{1,10}$")
+_ALLOWED_AUDIO_SUFFIXES = frozenset(
+    {
+        ".wav",
+        ".mp3",
+        ".m4a",
+        ".mp4",
+        ".ogg",
+        ".opus",
+        ".flac",
+        ".webm",
+        ".aac",
+        ".amr",
+        ".aiff",
+        ".aif",
+        ".caf",
+        ".mkv",
+        ".mov",
+        ".wma",
+    }
+)
 _SAFE_ASR_LANG_RE = re.compile(r"^[A-Za-z0-9_-]{1,16}$")
 _ASR_PLACEHOLDER_RE = re.compile(r"\{(input|input_wav|output_dir|language|prompt)\}")
+
+logger = logging.getLogger("rkllm.audio")
 
 # Gemma-4 audio preprocessing parameters (mirroring rknn-llm audio_utils.h)
 GEMMA4_SAMPLE_RATE = 16000
@@ -264,7 +286,7 @@ def default_audio_tags(model_name: str) -> tuple[str, str, str]:
 
 def _sanitize_audio_suffix(filename: str | None, default: str = ".bin") -> str:
     suffix = Path(filename).suffix.lower() if filename else ""
-    if suffix and _SAFE_AUDIO_SUFFIX_RE.fullmatch(suffix):
+    if suffix in _ALLOWED_AUDIO_SUFFIXES:
         return suffix
     return default
 
@@ -285,9 +307,21 @@ def _resample_linear(
             f"Resampled audio length ({dst_len} samples) exceeds maximum allowed duration ({max_duration_sec:.0f}s).",
             status_code=413,
         )
-    src_x = np.linspace(0.0, float(pcm.size - 1), num=pcm.size, dtype=np.float64)
-    dst_x = np.linspace(0.0, float(pcm.size - 1), num=dst_len, dtype=np.float64)
-    return np.interp(dst_x, src_x, pcm.astype(np.float64)).astype(np.float32)
+    if dst_len == 1 or pcm.size == 1:
+        return np.full((dst_len,), float(pcm[0]), dtype=np.float32)
+
+    pcm_f32 = np.asarray(pcm, dtype=np.float32)
+    out = np.empty(dst_len, dtype=np.float32)
+    scale = float(pcm_f32.size - 1) / float(dst_len - 1)
+    chunk_size = 524_288
+    for start in range(0, dst_len, chunk_size):
+        end = min(dst_len, start + chunk_size)
+        pos = np.arange(start, end, dtype=np.float64) * scale
+        idx0 = np.floor(pos).astype(np.intp)
+        idx1 = np.minimum(idx0 + 1, pcm_f32.size - 1)
+        frac = (pos - idx0).astype(np.float32)
+        out[start:end] = pcm_f32[idx0] * (1.0 - frac) + pcm_f32[idx1] * frac
+    return out
 
 
 def _decode_wav_bytes(
@@ -473,8 +507,13 @@ def decode_audio_to_pcm16k(
         raise AudioError(exc.message, status_code=exc.status_code) from exc
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
+        logger.warning(
+            "ffmpeg audio decoding failed (exit %s): %s",
+            proc.returncode,
+            err[:400],
+        )
         raise AudioError(
-            f"Failed to decode audio with ffmpeg: {err or f'exit {proc.returncode}'}",
+            f"Failed to decode audio with ffmpeg (exit {proc.returncode}).",
             status_code=400,
         )
     pcm = np.frombuffer(proc.stdout, dtype="<f4").copy()

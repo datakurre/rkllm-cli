@@ -118,53 +118,50 @@ class RknnOutput(ctypes.Structure):
 
 
 def configure_rknn_lib(rknn_lib: ctypes.CDLL) -> ctypes.CDLL:
-    rknn_lib.rknn_init.argtypes = [
-        ctypes.POINTER(RknnContext),
-        ctypes.c_void_p,
-        ctypes.c_uint32,
-        ctypes.c_uint32,
-        ctypes.c_void_p,
-    ]
-    rknn_lib.rknn_init.restype = ctypes.c_int
-
-    rknn_lib.rknn_destroy.argtypes = [RknnContext]
-    rknn_lib.rknn_destroy.restype = ctypes.c_int
-
-    rknn_lib.rknn_set_core_mask.argtypes = [RknnContext, ctypes.c_int]
-    rknn_lib.rknn_set_core_mask.restype = ctypes.c_int
-
-    rknn_lib.rknn_query.argtypes = [
-        RknnContext,
-        ctypes.c_int,
-        ctypes.c_void_p,
-        ctypes.c_uint32,
-    ]
-    rknn_lib.rknn_query.restype = ctypes.c_int
-
-    rknn_lib.rknn_inputs_set.argtypes = [
-        RknnContext,
-        ctypes.c_uint32,
-        ctypes.POINTER(RknnInput),
-    ]
-    rknn_lib.rknn_inputs_set.restype = ctypes.c_int
-
-    rknn_lib.rknn_run.argtypes = [RknnContext, ctypes.c_void_p]
-    rknn_lib.rknn_run.restype = ctypes.c_int
-
-    rknn_lib.rknn_outputs_get.argtypes = [
-        RknnContext,
-        ctypes.c_uint32,
-        ctypes.POINTER(RknnOutput),
-        ctypes.c_void_p,
-    ]
-    rknn_lib.rknn_outputs_get.restype = ctypes.c_int
-
-    rknn_lib.rknn_outputs_release.argtypes = [
-        RknnContext,
-        ctypes.c_uint32,
-        ctypes.POINTER(RknnOutput),
-    ]
-    rknn_lib.rknn_outputs_release.restype = ctypes.c_int
+    specs = (
+        (
+            "rknn_init",
+            [
+                ctypes.POINTER(RknnContext),
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+            ],
+            ctypes.c_int,
+        ),
+        ("rknn_destroy", [RknnContext], ctypes.c_int),
+        ("rknn_set_core_mask", [RknnContext, ctypes.c_int], ctypes.c_int),
+        (
+            "rknn_query",
+            [RknnContext, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32],
+            ctypes.c_int,
+        ),
+        (
+            "rknn_inputs_set",
+            [RknnContext, ctypes.c_uint32, ctypes.POINTER(RknnInput)],
+            ctypes.c_int,
+        ),
+        ("rknn_run", [RknnContext, ctypes.c_void_p], ctypes.c_int),
+        (
+            "rknn_outputs_get",
+            [RknnContext, ctypes.c_uint32, ctypes.POINTER(RknnOutput), ctypes.c_void_p],
+            ctypes.c_int,
+        ),
+        (
+            "rknn_outputs_release",
+            [RknnContext, ctypes.c_uint32, ctypes.POINTER(RknnOutput)],
+            ctypes.c_int,
+        ),
+    )
+    for fn_name, argtypes, restype in specs:
+        fn = getattr(rknn_lib, fn_name)
+        try:
+            fn.argtypes = argtypes
+            fn.restype = restype
+        except AttributeError:
+            # Allow pure-Python mock objects with bound methods in tests.
+            pass
     return rknn_lib
 
 

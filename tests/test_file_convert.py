@@ -269,8 +269,17 @@ def test_libreoffice_document_conversion_and_batch_extraction(monkeypatch, tmp_p
 
     monkeypatch.setattr("rkllm.file_convert.find_libreoffice_binary", lambda: str(fake_soffice))
     monkeypatch.setattr("rkllm.batches.find_libreoffice_binary", lambda: str(fake_soffice))
+    monkeypatch.setattr("rkllm.file_convert.shutil.which", lambda name: None)
 
     ole2_header = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 64
+
+    # Without a real bwrap/firejail sandbox or explicit RKLLM_SANDBOX_MODE opt-in, LibreOffice fails closed.
+    monkeypatch.delenv("RKLLM_SANDBOX_MODE", raising=False)
+    with pytest.raises(BatchError):
+        extract_document_text_from_bytes(ole2_header, filename="memo.doc")
+
+    # Explicit RKLLM_SANDBOX_MODE=tini allows running inside tini-isolated subprocess when opted in.
+    monkeypatch.setenv("RKLLM_SANDBOX_MODE", "tini")
 
     # 1. Legacy .doc -> txt
     doc_txt = extract_document_text_from_bytes(ole2_header, filename="memo.doc")

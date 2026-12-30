@@ -1,7 +1,8 @@
-const CACHE_NAME = "rkllm-pwa-v23";
+const CACHE_NAME = "rkllm-pwa-v24";
 const CORE_STATIC_ASSETS = [
   "/",
   "/index.html",
+  "/app.js",
   "/sandbox.html",
   "/elm.js",
   "/manifest.webmanifest",
@@ -18,13 +19,66 @@ const OPTIONAL_VENDOR_ASSETS = [
   "/vendor/quickjs/emscripten-module.wasm",
   "/vendor/docs/docs-parser.js"
 ];
+const ALLOWED_STATIC_PATHS = new Set([
+  ...CORE_STATIC_ASSETS,
+  ...OPTIONAL_VENDOR_ASSETS
+]);
+
+function isAppShellPath(pathname) {
+  return pathname === "/" || pathname === "/index.html";
+}
+
+async function sanitizeShellResponse(response) {
+  const ct = (response.headers.get("Content-Type") || "").toLowerCase();
+  if (!ct.includes("text/html")) {
+    return response;
+  }
+  const html = await response.text();
+  const stripped = html.replace(
+    /(<meta\s+name=["']rkllm-harness-token["']\s+content=["'])[^"']*(["'])/gi,
+    "$1$2"
+  );
+  const headers = new Headers(response.headers);
+  headers.delete("Content-Length");
+  return new Response(stripped, {
+    status: response.status,
+    statusText: response.statusText,
+    headers
+  });
+}
+
+async function putStaticAsset(cache, cacheKey, response) {
+  const pathname = new URL(cacheKey, self.location.origin).pathname;
+  if (isAppShellPath(pathname)) {
+    const cleanResp = await sanitizeShellResponse(response);
+    await cache.put(cacheKey, cleanResp);
+    return;
+  }
+  const cc = (response.headers.get("Cache-Control") || "").toLowerCase();
+  if (cc.includes("no-store") || cc.includes("private") || response.headers.has("Set-Cookie")) {
+    return;
+  }
+  await cache.put(cacheKey, response);
+}
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then(async (cache) => {
-      await cache.addAll(CORE_STATIC_ASSETS);
+      await Promise.all(
+        CORE_STATIC_ASSETS.map(async (asset) => {
+          const resp = await fetch(asset, { cache: "no-store" });
+          if (resp.ok) {
+            await putStaticAsset(cache, asset, resp);
+          }
+        })
+      );
       await Promise.allSettled(
-        OPTIONAL_VENDOR_ASSETS.map((asset) => cache.add(asset))
+        OPTIONAL_VENDOR_ASSETS.map(async (asset) => {
+          const resp = await fetch(asset, { cache: "no-store" });
+          if (resp.ok) {
+            await putStaticAsset(cache, asset, resp);
+          }
+        })
       );
     }).then(() => self.skipWaiting())
   );
@@ -44,6 +98,8 @@ self.addEventListener("fetch", (event) => {
   if (
     event.request.method !== "GET" ||
     event.request.cache === "no-store" ||
+    url.origin !== self.location.origin ||
+    !ALLOWED_STATIC_PATHS.has(url.pathname) ||
     url.pathname.startsWith("/v1/") ||
     url.pathname === "/health" ||
     url.pathname.startsWith("/vendor/pyodide/") ||
@@ -53,16 +109,17 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
+  const cacheKey = url.pathname;
   event.respondWith(
     fetch(event.request)
       .then((response) => {
-        if (response.ok && url.origin === self.location.origin) {
+        if (response.ok) {
           const copy = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
+          caches.open(CACHE_NAME).then((cache) => putStaticAsset(cache, cacheKey, copy));
         }
         return response;
       })
-      .catch(() => caches.match(event.request))
+      .catch(() => caches.match(cacheKey))
   );
 });
 

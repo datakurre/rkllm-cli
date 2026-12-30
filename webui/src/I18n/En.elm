@@ -226,6 +226,10 @@ translations =
     , languageFi = "Suomi"
     , apiKey = "API Key"
     , apiKeyPlaceholder = "Bearer token"
+    , rememberApiKey = "Remember API key across sessions"
+    , helpRememberApiKey = "By default the API key is kept only for this browser tab session. Enable this to persist it in browser storage across restarts."
+    , approvalHostLabel = "Host:"
+    , approvalIdnWarning = "Internationalized domain (IDN / punycode) — verify host carefully"
     , contextBannerText =
         \pct usedStr maxStr autoTrim ->
             "Context "

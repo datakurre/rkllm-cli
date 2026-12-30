@@ -1,9 +1,4 @@
 from pathlib import Path
-from typing import Sequence
-import argparse
-import json
-import sys
-
 from rkllm.describe import DescribeError
 from rkllm.describe import format_results
 from tonttu import __version__
@@ -21,6 +16,10 @@ from tonttu.tasks import extract_pdf
 from tonttu.tasks import summarize_text
 from tonttu.tasks import SUPPORTED_SUMMARY_STYLES
 from tonttu.tasks import update_script
+from typing import Sequence
+import argparse
+import json
+import sys
 
 
 def _add_common_options(parser: argparse.ArgumentParser, *, suppress_defaults: bool) -> None:
@@ -178,8 +177,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ask.add_argument(
         "--confirm",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Prompt before executing each web_fetch/pdf_extract URL (default: on in interactive TTYs).",
+    )
+    p_ask.add_argument(
+        "-y",
+        "--yes",
         action="store_true",
-        help="Prompt before executing each web_fetch URL.",
+        help="Do not prompt before executing web_fetch/pdf_extract URLs (alias for --no-confirm).",
     )
     p_ask.add_argument(
         "--json",
@@ -447,9 +453,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.command == "ask":
             question = " ".join(args.question)
+            eff_confirm = (
+                False
+                if args.yes
+                else (args.confirm if args.confirm is not None else sys.stdin.isatty())
+            )
             on_call = (
                 (lambda name, url: sys.stderr.write(f"[tonttu] {name}: {url}\n"))
-                if args.verbose or args.confirm
+                if args.verbose or eff_confirm
                 else None
             )
             res = answer_with_web_fetch(
@@ -458,7 +469,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_rounds=args.max_rounds,
                 max_chars=args.max_chars,
                 on_tool_call=on_call,
-                confirm_fn=_confirm_web_fetch if args.confirm else None,
+                confirm_fn=_confirm_web_fetch if eff_confirm else None,
             )
             if args.json:
                 print(

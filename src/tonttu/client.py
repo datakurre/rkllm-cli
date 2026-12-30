@@ -5,6 +5,7 @@ from urllib.parse import urlparse
 import json
 import os
 import re
+import sys
 import urllib.error
 import urllib.request
 
@@ -111,6 +112,51 @@ def normalize_base_url(url: str) -> str:
     return cleaned
 
 
+_MAX_HTTP_RESPONSE_BYTES = 32 * 1024 * 1024
+_LOOPBACK_HTTP_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+class _SafeNoCrossOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old_p = urlparse(req.full_url)
+        new_p = urlparse(newurl)
+        if (
+            new_p.scheme not in ("http", "https")
+            or (old_p.scheme == "https" and new_p.scheme == "http")
+            or old_p.scheme != new_p.scheme
+            or old_p.netloc.lower() != new_p.netloc.lower()
+        ):
+            raise urllib.error.HTTPError(
+                newurl,
+                code,
+                "Blocked cross-origin or insecure HTTP redirect.",
+                headers,
+                fp,
+            )
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                for key in list(hdr_map.keys()):
+                    if key.lower() in ("authorization", "x-rkllm-harness-token"):
+                        del hdr_map[key]
+        return new_req
+
+
+def _warn_insecure_auth_url(url: str, headers: dict[str, str]) -> None:
+    has_secret = any(
+        k.lower() in ("authorization", "x-rkllm-harness-token") and str(v).strip()
+        for k, v in headers.items()
+    )
+    if not has_secret:
+        return
+    p = urlparse(url)
+    host = (p.hostname or "").lower()
+    if p.scheme == "http" and host not in _LOOPBACK_HTTP_HOSTS:
+        sys.stderr.write(
+            f"[warn] Sending API credentials over unencrypted HTTP to '{p.netloc}'.\n"
+        )
+
+
 def default_http_request(
     method: str,
     url: str,
@@ -119,13 +165,18 @@ def default_http_request(
     timeout: float,
 ) -> tuple[int, bytes]:
     """Perform an HTTP request using Python stdlib urllib."""
+    _warn_insecure_auth_url(url, headers)
     body = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    opener = urllib.request.build_opener(_SafeNoCrossOriginRedirectHandler())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return int(resp.status), resp.read()
+        with opener.open(req, timeout=timeout) as resp:
+            data = resp.read(_MAX_HTTP_RESPONSE_BYTES + 1)
+            if len(data) > _MAX_HTTP_RESPONSE_BYTES:
+                raise TonttuError(f"Response from {url} exceeded 32 MiB limit.")
+            return int(resp.status), data
     except urllib.error.HTTPError as exc:
-        return int(exc.code), exc.read()
+        return int(exc.code), exc.read(1024 * 1024)
     except urllib.error.URLError as exc:
         raise TonttuError(f"Failed to connect to {url}: {exc.reason}") from exc
     except OSError as exc:

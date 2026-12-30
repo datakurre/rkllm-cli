@@ -79,7 +79,9 @@ _BWRAP_RO_SYSTEM_PATHS = (
     "/etc/localtime",
 )
 
-# Safe raster image coders that ImageMagick may decode.
+# Safe raster image coders that ImageMagick may decode (must stay in sync with
+# the coder allowlist in `_HARDENED_IMAGEMAGICK_POLICY_XML`; camera-RAW coders
+# are deliberately excluded because the policy denies them).
 # Explicitly excludes SVG/MSVG/RSVG/MVG/MSL/URL/HTTP/HTTPS/FTP/EPHEMERAL/LABEL/CAPTION/TEXT/PDF/PS/EPS/XPS.
 _SAFE_IMAGEMAGICK_CODERS = frozenset(
     {
@@ -97,15 +99,6 @@ _SAFE_IMAGEMAGICK_CODERS = frozenset(
         "jp2",
         "psd",
         "exr",
-        "dng",
-        "cr2",
-        "nef",
-        "arw",
-        "orf",
-        "rw2",
-        "raf",
-        "pef",
-        "srw",
         "pnm",
         "ppm",
         "pgm",
@@ -220,6 +213,8 @@ _HARDENED_IMAGEMAGICK_POLICY_XML = """<?xml version="1.0" encoding="UTF-8"?>
   <policy domain="resource" name="height" value="16384" />
   <policy domain="resource" name="time" value="20" />
   <policy domain="resource" name="thread" value="2" />
+  <policy domain="resource" name="list-length" value="16" />
+  <policy domain="system" name="max-memory-request" value="128MiB" />
 </policymap>
 """
 
@@ -227,14 +222,23 @@ _HARDENED_IMAGEMAGICK_POLICY_XML = """<?xml version="1.0" encoding="UTF-8"?>
 _HARDENED_LIBREOFFICE_REGISTRY_XCU = """<?xml version="1.0" encoding="UTF-8"?>
 <oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema">
   <item oor:path="/org.openoffice.Office.Common/Security/Scripting">
-    <prop oor:name="DisableMacrosExecution" oor:op="fuse"><value>true</value></prop>
-    <prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop>
+    <prop oor:name="DisableMacrosExecution" oor:op="fuse" oor:finalized="true"><value>true</value></prop>
+    <prop oor:name="MacroSecurityLevel" oor:op="fuse" oor:finalized="true"><value>3</value></prop>
   </item>
   <item oor:path="/org.openoffice.Office.Common/Security/Scripting">
-    <prop oor:name="BlockUntrustedRefererLinks" oor:op="fuse"><value>true</value></prop>
+    <prop oor:name="BlockUntrustedRefererLinks" oor:op="fuse" oor:finalized="true"><value>true</value></prop>
   </item>
   <item oor:path="/org.openoffice.Office.Calc/Content/Update">
-    <prop oor:name="Link" oor:op="fuse"><value>2</value></prop>
+    <prop oor:name="Link" oor:op="fuse" oor:finalized="true"><value>2</value></prop>
+  </item>
+  <item oor:path="/org.openoffice.Office.Writer/Content/Update">
+    <prop oor:name="Link" oor:op="fuse" oor:finalized="true"><value>0</value></prop>
+  </item>
+  <item oor:path="/org.openoffice.Office.WriterWeb/Content/Update">
+    <prop oor:name="Link" oor:op="fuse" oor:finalized="true"><value>0</value></prop>
+  </item>
+  <item oor:path="/org.openoffice.Office.Java/VirtualMachine">
+    <prop oor:name="Enable" oor:op="fuse" oor:finalized="true"><value>false</value></prop>
   </item>
 </oor:items>
 """
@@ -400,11 +404,22 @@ def _build_firejail_argv(
         "--caps.drop=all",
         "--seccomp",
         f"--timeout={_format_firejail_timeout(timeout)}",
-        "--read-only=/etc",
+        "--private-etc=fonts,ld.so.cache,ld.so.conf,ld.so.conf.d,alternatives,localtime",
+        "--read-only=/",
         "--blacklist=/root",
     ]
-    if work_dir is not None:
-        argv.append(f"--private={work_dir.resolve()}")
+    work_str = str(work_dir.resolve()) if work_dir is not None else ""
+    # `--private-tmp` mounts an empty tmpfs over /tmp, which would hide a job
+    # directory created under /tmp (the default for tempfile). Only enable it when
+    # the job directory lives elsewhere (or when probing without a job directory).
+    if not work_str or not any(
+        work_str == p or work_str.startswith(p + "/") for p in ("/tmp", "/var/tmp")
+    ):
+        argv.append("--private-tmp")
+    if work_str:
+        # `--read-only=/` also covers the job directory; re-open it for writing.
+        argv.append(f"--read-write={work_str}")
+        argv.append(f"--private={work_str}")
     argv.append("--")
     argv.extend(cmd)
     return argv
@@ -698,6 +713,7 @@ def run_isolated_subprocess(
     max_stderr_bytes: int | None = DEFAULT_MAX_STDERR_BYTES,
     grace_seconds: float = 1.0,
     kill_pg_on_exit: bool = True,
+    require_sandbox: bool = False,
 ) -> SubprocessResult:
     """Run an external tool inside the strongest available Sailfish/Nix sandbox.
 
@@ -714,6 +730,12 @@ def run_isolated_subprocess(
     `PR_SET_NO_NEW_PRIVS` (except on setuid firejail, which sets NO_NEW_PRIVS
     itself), `start_new_session=True`, unlinked temp files for stdin/stdout/stderr
     with bounded output caps, and unconditional session + descendant tree teardown.
+
+    Fail-closed semantics: when `isolation_mode` (or `RKLLM_SANDBOX_MODE`)
+    explicitly requests `bwrap` or `firejail`, a missing binary or a missing
+    `work_dir` raises `FileConvertError` instead of silently weakening to tini/basic.
+    With `require_sandbox=True` the call also refuses to run unless the resolved
+    backend is a real sandbox (`bwrap` or `firejail`).
     """
     if not cmd:
         raise FileConvertError("Empty subprocess command.", status_code=500)
@@ -726,15 +748,22 @@ def run_isolated_subprocess(
         tini_bin=tini_bin,
     )
 
+    requested_mode = (
+        (isolation_mode or os.environ.get("RKLLM_SANDBOX_MODE") or "auto")
+        .strip()
+        .lower()
+    )
+    explicit_sandbox = requested_mode in ("bwrap", "firejail")
+
     sanitized_env = _build_sanitized_env(env)
     argv = list(cmd)
     used_tini = False
     actual_backend = "basic"
     apply_no_new_privs = True
 
-    if backend == "bwrap" and work_path is not None:
+    if backend == "bwrap":
         resolved_bwrap = bwrap_bin or find_bwrap_binary()
-        if resolved_bwrap:
+        if work_path is not None and resolved_bwrap:
             argv = _build_bwrap_argv(
                 resolved_bwrap,
                 cmd,
@@ -743,9 +772,20 @@ def run_isolated_subprocess(
                 env=sanitized_env,
             )
             actual_backend = "bwrap"
-    elif backend == "firejail" and work_path is not None:
+        elif explicit_sandbox:
+            raise FileConvertError(
+                "Sandbox mode 'bwrap' was requested but "
+                + (
+                    "the 'bwrap' binary is not available."
+                    if not resolved_bwrap
+                    else "this call has no job work_dir to bind."
+                )
+                + " Refusing to run unsandboxed.",
+                status_code=503,
+            )
+    elif backend == "firejail":
         resolved_fj = firejail_bin or find_firejail_binary()
-        if resolved_fj:
+        if work_path is not None and resolved_fj:
             argv = _build_firejail_argv(
                 resolved_fj, cmd, work_dir=work_path, timeout=timeout
             )
@@ -754,6 +794,17 @@ def run_isolated_subprocess(
             # exec would break its setuid transition (firejail itself drops root and
             # enables NO_NEW_PRIVS before running the target binary).
             apply_no_new_privs = False
+        elif explicit_sandbox:
+            raise FileConvertError(
+                "Sandbox mode 'firejail' was requested but "
+                + (
+                    "the 'firejail' binary is not available."
+                    if not resolved_fj
+                    else "this call has no job work_dir to bind."
+                )
+                + " Refusing to run unsandboxed.",
+                status_code=503,
+            )
 
     if actual_backend == "basic" and use_tini:
         resolved_tini = tini_bin if tini_bin is not None else find_tini_binary()
@@ -761,6 +812,15 @@ def run_isolated_subprocess(
             argv = [resolved_tini, "-s", "-g", "-p", "SIGTERM", "--", *argv]
             used_tini = True
             actual_backend = "tini"
+
+    if require_sandbox and actual_backend not in ("bwrap", "firejail"):
+        raise FileConvertError(
+            "This operation requires a real process sandbox (bubblewrap or firejail), "
+            f"but only '{actual_backend}' isolation is available. Install/enable "
+            "bubblewrap (user namespaces) or, if you accept the risk, opt in "
+            "explicitly with RKLLM_SANDBOX_MODE=tini (or basic/none).",
+            status_code=503,
+        )
 
     eff_fsize = max_fsize_bytes
     if max_stdout_bytes is not None and max_stdout_bytes > 0:
@@ -955,9 +1015,17 @@ def sniff_file_format(
     *,
     filename: str = "",
     mime_type: str = "",
+    magic_only: bool = False,
 ) -> SniffedFile:
-    """Identify true file kind/format by inspecting magic bytes first, then metadata."""
+    """Identify true file kind/format by inspecting magic bytes first, then metadata.
+
+    With `magic_only=True` the filename extension and MIME type are never used,
+    neither to refine a magic match nor as a fallback (use for security gates).
+    """
     head = raw_bytes[:1024]
+    if magic_only:
+        filename = ""
+        mime_type = ""
     suffix = Path(filename).suffix.lower() if filename else ""
     mt = (mime_type or "").split(";", 1)[0].strip().lower()
 
@@ -1034,11 +1102,8 @@ def sniff_file_format(
             kind="image", format="bmp", imagemagick_coder="bmp", mime_hint="image/bmp"
         )
     if head.startswith((b"II*\x00", b"MM\x00*")):
-        if suffix in _RASTER_EXTENSIONS_TO_FORMAT:
-            fmt, coder = _RASTER_EXTENSIONS_TO_FORMAT[suffix]
-            return SniffedFile(
-                kind="image", format=fmt, imagemagick_coder=coder, mime_hint="image/tiff"
-            )
+        # Camera-RAW coders are not allowed by the ImageMagick policy, so TIFF-based
+        # containers (DNG/CR2/NEF/...) are always decoded through the TIFF coder.
         return SniffedFile(
             kind="image", format="tiff", imagemagick_coder="tiff", mime_hint="image/tiff"
         )
@@ -1147,9 +1212,12 @@ def is_supported_raster_image(
     *,
     filename: str = "",
     mime_type: str = "",
+    magic_only: bool = False,
 ) -> bool:
     """Return True when the payload is a supported raster image (blocking SVG and non-images)."""
-    sniffed = sniff_file_format(raw_bytes, filename=filename, mime_type=mime_type)
+    sniffed = sniff_file_format(
+        raw_bytes, filename=filename, mime_type=mime_type, magic_only=magic_only
+    )
     return sniffed.kind == "image" and sniffed.format != "svg"
 
 
@@ -1334,6 +1402,11 @@ def convert_document_with_libreoffice(
     if not ext or not ext.startswith(".") or len(ext) > 12 or not ext[1:].isalnum():
         ext = f".{sniffed.format}" if sniffed.format.isalnum() else ".bin"
 
+    # LibreOffice parses complex untrusted formats; demand a real sandbox unless the
+    # operator explicitly opted in to weaker isolation via RKLLM_SANDBOX_MODE.
+    env_mode = (os.environ.get("RKLLM_SANDBOX_MODE") or "").strip().lower()
+    require_sandbox = env_mode not in ("tini", "none", "basic")
+
     with _LIBREOFFICE_SEMAPHORE:
         with tempfile.TemporaryDirectory(prefix="rkllm-lo-") as tmpdir:
             root = Path(tmpdir)
@@ -1398,6 +1471,7 @@ def convert_document_with_libreoffice(
                 tini_bin=tini_bin,
                 max_fsize_bytes=max(max_output_bytes * 2, 128 * 1024 * 1024),
                 kill_pg_on_exit=True,
+                require_sandbox=require_sandbox,
             )
             if res.timed_out:
                 raise FileConvertError(

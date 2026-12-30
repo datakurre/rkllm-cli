@@ -226,6 +226,10 @@ translations =
     , languageFi = "Suomi"
     , apiKey = "API-avain"
     , apiKeyPlaceholder = "Bearer-tunniste"
+    , rememberApiKey = "Muista API-avain istuntojen välillä"
+    , helpRememberApiKey = "Oletuksena API-avain säilytetään vain tämän välilehden istunnon ajan. Ota tämä käyttöön, jos haluat tallentaa sen selaimen muistiin uudelleenkäynnistysten yli."
+    , approvalHostLabel = "Palvelin:"
+    , approvalIdnWarning = "Kansainvälinen verkkotunnus (IDN / punycode) — tarkista osoite huolellisesti"
     , contextBannerText =
         \pct usedStr maxStr autoTrim ->
             "Konteksti "

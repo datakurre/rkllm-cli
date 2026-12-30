@@ -36,6 +36,7 @@ import socket
 import struct
 import time
 
+
 # --- SSRF & web_fetch tests ---
 
 
@@ -590,8 +591,13 @@ def test_server_tools_fetch_sandbox_csp_and_vendor_routes(tmp_path):
     auth_hdr = {"Authorization": "Bearer tok-123"}
 
     async def scenario(_unused):
+        s_h_min, _, b_h_min = await asgi_request(app, "GET", "/health")
+        assert s_h_min == 200
+        h_min = json.loads(b_h_min)
+        assert set(h_min.keys()) == {"status", "api_key_required", "webui", "webui_title"}
+
         s_h, h_h, b_h = await asgi_request(
-            app, "GET", "/health", headers={"Origin": "https://evil.example"}
+            app, "GET", "/health", headers={**auth_hdr, "Origin": "https://evil.example"}
         )
         assert s_h == 200
         assert h_h.get("access-control-allow-credentials") != "true"
@@ -668,8 +674,8 @@ def test_server_tools_fetch_sandbox_csp_and_vendor_routes(tmp_path):
         assert h_pw["cache-control"] == "no-cache"
         assert b_pw == py_wasm
 
-        # Tailscale Serve reverse-proxy (X-Forwarded-Host matching Origin) is allowed
-        s_pfwd, _, _ = await asgi_request(
+        # Untrusted proxy forwarding (default empty trusted_proxies) is rejected
+        s_pfwd_untrusted, _, _ = await asgi_request(
             app,
             "GET",
             "/vendor/pyodide/pyodide.asm.wasm",
@@ -680,7 +686,37 @@ def test_server_tools_fetch_sandbox_csp_and_vendor_routes(tmp_path):
                 "Origin": "https://mind2.example.ts.net",
             },
         )
+        assert s_pfwd_untrusted == 403
+
+        # Tailscale Serve reverse-proxy (X-Forwarded-Host + X-Forwarded-Proto matching Origin) is allowed when proxy is trusted
+        engine.config.trusted_proxies = ["127.0.0.1"]
+        s_pfwd_scheme_mismatch, _, _ = await asgi_request(
+            app,
+            "GET",
+            "/vendor/pyodide/pyodide.asm.wasm",
+            headers={
+                **auth_hdr,
+                "Host": "127.0.0.1:8080",
+                "X-Forwarded-Host": "mind2.example.ts.net",
+                "Origin": "https://mind2.example.ts.net",
+            },
+        )
+        assert s_pfwd_scheme_mismatch == 403
+
+        s_pfwd, _, _ = await asgi_request(
+            app,
+            "GET",
+            "/vendor/pyodide/pyodide.asm.wasm",
+            headers={
+                **auth_hdr,
+                "Host": "127.0.0.1:8080",
+                "X-Forwarded-Host": "mind2.example.ts.net",
+                "X-Forwarded-Proto": "https",
+                "Origin": "https://mind2.example.ts.net",
+            },
+        )
         assert s_pfwd == 200
+        engine.config.trusted_proxies = []
 
         # Versioned wheel gets private immutable Cache-Control
         s_pwhl, h_pwhl, b_pwhl = await asgi_request(
@@ -1438,7 +1474,7 @@ def test_server_offline_mode_and_pyodide_available(tmp_path, monkeypatch):
     auth_hdr = {"Authorization": "Bearer tok-offline"}
 
     async def scenario(_unused):
-        s_h, _, b_h = await asgi_request(app, "GET", "/health")
+        s_h, _, b_h = await asgi_request(app, "GET", "/health", headers=auth_hdr)
         assert s_h == 200
         h = json.loads(b_h)
         assert h["offline"] is True
@@ -1979,7 +2015,7 @@ def test_server_web_fetch_backend_config_and_endpoint(tmp_path):
     hdr = {"Authorization": "Bearer tok"}
 
     async def scenario_http(_unused):
-        s_h, _, b_h = await asgi_request(app_http, "GET", "/health")
+        s_h, _, b_h = await asgi_request(app_http, "GET", "/health", headers=hdr)
         assert s_h == 200
         h = json.loads(b_h)
         assert h["web_fetch"] is True
@@ -2411,7 +2447,7 @@ def test_server_web_search_endpoint_and_health(tmp_path):
     hdr = {"Authorization": "Bearer tok"}
 
     async def scenario(_unused):
-        s_h, _, b_h = await asgi_request(app, "GET", "/health")
+        s_h, _, b_h = await asgi_request(app, "GET", "/health", headers=hdr)
         assert s_h == 200
         h = json.loads(b_h)
         assert h["web_search"] is True
@@ -2465,7 +2501,7 @@ def test_server_web_search_endpoint_and_health(tmp_path):
     app_off = create_app(engine_off, web_searcher=stub_searcher)
 
     async def scenario_off(_unused):
-        s_h, _, b_h = await asgi_request(app_off, "GET", "/health")
+        s_h, _, b_h = await asgi_request(app_off, "GET", "/health", headers=hdr)
         assert s_h == 200
         assert json.loads(b_h)["web_search"] is False
 
@@ -2534,12 +2570,16 @@ def test_playwright_interactive_elements_and_webui_tool_guards(tmp_path):
     assert "extractTargetQueries" in pw_src
 
     index_html = (repo_root / "webui" / "index.html").read_text(encoding="utf-8")
-    assert "!availList.includes(name)" in index_html
-    assert 'name === "web_fetch" || name === "web_browse"' in index_html
-    assert 'reqBody.mode = "browser"' in index_html
-    assert "s.webFetchMode" not in index_html
+    assert '<script src="/app.js"></script>' in index_html
+    assert "<script>" not in index_html
+
+    app_js = (repo_root / "webui" / "app.js").read_text(encoding="utf-8")
+    assert "!availList.includes(name)" in app_js
+    assert 'name === "web_fetch" || name === "web_browse"' in app_js
+    assert 'reqBody.mode = "browser"' in app_js
+    assert "s.webFetchMode" not in app_js
     # Guard check must appear before dispatching web_search / run_js
-    assert index_html.index("!availList.includes(name)") < index_html.index(
+    assert app_js.index("!availList.includes(name)") < app_js.index(
         'if (name === "web_search")'
     )
 

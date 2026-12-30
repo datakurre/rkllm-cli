@@ -212,7 +212,11 @@ max_context_len = 8192
 
     async def scenario(_unused):
         # 1. Initial health & /v1/models list both configured models
-        s_h, _, b_h = await asgi_request(app, "GET", "/health")
+        s_h_min, _, b_h_min = await asgi_request(app, "GET", "/health")
+        assert s_h_min == 200
+        assert "model" not in json.loads(b_h_min)
+
+        s_h, _, b_h = await asgi_request(app, "GET", "/health", headers=auth)
         assert s_h == 200
         h = json.loads(b_h)
         assert h["model"] == "Qwen/Qwen3.5-9B"
@@ -299,7 +303,8 @@ max_context_len = 8192
         assert fake_llm.init_param.extend_param.base_domain_id == 0
         assert "<|turn>user\nHello Gemma<turn|>" in fake_llm.runs[-1]["prompt"]
 
-        s_h2, _, b_h2 = await asgi_request(app, "GET", "/health")
+        s_h2, _, b_h2 = await asgi_request(app, "GET", "/health", headers=auth)
+        assert s_h2 == 200
         h2 = json.loads(b_h2)
         assert h2["model"] == "google/gemma-4-12B-it"
         assert h2["chat_template"] == "gemma4"

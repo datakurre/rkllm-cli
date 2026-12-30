@@ -257,12 +257,18 @@ def read_rkllm_processes(
 
 
 def fetch_server_health(
-    url: str | None, timeout: float = 0.35
+    url: str | None,
+    timeout: float = 0.35,
+    *,
+    api_key: str | None = None,
 ) -> dict[str, Any] | None:
     if not url:
         return None
+    eff_key = api_key if api_key is not None else (os.environ.get("RKLLM_API_KEY") or "").strip()
+    headers = {"Authorization": f"Bearer {eff_key}"} if eff_key else {}
+    req = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status == 200:
                 return json.loads(resp.read().decode("utf-8"))
     except Exception:

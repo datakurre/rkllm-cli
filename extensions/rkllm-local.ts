@@ -114,7 +114,7 @@ function countIdentifierSpacingGlitches(filePath: string, content: string): numb
 		}
 		// Strip inline comments and string literals before scanning identifiers
 		const codeOnly = trimmed
-			.replace(/(['"`])(?:\\.|(?!\1).)*\1/g, '""')
+			.replace(/(['"`])(?:\\.|(?!\1)[^\\])*\1/g, '""')
 			.replace(/\/\/.*$/, "");
 		const underscoreSplits = codeOnly.match(/[A-Za-z0-9]_\s+[A-Za-z]/g);
 		if (underscoreSplits) glitches += underscoreSplits.length;
@@ -259,7 +259,7 @@ export default function rkllmLocal(pi: ExtensionAPI) {
 		if (!isRkllmProvider(ctx.model?.provider)) return;
 
 		if (isToolCallEventType("write", event)) {
-			const filePath = event.input.path.trim();
+			const filePath = typeof event.input.path === "string" ? event.input.path.trim() : "";
 			const content = event.input.content ?? "";
 			if (/\.$/.test(filePath)) {
 				const ext = inferExtensionHint(content);
@@ -288,7 +288,7 @@ export default function rkllmLocal(pi: ExtensionAPI) {
 			isToolCallEventType("edit", event) ||
 			isToolCallEventType("read", event)
 		) {
-			const filePath = event.input.path.trim();
+			const filePath = typeof event.input.path === "string" ? event.input.path.trim() : "";
 			if (/\.$/.test(filePath)) {
 				return {
 					block: true,
