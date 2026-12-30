@@ -108,6 +108,16 @@ _SPA_ROOT_RE = re.compile(
     r"""(?:id\s*=\s*["'](?:root|app|__next|__nuxt|svelte|ember-application)["']|data-reactroot|ng-app\b|window\.__INITIAL_STATE__|__NEXT_DATA__)""",
     flags=re.IGNORECASE,
 )
+_INVISIBLE_TEXT_RE = re.compile("[\u00ad\u200b\u200c\u200d\ufeff]")
+
+
+def _strip_invisible_text(text: str) -> str:
+    """Remove soft hyphens and zero-width characters that fragment tokenization."""
+    if not text:
+        return ""
+    return _INVISIBLE_TEXT_RE.sub("", text)
+
+
 DEFAULT_TIMEOUT_S = 10.0
 DEFAULT_BROWSER_TIMEOUT_S = 20.0
 DEFAULT_MAX_BYTES = 1_500_000
@@ -342,9 +352,10 @@ def _hosts_share_site(host_a: str, host_b: str) -> bool:
             # The registrable domain needs one more label than the public suffix.
             if len(parts) < 3:
                 return False
-    if ".".join(parts_a[-2:]) in _MULTI_LABEL_PUBLIC_SUFFIXES or ".".join(
-        parts_b[-2:]
-    ) in _MULTI_LABEL_PUBLIC_SUFFIXES:
+    if (
+        ".".join(parts_a[-2:]) in _MULTI_LABEL_PUBLIC_SUFFIXES
+        or ".".join(parts_b[-2:]) in _MULTI_LABEL_PUBLIC_SUFFIXES
+    ):
         return len(parts_a) >= 3 and len(parts_b) >= 3 and parts_a[-3:] == parts_b[-3:]
     return parts_a[-2:] == parts_b[-2:]
 
@@ -376,6 +387,8 @@ class WebFetchResult:
     truncated: bool
     rendered_with: str = "http"
     interactive_elements: list[str] = field(default_factory=list)
+    blocked_requests: list[dict[str, Any]] = field(default_factory=list)
+    browser_notes: list[str] = field(default_factory=list)
 
     @property
     def wrapped_content(self) -> str:
@@ -404,7 +417,7 @@ class WebFetchResult:
         )
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "url": self.url,
             "final_url": self.final_url,
             "status": self.status,
@@ -416,6 +429,11 @@ class WebFetchResult:
             "content": self.content,
             "wrapped_content": self.wrapped_content,
         }
+        if self.blocked_requests:
+            data["blocked_requests"] = list(self.blocked_requests)
+        if self.browser_notes:
+            data["browser_notes"] = list(self.browser_notes)
+        return data
 
 
 @dataclass
@@ -476,9 +494,12 @@ class WebSearchResult:
                     if not raw_title.lower().startswith("[bookmark]"):
                         raw_title = f"[Bookmark] {raw_title}"
                 else:
-                    raw_title = re.sub(
-                        r"^\s*\[bookmark\]\s*", "", raw_title, flags=re.IGNORECASE
-                    ).strip() or item.url.strip()
+                    raw_title = (
+                        re.sub(
+                            r"^\s*\[bookmark\]\s*", "", raw_title, flags=re.IGNORECASE
+                        ).strip()
+                        or item.url.strip()
+                    )
                 title = _clean(raw_title)
                 url = _clean(item.url.strip())
                 snippet = _clean(item.snippet.strip())
@@ -862,25 +883,91 @@ class _ReadableHTMLParser(HTMLParser):
         "table",
         "hr",
     }
+    _MAX_INLINE_LINKS = 40
+    _MAX_NAV_LINKS = 12
 
-    def __init__(self) -> None:
+    def __init__(self, *, base_url: str = "") -> None:
         super().__init__(convert_charrefs=True)
+        self._base_url = (base_url or "").strip()
+        self._base_host = (urlparse(self._base_url).hostname or "").lower()
+        self._base_no_frag = (
+            self._strip_fragment(self._base_url) if self._base_url else ""
+        )
         self._skip_depth = 0
+        self._nav_depth = 0
         self._in_title = False
         self._in_pre = False
         self._in_code = False
+        self._in_link = False
+        self._in_nav_link = False
+        self._link_url = ""
+        self._link_text_parts: list[str] = []
+        self._nav_link_url = ""
+        self._nav_link_text_parts: list[str] = []
+        self._inline_link_count = 0
+        self._seen_urls: set[str] = set()
+        self._nav_links: list[tuple[str, str]] = []
         self._title_parts: list[str] = []
         self._parts: list[str] = []
+
+    @staticmethod
+    def _strip_fragment(url: str) -> str:
+        parsed = urlparse(url)
+        return parsed._replace(fragment="").geturl()
+
+    def _resolve_link_url(self, raw_href: str) -> str:
+        href = (raw_href or "").strip()
+        if not href or href.startswith("#"):
+            return ""
+        lower = href.lower()
+        if lower.startswith(("javascript:", "mailto:", "tel:", "data:")):
+            return ""
+        if self._base_url:
+            resolved = urljoin(self._base_url, href)
+        else:
+            resolved = href
+        parsed = urlparse(resolved)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            return ""
+        if self._base_no_frag and self._strip_fragment(resolved) == self._base_no_frag:
+            return ""
+        return resolved
 
     def handle_starttag(self, tag: str, attrs) -> None:
         t = tag.lower()
         if t in self._SKIP_TAGS:
             self._skip_depth += 1
+            if t == "nav":
+                self._nav_depth += 1
             return
         if self._skip_depth > 0:
+            if (
+                self._nav_depth > 0
+                and t == "a"
+                and not self._in_nav_link
+                and len(self._nav_links) < self._MAX_NAV_LINKS
+            ):
+                attr_map = {k.lower(): (v or "") for k, v in attrs}
+                resolved = self._resolve_link_url(attr_map.get("href", ""))
+                if resolved and (
+                    not self._base_host
+                    or _hosts_share_site(
+                        urlparse(resolved).hostname or "", self._base_host
+                    )
+                ):
+                    self._in_nav_link = True
+                    self._nav_link_url = resolved
+                    self._nav_link_text_parts = []
             return
         if t == "title":
             self._in_title = True
+        elif t == "a" and not self._in_link:
+            attr_map = {k.lower(): (v or "") for k, v in attrs}
+            resolved = self._resolve_link_url(attr_map.get("href", ""))
+            if resolved:
+                self._in_link = True
+                self._link_url = resolved
+                self._link_text_parts = []
         elif t in ("h1", "h2", "h3", "h4", "h5", "h6"):
             level = int(t[1])
             self._parts.append(f"\n\n{'#' * level} ")
@@ -900,13 +987,54 @@ class _ReadableHTMLParser(HTMLParser):
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
         if t in self._SKIP_TAGS:
+            if t == "nav" and self._nav_depth > 0:
+                if self._in_nav_link:
+                    self._in_nav_link = False
+                    self._nav_link_url = ""
+                    self._nav_link_text_parts = []
+                self._nav_depth -= 1
             if self._skip_depth > 0:
                 self._skip_depth -= 1
             return
         if self._skip_depth > 0:
+            if t == "a" and self._in_nav_link:
+                self._in_nav_link = False
+                link_text = re.sub(
+                    r"\s+",
+                    " ",
+                    _strip_invisible_text("".join(self._nav_link_text_parts)),
+                ).strip()
+                link_url = self._nav_link_url
+                self._nav_link_url = ""
+                self._nav_link_text_parts = []
+                if (
+                    2 <= len(link_text) <= 60
+                    and link_text != link_url
+                    and link_url not in self._seen_urls
+                    and len(self._nav_links) < self._MAX_NAV_LINKS
+                ):
+                    self._seen_urls.add(link_url)
+                    self._nav_links.append((link_text.replace("]", "\\]"), link_url))
             return
         if t == "title":
             self._in_title = False
+        elif t == "a" and self._in_link:
+            self._in_link = False
+            link_text = re.sub(r"\s+", " ", "".join(self._link_text_parts)).strip()
+            link_url = self._link_url
+            self._link_url = ""
+            self._link_text_parts = []
+            if (
+                2 <= len(link_text) <= 100
+                and link_text != link_url
+                and self._inline_link_count < self._MAX_INLINE_LINKS
+            ):
+                safe_text = link_text.replace("]", "\\]")
+                self._parts.append(f"[{safe_text}]({link_url})")
+                self._inline_link_count += 1
+                self._seen_urls.add(link_url)
+            elif link_text:
+                self._parts.append(link_text)
         elif t in ("h1", "h2", "h3", "h4", "h5", "h6"):
             self._parts.append("\n\n")
         elif t == "pre":
@@ -920,20 +1048,29 @@ class _ReadableHTMLParser(HTMLParser):
 
     def handle_data(self, data: str) -> None:
         if self._skip_depth > 0:
+            if self._in_nav_link:
+                self._nav_link_text_parts.append(data)
             return
         if self._in_title:
-            self._title_parts.append(data)
+            self._title_parts.append(_strip_invisible_text(data))
             return
         if self._in_pre:
             self._parts.append(data)
         else:
-            collapsed = re.sub(r"[ \t\r\n]+", " ", data)
+            collapsed = re.sub(r"[ \t\r\n]+", " ", _strip_invisible_text(data))
             if collapsed:
-                self._parts.append(collapsed)
+                if self._in_link:
+                    self._link_text_parts.append(collapsed)
+                else:
+                    self._parts.append(collapsed)
 
     @property
     def title(self) -> str:
         return re.sub(r"\s+", " ", "".join(self._title_parts)).strip()
+
+    @property
+    def nav_links(self) -> list[tuple[str, str]]:
+        return list(self._nav_links)
 
     @property
     def markdown(self) -> str:
@@ -1125,9 +1262,89 @@ def _needs_browser_render(raw_html: str, extracted_text: str) -> bool:
         return False
     if _NOSCRIPT_JS_RE.search(raw_html) and text_len < 600:
         return True
-    if text_len < 240 and (_SPA_ROOT_RE.search(raw_html) or html_len >= 512):
+    if _SPA_ROOT_RE.search(raw_html) and text_len < 1200:
+        return True
+    if text_len < 240 and html_len >= 512:
         return True
     return False
+
+
+def _focus_extract_content(
+    body_text: str, query: str | None, max_chars: int
+) -> tuple[str, bool]:
+    """Focus extraction on sections matching query keywords when body_text exceeds max_chars."""
+    if len(body_text) <= max_chars:
+        return body_text, False
+    keywords = [
+        tok
+        for tok in re.findall(r"[0-9a-zäöåæøü]+", (query or "").lower())
+        if len(tok) >= 2
+    ]
+    if not keywords:
+        return body_text[:max_chars], True
+
+    blocks = [b.strip() for b in re.split(r"\n{2,}", body_text) if b.strip()]
+    if len(blocks) <= 1:
+        return body_text[:max_chars], True
+
+    scored: list[tuple[int, int]] = []
+    for idx, block in enumerate(blocks[1:], start=1):
+        low = block.lower()
+        unique_hits = sum(1 for kw in set(keywords) if kw in low)
+        if unique_hits == 0:
+            continue
+        freq_hits = sum(low.count(kw) for kw in set(keywords))
+        scored.append((unique_hits * 10 + min(freq_hits, 20), idx))
+
+    if not scored:
+        return body_text[:max_chars], True
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    intro = blocks[0][:400]
+    selected_indices: set[int] = {0}
+    used = len(intro)
+
+    for _score, idx in scored:
+        blk = blocks[idx]
+        add_len = len(blk) + 9  # "\n\n[...]\n\n" overhead
+        if used + add_len <= max_chars:
+            selected_indices.add(idx)
+            used += add_len
+
+    out_parts: list[str] = []
+    prev_idx = -1
+    for idx in sorted(selected_indices):
+        part = intro if idx == 0 else blocks[idx]
+        if prev_idx != -1 and idx > prev_idx + 1:
+            out_parts.append("[...]")
+        out_parts.append(part)
+        prev_idx = idx
+
+    focused = "\n\n".join(out_parts)
+    if len(focused) > max_chars:
+        focused = focused[:max_chars]
+    return focused, True
+
+
+def _append_suffix_within_budget(
+    body_text: str,
+    suffix_blocks: list[str],
+    max_chars: int,
+    *,
+    query: str | None = None,
+) -> tuple[str, bool]:
+    """Combine body_text with trailing diagnostic/nav/interactive blocks within max_chars."""
+    suffix = "".join(b for b in suffix_blocks if b)
+    if not suffix:
+        return _focus_extract_content(body_text, query, max_chars)
+
+    budget = max(250, max_chars - len(suffix))
+    trimmed_body, truncated = _focus_extract_content(body_text, query, budget)
+    combined = (trimmed_body + suffix).strip()
+    if len(combined) > max_chars:
+        combined = combined[:max_chars]
+        truncated = True
+    return combined, truncated
 
 
 class _SSRFGuardProxy:
@@ -1624,6 +1841,7 @@ def fetch_with_playwright(
     timeout: float = DEFAULT_BROWSER_TIMEOUT_S,
     max_redirects: int = DEFAULT_MAX_REDIRECTS,
     actions: list[dict[str, Any]] | None = None,
+    query: str | None = None,
     resolver=socket.getaddrinfo,
     playwright_bin: str | None = None,
     proxy_connect_fn=None,
@@ -1786,7 +2004,9 @@ def fetch_with_playwright(
 
             title = str(parsed.get("title") or "").strip()
             html_str = str(parsed.get("html") or "")
-            inner_text = str(parsed.get("inner_text") or "").strip()
+            inner_text = _strip_invisible_text(
+                str(parsed.get("inner_text") or "").strip()
+            )
             raw_interactive = parsed.get("interactive_elements")
             interactive_elements: list[str] = []
             if isinstance(raw_interactive, list):
@@ -1797,19 +2017,64 @@ def fetch_with_playwright(
                     if cleaned_item:
                         interactive_elements.append(cleaned_item[:160])
 
+            blocked_requests: list[dict[str, Any]] = []
+            raw_blocked = parsed.get("blocked_requests")
+            if isinstance(raw_blocked, list):
+                for br in raw_blocked[:10]:
+                    if isinstance(br, dict) and br.get("host"):
+                        blocked_requests.append(
+                            {
+                                "host": str(br.get("host") or "")[:120],
+                                "method": str(br.get("method") or "GET").upper()[:12],
+                                "resource_type": str(br.get("resource_type") or "")[
+                                    :32
+                                ],
+                                "reason": str(br.get("reason") or "")[:48],
+                                "count": max(1, int(br.get("count") or 1)),
+                            }
+                        )
+
+            nav_links: list[tuple[str, str]] = []
             if mime in ("text/html", "application/xhtml+xml"):
                 parsed_title = ""
                 parsed_md = ""
                 if html_str:
-                    parser = _ReadableHTMLParser()
+                    parser = _ReadableHTMLParser(base_url=final_url)
                     parser.feed(html_str)
                     parser.close()
                     parsed_title = parser.title
                     parsed_md = parser.markdown
+                    nav_links = parser.nav_links
                 title = title or parsed_title
                 text = parsed_md if parsed_md else inner_text
             else:
                 text = inner_text
+
+            browser_notes: list[str] = []
+            if blocked_requests:
+                summary_parts = []
+                for br in blocked_requests[:4]:
+                    detail = br["resource_type"] or br["method"]
+                    cnt = br["count"]
+                    suffix = f" x{cnt}" if cnt > 1 else ""
+                    summary_parts.append(f"{br['host']} ({detail}{suffix})")
+                browser_notes.append(
+                    "Blocked external API/realtime requests: "
+                    + ", ".join(summary_parts)
+                    + ". Live data from external APIs is blocked by browser security policy."
+                )
+            if norm_actions and parsed.get("actions_changed_page") is False:
+                browser_notes.append(
+                    "Actions completed without changing URL or visible page content. "
+                    "For autocomplete/search inputs, run fill alone first to inspect dropdown "
+                    "options in [Interactive elements], then chain fill + click on the exact option."
+                )
+
+            nav_block = ""
+            if nav_links:
+                nav_block = "\n\n[Navigation links]\n" + "\n".join(
+                    f"- [{lbl}]({href})" for lbl, href in nav_links
+                )
 
             interactive_block = ""
             if interactive_elements:
@@ -1817,20 +2082,18 @@ def fetch_with_playwright(
                     f"- {el}" for el in interactive_elements
                 )
 
-            truncated = False
-            if interactive_block:
-                budget = max(250, clamped_chars - len(interactive_block))
-                if len(text) > budget:
-                    text = text[:budget]
-                    truncated = True
-                text = (text + interactive_block).strip()
-                if len(text) > clamped_chars:
-                    text = text[:clamped_chars]
-                    truncated = True
-            else:
-                truncated = len(text) > clamped_chars
-                if truncated:
-                    text = text[:clamped_chars]
+            notes_block = ""
+            if browser_notes:
+                notes_block = "\n\n[Browser notes]\n" + "\n".join(
+                    f"- {n}" for n in browser_notes
+                )
+
+            text, truncated = _append_suffix_within_budget(
+                text,
+                [nav_block, interactive_block, notes_block],
+                clamped_chars,
+                query=query,
+            )
 
             return WebFetchResult(
                 url=url,
@@ -1842,6 +2105,8 @@ def fetch_with_playwright(
                 truncated=truncated,
                 rendered_with="browser",
                 interactive_elements=interactive_elements,
+                blocked_requests=blocked_requests,
+                browser_notes=browser_notes,
             )
     finally:
         _BROWSER_FETCH_SEMAPHORE.release()
@@ -1856,6 +2121,7 @@ def _invoke_browser_fetcher(
     timeout: float,
     max_redirects: int,
     actions: list[dict[str, Any]],
+    query: str | None = None,
     resolver,
 ) -> WebFetchResult:
     kwargs: dict[str, Any] = {
@@ -1873,6 +2139,8 @@ def _invoke_browser_fetcher(
             kwargs["max_redirects"] = max_redirects
         if actions and (has_var_kw or "actions" in sig.parameters):
             kwargs["actions"] = actions
+        if query and (has_var_kw or "query" in sig.parameters):
+            kwargs["query"] = query
     except (TypeError, ValueError):
         if actions:
             kwargs["actions"] = actions
@@ -1888,6 +2156,7 @@ def safe_web_fetch(
     max_redirects: int = DEFAULT_MAX_REDIRECTS,
     mode: str = "auto",
     actions: list[dict[str, Any]] | None = None,
+    query: str | None = None,
     resolver=socket.getaddrinfo,
     connection_factory=None,
     browser_fetcher=None,
@@ -1923,6 +2192,7 @@ def safe_web_fetch(
                 timeout=max(timeout, DEFAULT_BROWSER_TIMEOUT_S),
                 max_redirects=max_redirects,
                 actions=norm_actions,
+                query=query,
                 resolver=resolver,
             )
         return fetch_with_playwright(
@@ -1932,6 +2202,7 @@ def safe_web_fetch(
             timeout=max(timeout, DEFAULT_BROWSER_TIMEOUT_S),
             max_redirects=max_redirects,
             actions=norm_actions,
+            query=query,
             resolver=resolver,
         )
 
@@ -1946,13 +2217,15 @@ def safe_web_fetch(
     )
     mime = content_type.split(";", 1)[0].strip().lower()
     raw_text = _decode_body_text(body, content_type)
+    nav_links: list[tuple[str, str]] = []
     if mime in ("text/html", "application/xhtml+xml"):
-        parser = _ReadableHTMLParser()
+        parser = _ReadableHTMLParser(base_url=final_url)
         parser.feed(raw_text)
         parser.close()
         title, text = parser.title, parser.markdown
+        nav_links = parser.nav_links
     else:
-        title, text = "", raw_text.strip()
+        title, text = "", _strip_invisible_text(raw_text.strip())
 
     if (
         eff_mode == "auto"
@@ -1973,6 +2246,7 @@ def safe_web_fetch(
                         timeout=max(timeout, DEFAULT_BROWSER_TIMEOUT_S),
                         max_redirects=max_redirects,
                         actions=[],
+                        query=query,
                         resolver=resolver,
                     )
                 else:
@@ -1983,6 +2257,7 @@ def safe_web_fetch(
                         timeout=max(timeout, DEFAULT_BROWSER_TIMEOUT_S),
                         max_redirects=max_redirects,
                         actions=[],
+                        query=query,
                         resolver=resolver,
                     )
                 if len(browser_res.content.strip()) > len(text.strip()):
@@ -1996,6 +2271,8 @@ def safe_web_fetch(
                         truncated=browser_res.truncated,
                         rendered_with=browser_res.rendered_with or "browser",
                         interactive_elements=list(browser_res.interactive_elements),
+                        blocked_requests=list(browser_res.blocked_requests),
+                        browser_notes=list(browser_res.browser_notes),
                     )
             except WebFetchError as exc:
                 if exc.status_code == 403:
@@ -2008,9 +2285,17 @@ def safe_web_fetch(
                     exc.message,
                 )
 
-    truncated = len(text) > clamped_chars
-    if truncated:
-        text = text[:clamped_chars]
+    nav_block = ""
+    if nav_links:
+        nav_block = "\n\n[Navigation links]\n" + "\n".join(
+            f"- [{lbl}]({href})" for lbl, href in nav_links
+        )
+    text, truncated = _append_suffix_within_budget(
+        text,
+        [nav_block],
+        clamped_chars,
+        query=query,
+    )
     return WebFetchResult(
         url=url,
         final_url=final_url,

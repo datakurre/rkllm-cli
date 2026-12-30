@@ -594,10 +594,18 @@ def test_server_tools_fetch_sandbox_csp_and_vendor_routes(tmp_path):
         s_h_min, _, b_h_min = await asgi_request(app, "GET", "/health")
         assert s_h_min == 200
         h_min = json.loads(b_h_min)
-        assert set(h_min.keys()) == {"status", "api_key_required", "webui", "webui_title"}
+        assert set(h_min.keys()) == {
+            "status",
+            "api_key_required",
+            "webui",
+            "webui_title",
+        }
 
         s_h, h_h, b_h = await asgi_request(
-            app, "GET", "/health", headers={**auth_hdr, "Origin": "https://evil.example"}
+            app,
+            "GET",
+            "/health",
+            headers={**auth_hdr, "Origin": "https://evil.example"},
         )
         assert s_h == 200
         assert h_h.get("access-control-allow-credentials") != "true"
@@ -2592,3 +2600,156 @@ def test_playwright_interactive_elements_and_webui_tool_guards(tmp_path):
     assert "renderShortcutPrompt" in main_elm
     assert "RequireText" in main_elm
     assert "ToggleShortcutVoiceInput" in main_elm
+    assert "RetryFromMessage" in main_elm
+    assert "resolveJobMessageId" in main_elm
+    assert "currentDateLabel" in main_elm
+    assert "thinkingBudget" in main_elm
+
+    assert "pressSequentially" in pw_src
+    assert "blocked_requests" in pw_src
+    assert "actions_changed_page" in pw_src
+    assert 'root.querySelectorAll("div,li,a,span")' in pw_src
+    assert "getCurrentDateLabel" in app_js
+    assert "max_thinking_tokens" in app_js
+    assert "usage.timings" in app_js
+
+
+def test_readable_html_preserves_links_strips_soft_hyphens_and_focuses_query(tmp_path):
+    from rkllm.web_fetch import _needs_browser_render
+    from rkllm.web_fetch import _ReadableHTMLParser
+    from rkllm.web_fetch import fetch_with_playwright
+    from rkllm.web_fetch import safe_web_fetch
+    import stat
+    import sys
+
+    html = (
+        "<html><head><title>pikku\u00adVELI</title></head><body>"
+        "<nav><a href='/valtakadun-lounasbuffet/'>Lounaslistaan</a>"
+        "<a href='https://external.example/ad'>Ad</a></nav>"
+        "<main><h1>Val\u00adta\u00adka\u00addun lounas</h1>"
+        "<p>Katso <a href='/valtakadun-lounasbuffet/'>Lounas\u00adlistaan</a> "
+        "tai <a href='javascript:void(0)'>ignore</a>.</p></main></body></html>"
+    )
+    parser = _ReadableHTMLParser(base_url="https://www.pikkuveli.fi/")
+    parser.feed(html)
+    parser.close()
+    assert parser.title == "pikkuVELI"
+    assert "Valtakadun lounas" in parser.markdown
+    assert (
+        "[Lounaslistaan](https://www.pikkuveli.fi/valtakadun-lounasbuffet/)"
+        in parser.markdown
+    )
+    assert "javascript:" not in parser.markdown
+    assert any(
+        href == "https://www.pikkuveli.fi/valtakadun-lounasbuffet/"
+        for _lbl, href in parser.nav_links
+    )
+    assert all("external.example" not in href for _lbl, href in parser.nav_links)
+
+    # Focused query extraction keeps matching blocks and [Navigation links] within max_chars
+    long_html = (
+        "<html><body><nav><a href='/lunch'>Lunch Menu</a></nav><main>"
+        + "<h1>Welcome</h1><p>Intro text.</p>"
+        + "".join(
+            f"<p>Filler news paragraph {i} " + ("x " * 40) + "</p>" for i in range(15)
+        )
+        + "<h2>Wednesday 30.12.</h2><p>Mustajuurikeittoa ja paistettuja muikkuja.</p>"
+        + "</main></body></html>"
+    )
+
+    class _FakeResp:
+        def __init__(self, body_bytes: bytes):
+            self.status = 200
+            self._body = body_bytes
+            self._offset = 0
+
+        def getheader(self, name: str, default=None):
+            if name.lower() == "content-type":
+                return "text/html; charset=utf-8"
+            return default
+
+        def read(self, n: int = -1) -> bytes:
+            if self._offset >= len(self._body):
+                return b""
+            chunk = (
+                self._body[self._offset : self._offset + n]
+                if n > 0
+                else self._body[self._offset :]
+            )
+            self._offset += len(chunk)
+            return chunk
+
+    class _FakeConn:
+        def __init__(self, *args, **kwargs):
+            self.sock = None
+
+        def request(self, *args, **kwargs):
+            pass
+
+        def getresponse(self):
+            return _FakeResp(long_html.encode("utf-8"))
+
+        def close(self):
+            pass
+
+    def fake_resolver(host, port, type=0):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    res = safe_web_fetch(
+        "https://public.example/",
+        max_chars=700,
+        mode="http",
+        query="Wednesday muikkuja",
+        resolver=fake_resolver,
+        connection_factory=lambda scheme, host, ip, port, timeout: _FakeConn(),
+    )
+    assert res.truncated is True
+    assert "muikkuja" in res.content
+    assert "[Navigation links]" in res.content
+    assert "[Lunch Menu](https://public.example/lunch)" in res.content
+
+    # _needs_browser_render detects SPA shell even with ~500 chars of static instructions
+    spa_with_text = (
+        "<html><body><div id='root'>"
+        + ("Syötä hakukenttään aseman nimi. " * 16)
+        + "</div><script src='/app.js'></script></body></html>"
+    )
+    assert (
+        _needs_browser_render(spa_with_text, "Syötä hakukenttään aseman nimi. " * 16)
+        is True
+    )
+
+    # fetch_with_playwright surfaces [Browser notes] for blocked external APIs and unchanged actions
+    helper = tmp_path / "fake-pw-notes"
+    helper.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "req = json.loads(sys.stdin.read())\n"
+        "print(json.dumps({\n"
+        "    'ok': True,\n"
+        "    'final_url': req['url'],\n"
+        "    'status': 200,\n"
+        "    'content_type': 'text/html',\n"
+        "    'title': 'SPA',\n"
+        "    'html': '<main><p>Search form</p></main>',\n"
+        "    'inner_text': 'Search form',\n"
+        "    'interactive_elements': ['input \"Search\"'],\n"
+        "    'blocked_requests': [{'host': 'api.example.com', 'method': 'POST', 'resource_type': 'xhr', 'reason': 'cross_site_or_write_blocked', 'count': 2}],\n"
+        "    'actions_changed_page': False,\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+    helper.chmod(helper.stat().st_mode | stat.S_IXUSR)
+
+    pw_res = fetch_with_playwright(
+        "https://public.example/spa",
+        actions=[{"type": "fill", "target": "Search", "value": "Turku"}],
+        resolver=fake_resolver,
+        playwright_bin=str(helper),
+    )
+    assert "[Browser notes]" in pw_res.content
+    assert "api.example.com" in pw_res.content
+    assert "without changing URL or visible page content" in pw_res.content
+    assert pw_res.wrapped_content.startswith(
+        '<untrusted_web_content url="https://public.example/spa">'
+    )

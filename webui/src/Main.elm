@@ -171,6 +171,7 @@ maxToolRounds =
 type alias Flags =
     { savedState : Maybe PersistedState
     , nowMs : Int
+    , currentDateLabel : String
     , browserLanguages : List String
     , harnessToken : String
     , sessionApiKey : String
@@ -258,6 +259,7 @@ type alias Settings =
     , enableThinking : Bool
     , temperature : String
     , maxTokens : String
+    , thinkingBudget : String
     , apiKey : String
     , rememberApiKey : Bool
     , enableWebFetch : Bool
@@ -315,6 +317,9 @@ type alias MessageStats =
     , cachedTokens : Int
     , completionTokens : Int
     , elapsedMs : Int
+    , queueMs : Int
+    , prefillMs : Int
+    , decodeMs : Int
     }
 
 
@@ -349,6 +354,8 @@ type alias ChatMessage =
     , toolCallId : Maybe String
     , toolName : Maybe String
     , toolOk : Bool
+    , toolRenderedWith : String
+    , toolElapsedMs : Int
     , images : List String
     , generatedFiles : List GeneratedFile
     , photoRefs : List ChatPhotoRef
@@ -679,6 +686,7 @@ type alias Model =
     , bookmarkSearchQuery : String
     , bookmarkModal : Maybe BookmarkModalState
     , harnessToken : String
+    , currentDateLabel : String
     }
 
 
@@ -688,6 +696,7 @@ defaultSettings =
     , enableThinking = True
     , temperature = ""
     , maxTokens = ""
+    , thinkingBudget = ""
     , apiKey = ""
     , rememberApiKey = False
     , enableWebFetch = True
@@ -778,6 +787,7 @@ init rawFlags =
                 |> Result.withDefault
                     { savedState = Nothing
                     , nowMs = 1
+                    , currentDateLabel = ""
                     , browserLanguages = [ "en" ]
                     , harnessToken = ""
                     , sessionApiKey = ""
@@ -862,6 +872,7 @@ init rawFlags =
             , draft = ""
             , settings = initState.settings
             , browserLanguages = flags.browserLanguages
+            , currentDateLabel = flags.currentDateLabel
             , health = HealthLoading
             , pyodidePackages = Nothing
             , switchingModel = Nothing
@@ -1006,7 +1017,7 @@ type Msg
     | DownloadChatPhotoMetadata String String
     | DownloadRawOutput String String String
     | NewChat
-    | RetryPrompt Int
+    | RetryFromMessage Int
     | ForkAtMessage Int
     | SelectChat String
     | CloseChatTab String
@@ -1029,6 +1040,7 @@ type Msg
     | UpdateSystemPrompt String
     | UpdateTemperature String
     | UpdateMaxTokens String
+    | UpdateThinkingBudget String
     | UpdateApiKey String
     | ToggleRememberApiKey
     | HarnessTokenUpdated String
@@ -2316,17 +2328,34 @@ update msg model =
                     if not (List.isEmpty pendingCalls) && updated.toolRound < maxToolRounds then
                         processNextToolCall { updated | toolQueue = pendingCalls }
 
-                    else
+                    else if not (List.isEmpty pendingCalls) && updated.toolRound >= maxToolRounds then
                         let
-                            finalModel =
-                                if not (List.isEmpty pendingCalls) then
-                                    { updated | statusNotice = Just (t.maxToolRoundsReached maxToolRounds) }
+                            synthAssistant =
+                                emptyAssistantMessage updated.nextMsgId
 
-                                else
-                                    updated
+                            synthConvs =
+                                List.map
+                                    (\c ->
+                                        if c.id == updated.activeId then
+                                            { c | messages = c.messages ++ [ synthAssistant ] }
+
+                                        else
+                                            c
+                                    )
+                                    updated.conversations
+
+                            synthModel =
+                                { updated
+                                    | conversations = synthConvs
+                                    , nextMsgId = updated.nextMsgId + 1
+                                    , statusNotice = Just (t.maxToolRoundsReached maxToolRounds)
+                                }
                         in
-                        maybeRunNextQueued finalModel
-                            (Cmd.batch [ persist finalModel, fetchHealth (effectiveApiKey finalModel), scrollBottom False ])
+                        launchAssistantStream False synthAssistant.id synthModel
+
+                    else
+                        maybeRunNextQueued updated
+                            (Cmd.batch [ persist updated, fetchHealth (effectiveApiKey updated), scrollBottom False ])
 
                 Ok (StreamAborted elapsedMs) ->
                     let
@@ -2345,6 +2374,9 @@ update msg model =
                                                         , cachedTokens = 0
                                                         , completionTokens = 0
                                                         , elapsedMs = elapsedMs
+                                                        , queueMs = 0
+                                                        , prefillMs = 0
+                                                        , decodeMs = 0
                                                         }
                                         in
                                         { m | stats = Just { existing | elapsedMs = elapsedMs } }
@@ -2428,6 +2460,8 @@ update msg model =
                                 , name = pending.call.name
                                 , ok = False
                                 , output = deniedText
+                                , renderedWith = ""
+                                , elapsedMs = 0
                                 , images = []
                                 , generatedFiles = []
                                 }
@@ -2478,19 +2512,14 @@ update msg model =
                                     in
                                     ( Just ( activeCall.name, res.output ), cnt, out )
 
-                            displayToolName =
-                                if String.isEmpty (String.trim res.renderedWith) then
-                                    activeCall.name
-
-                                else
-                                    activeCall.name ++ " · " ++ String.trim res.renderedWith
-
                             withResult =
                                 appendToolResultMessage
                                     { callId = res.callId
-                                    , name = displayToolName
+                                    , name = activeCall.name
                                     , ok = res.ok
                                     , output = annotatedOutput
+                                    , renderedWith = String.trim res.renderedWith
+                                    , elapsedMs = res.elapsedMs
                                     , images = safeImages
                                     , generatedFiles = safeFiles
                                     }
@@ -2914,7 +2943,7 @@ update msg model =
                 in
                 (updated, Cmd.batch [ persist updated, resetPythonSandbox () ])
 
-        RetryPrompt userMsgId ->
+        RetryFromMessage targetMsgId ->
             let
                 conv =
                     activeConversation model
@@ -2923,66 +2952,277 @@ update msg model =
                 ( model, Cmd.none )
 
             else
-                case List.head (List.filter (\m -> m.id == userMsgId && m.role == UserRole) conv.messages) of
+                let
+                    takeBefore tId msgs =
+                        case msgs of
+                            [] ->
+                                []
+
+                            m :: rest ->
+                                if m.id == tId then
+                                    []
+
+                                else
+                                    m :: takeBefore tId rest
+
+                    countAssistantTurnsSinceLastUser msgs =
+                        let
+                            step m acc =
+                                if m.role == UserRole then
+                                    0
+
+                                else if m.role == AssistantRole then
+                                    acc + 1
+
+                                else
+                                    acc
+                        in
+                        List.foldl step 0 msgs
+
+                    latestUserText msgs =
+                        msgs
+                            |> List.reverse
+                            |> List.filter (\m -> m.role == UserRole)
+                            |> List.head
+                            |> Maybe.map .content
+                            |> Maybe.withDefault model.lastUserPrompt
+                in
+                case List.head (List.filter (\m -> m.id == targetMsgId) conv.messages) of
                     Nothing ->
                         ( model, Cmd.none )
 
-                    Just targetUserMsg ->
-                        let
-                            takeBefore targetId msgs =
-                                case msgs of
-                                    [] ->
-                                        []
+                    Just targetMsg ->
+                        case targetMsg.role of
+                            UserRole ->
+                                let
+                                    prefixMsgs =
+                                        takeBefore targetMsgId conv.messages
 
-                                    m :: rest ->
-                                        if m.id == targetId then
-                                            []
+                                    newUserMsg =
+                                        { targetMsg | id = model.nextMsgId }
 
-                                        else
-                                            m :: takeBefore targetId rest
+                                    newAssistantMsg =
+                                        emptyAssistantMessage (model.nextMsgId + 1)
 
-                            prefixMsgs =
-                                takeBefore userMsgId conv.messages
+                                    updatedConvs =
+                                        List.map
+                                            (\c ->
+                                                if c.id == model.activeId then
+                                                    { c
+                                                        | messages = prefixMsgs ++ [ newUserMsg, newAssistantMsg ]
+                                                        , queuedPrompts = []
+                                                    }
 
-                            newUserMsg =
-                                { targetUserMsg | id = model.nextMsgId }
+                                                else
+                                                    c
+                                            )
+                                            model.conversations
 
-                            newAssistantMsg =
-                                emptyAssistantMessage (model.nextMsgId + 1)
+                                    updatedModel =
+                                        { model
+                                            | conversations = updatedConvs
+                                            , nextMsgId = model.nextMsgId + 2
+                                            , streaming = True
+                                            , runningTool = Nothing
+                                            , toolQueue = []
+                                            , pendingApproval = Nothing
+                                            , toolRound = 0
+                                            , lastUserPrompt = targetMsg.content
+                                            , errorBanner = Nothing
+                                            , statusNotice = Nothing
+                                            , lastDeletedChat = Nothing
+                                            , copiedBlockId = Nothing
+                                            , lastToolError = Nothing
+                                            , consecutiveSameToolError = 0
+                                        }
+                                in
+                                launchAssistantStream True newAssistantMsg.id updatedModel
 
-                            updatedConvs =
-                                List.map
-                                    (\c ->
-                                        if c.id == model.activeId then
-                                            { c
-                                                | messages = prefixMsgs ++ [ newUserMsg, newAssistantMsg ]
-                                                , queuedPrompts = []
+                            AssistantRole ->
+                                let
+                                    prefixMsgs =
+                                        takeBefore targetMsgId conv.messages
+
+                                    priorRounds =
+                                        countAssistantTurnsSinceLastUser prefixMsgs
+
+                                    newAssistantMsg =
+                                        emptyAssistantMessage model.nextMsgId
+
+                                    updatedConvs =
+                                        List.map
+                                            (\c ->
+                                                if c.id == model.activeId then
+                                                    { c
+                                                        | messages = prefixMsgs ++ [ newAssistantMsg ]
+                                                        , queuedPrompts = []
+                                                    }
+
+                                                else
+                                                    c
+                                            )
+                                            model.conversations
+
+                                    updatedModel =
+                                        { model
+                                            | conversations = updatedConvs
+                                            , nextMsgId = model.nextMsgId + 1
+                                            , streaming = True
+                                            , runningTool = Nothing
+                                            , toolQueue = []
+                                            , pendingApproval = Nothing
+                                            , toolRound = min priorRounds (max 0 (maxToolRounds - 1))
+                                            , lastUserPrompt = latestUserText prefixMsgs
+                                            , errorBanner = Nothing
+                                            , statusNotice = Nothing
+                                            , lastDeletedChat = Nothing
+                                            , copiedBlockId = Nothing
+                                            , lastToolError = Nothing
+                                            , consecutiveSameToolError = 0
+                                        }
+                                in
+                                launchAssistantStream True newAssistantMsg.id updatedModel
+
+                            ToolRole ->
+                                let
+                                    prefixMsgs =
+                                        takeBefore targetMsgId conv.messages
+
+                                    maybeIssuingAssistant =
+                                        prefixMsgs
+                                            |> List.reverse
+                                            |> List.filter (\m -> m.role == AssistantRole)
+                                            |> List.head
+
+                                    dropUntilMatch calls =
+                                        case calls of
+                                            [] ->
+                                                []
+
+                                            tc :: rest ->
+                                                let
+                                                    matchesId =
+                                                        case targetMsg.toolCallId of
+                                                            Just cid ->
+                                                                not (String.isEmpty cid) && tc.id == cid
+
+                                                            Nothing ->
+                                                                False
+
+                                                    matchesName =
+                                                        case targetMsg.toolName of
+                                                            Just tn ->
+                                                                tc.name == tn
+
+                                                            Nothing ->
+                                                                False
+                                                in
+                                                if matchesId || (targetMsg.toolCallId == Nothing && matchesName) then
+                                                    tc :: rest
+
+                                                else
+                                                    dropUntilMatch rest
+
+                                    remainingCalls =
+                                        case maybeIssuingAssistant of
+                                            Just am ->
+                                                dropUntilMatch am.toolCalls
+
+                                            Nothing ->
+                                                []
+                                in
+                                if not (List.isEmpty remainingCalls) then
+                                    let
+                                        priorRounds =
+                                            case maybeIssuingAssistant of
+                                                Just am ->
+                                                    countAssistantTurnsSinceLastUser (takeBefore am.id prefixMsgs)
+
+                                                Nothing ->
+                                                    0
+
+                                        updatedConvs =
+                                            List.map
+                                                (\c ->
+                                                    if c.id == model.activeId then
+                                                        { c
+                                                            | messages = prefixMsgs
+                                                            , queuedPrompts = []
+                                                        }
+
+                                                    else
+                                                        c
+                                                )
+                                                model.conversations
+
+                                        updatedModel =
+                                            { model
+                                                | conversations = updatedConvs
+                                                , streaming = False
+                                                , runningTool = Nothing
+                                                , toolQueue = remainingCalls
+                                                , pendingApproval = Nothing
+                                                , toolRound = min priorRounds (max 0 (maxToolRounds - 1))
+                                                , lastUserPrompt = latestUserText prefixMsgs
+                                                , errorBanner = Nothing
+                                                , statusNotice = Nothing
+                                                , lastDeletedChat = Nothing
+                                                , copiedBlockId = Nothing
+                                                , lastToolError = Nothing
+                                                , consecutiveSameToolError = 0
                                             }
+                                    in
+                                    processNextToolCall updatedModel
 
-                                        else
-                                            c
-                                    )
-                                    model.conversations
+                                else
+                                    case maybeIssuingAssistant of
+                                        Just am ->
+                                            let
+                                                asstPrefix =
+                                                    takeBefore am.id conv.messages
 
-                            updatedModel =
-                                { model
-                                    | conversations = updatedConvs
-                                    , nextMsgId = model.nextMsgId + 2
-                                    , streaming = True
-                                    , runningTool = Nothing
-                                    , toolQueue = []
-                                    , pendingApproval = Nothing
-                                    , toolRound = 0
-                                    , lastUserPrompt = targetUserMsg.content
-                                    , errorBanner = Nothing
-                                    , statusNotice = Nothing
-                                    , lastDeletedChat = Nothing
-                                    , copiedBlockId = Nothing
-                                    , lastToolError = Nothing
-                                    , consecutiveSameToolError = 0
-                                }
-                        in
-                        launchAssistantStream True newAssistantMsg.id updatedModel
+                                                priorRounds =
+                                                    countAssistantTurnsSinceLastUser asstPrefix
+
+                                                newAssistantMsg =
+                                                    emptyAssistantMessage model.nextMsgId
+
+                                                updatedConvs =
+                                                    List.map
+                                                        (\c ->
+                                                            if c.id == model.activeId then
+                                                                { c
+                                                                    | messages = asstPrefix ++ [ newAssistantMsg ]
+                                                                    , queuedPrompts = []
+                                                                }
+
+                                                            else
+                                                                c
+                                                        )
+                                                        model.conversations
+
+                                                updatedModel =
+                                                    { model
+                                                        | conversations = updatedConvs
+                                                        , nextMsgId = model.nextMsgId + 1
+                                                        , streaming = True
+                                                        , runningTool = Nothing
+                                                        , toolQueue = []
+                                                        , pendingApproval = Nothing
+                                                        , toolRound = min priorRounds (max 0 (maxToolRounds - 1))
+                                                        , lastUserPrompt = latestUserText asstPrefix
+                                                        , errorBanner = Nothing
+                                                        , statusNotice = Nothing
+                                                        , lastDeletedChat = Nothing
+                                                        , copiedBlockId = Nothing
+                                                        , lastToolError = Nothing
+                                                        , consecutiveSameToolError = 0
+                                                    }
+                                            in
+                                            launchAssistantStream True newAssistantMsg.id updatedModel
+
+                                        Nothing ->
+                                            ( model, Cmd.none )
 
         ForkAtMessage forkMsgId ->
             if not (canSwitchChat model) then
@@ -3517,6 +3757,9 @@ update msg model =
 
         UpdateMaxTokens val ->
             updateSettings (\s -> { s | maxTokens = val }) model
+
+        UpdateThinkingBudget val ->
+            updateSettings (\s -> { s | thinkingBudget = val }) model
 
         UpdateApiKey val ->
             let
@@ -4178,6 +4421,8 @@ sendPreparedPrompt forceScroll effectiveContent photos model =
             , toolCallId = Nothing
             , toolName = Nothing
             , toolOk = True
+            , toolRenderedWith = ""
+            , toolElapsedMs = 0
             , images = photoUrls
             , generatedFiles = []
             , photoRefs = photoRefs
@@ -4301,6 +4546,8 @@ emptyAssistantMessage msgId =
     , toolCallId = Nothing
     , toolName = Nothing
     , toolOk = True
+    , toolRenderedWith = ""
+    , toolElapsedMs = 0
     , images = []
     , generatedFiles = []
     , photoRefs = []
@@ -4346,8 +4593,15 @@ launchAssistantStream forceScroll placeholderId model =
         maybeMaxCtx =
             healthCtx.maybeMaxCtx
 
+        forceSynthesis =
+            model.toolRound >= maxToolRounds
+
         enabledTools =
-            buildEnabledTools model
+            if forceSynthesis then
+                []
+
+            else
+                buildEnabledTools model
 
         packedResult =
             case ( model.settings.autoTrimContext, maybeMaxCtx ) of
@@ -4448,6 +4702,8 @@ launchAssistantStream forceScroll placeholderId model =
                 , attachedFiles = model.attachedFiles
                 , includeImages = targetHasVision
                 , maxOutputChars = maxToolOutputChars model
+                , currentDateLabel = model.currentDateLabel
+                , forceSynthesis = forceSynthesis
                 }
     in
     if useAsyncJobs then
@@ -4536,13 +4792,20 @@ estimatePromptOverhead model =
         sysBase =
             String.trim model.settings.systemPrompt
 
+        dateNote =
+            if String.isEmpty (String.trim model.currentDateLabel) then
+                ""
+
+            else
+                "\n\nCurrent date: " ++ String.trim model.currentDateLabel ++ "."
+
         filesNote =
             attachedFilesSummary
                 (model.settings.enableJsSandbox || model.settings.enablePySandbox)
                 model.attachedFiles
 
         fullSys =
-            String.trim (sysBase ++ filesNote)
+            String.trim (sysBase ++ dateNote ++ filesNote)
 
         sysToks =
             if String.isEmpty fullSys then
@@ -4934,6 +5197,8 @@ applyServerToolTurn convId seq turn model =
                                 else
                                     Just res.name
                             , toolOk = res.ok
+                            , toolRenderedWith = res.renderedWith
+                            , toolElapsedMs = res.elapsedMs
                             , images = []
                             , generatedFiles = []
                             , photoRefs = []
@@ -5011,6 +5276,14 @@ conversationById convId model =
         |> List.head
 
 
+resolveJobMessageId : String -> Int -> Model -> Int
+resolveJobMessageId convId fallbackId model =
+    conversationById convId model
+        |> Maybe.andThen .pendingJob
+        |> Maybe.map .messageId
+        |> Maybe.withDefault fallbackId
+
+
 finishAsyncConversationTurn : String -> Int -> MessageStats -> Model -> ( Model, Cmd Msg )
 finishAsyncConversationTurn convId msgId stats model =
     let
@@ -5032,17 +5305,34 @@ finishAsyncConversationTurn convId msgId stats model =
         if not (List.isEmpty pendingCalls) && updated.toolRound < maxToolRounds then
             processNextToolCall { updated | toolQueue = pendingCalls }
 
-        else
+        else if not (List.isEmpty pendingCalls) && updated.toolRound >= maxToolRounds then
             let
-                finalModel =
-                    if not (List.isEmpty pendingCalls) then
-                        { updated | statusNotice = Just (t.maxToolRoundsReached maxToolRounds) }
+                synthAssistant =
+                    emptyAssistantMessage updated.nextMsgId
 
-                    else
-                        { updated | statusNotice = Nothing }
+                synthConvs =
+                    List.map
+                        (\c ->
+                            if c.id == updated.activeId then
+                                { c | messages = c.messages ++ [ synthAssistant ] }
+
+                            else
+                                c
+                        )
+                        updated.conversations
+
+                synthModel =
+                    { updated
+                        | conversations = synthConvs
+                        , nextMsgId = updated.nextMsgId + 1
+                        , statusNotice = Just (t.maxToolRoundsReached maxToolRounds)
+                    }
             in
-            maybeRunNextQueued finalModel
-                (Cmd.batch [ persist finalModel, fetchHealth (effectiveApiKey finalModel), scrollBottom False ])
+            launchAssistantStream False synthAssistant.id synthModel
+
+        else
+            maybeRunNextQueued updated
+                (Cmd.batch [ persist updated, fetchHealth (effectiveApiKey updated), scrollBottom False ])
 
     else
         let
@@ -5101,9 +5391,12 @@ handleJobEvent rawVal model =
 
         Ok (JobSnapshot ev) ->
             let
+                baseMsgId =
+                    resolveJobMessageId ev.convId ev.messageId model
+
                 existingTurnCount =
                     conversationById ev.convId model
-                        |> Maybe.map (.messages >> countTurnsAfterLastUser ev.messageId)
+                        |> Maybe.map (.messages >> countTurnsAfterLastUser baseMsgId)
                         |> Maybe.withDefault 0
 
                 missingTurns =
@@ -5114,7 +5407,7 @@ handleJobEvent rawVal model =
                         (\turn ( accModel, _ ) ->
                             applyServerToolTurn ev.convId ev.seq turn accModel
                         )
-                        ( model, ev.messageId )
+                        ( model, baseMsgId )
                         missingTurns
 
                 withMsg =
@@ -5149,7 +5442,7 @@ handleJobEvent rawVal model =
                 let
                     updated =
                         withMsg
-                            |> updateConvMessage ev.convId ev.messageId (\m -> { m | stats = Just ev.stats })
+                            |> updateConvMessage ev.convId targetMsgId (\m -> { m | stats = Just ev.stats })
                             |> setConvPendingJob ev.convId Nothing
                             |> (\m ->
                                     { m
@@ -5223,10 +5516,13 @@ handleJobEvent rawVal model =
 
         Ok (JobDelta ev) ->
             let
+                targetMsgId =
+                    resolveJobMessageId ev.convId ev.messageId model
+
                 updated =
                     model
                         |> updateConvMessage ev.convId
-                            ev.messageId
+                            targetMsgId
                             (\m ->
                                 { m
                                     | content = m.content ++ ev.content
@@ -5253,17 +5549,24 @@ handleJobEvent rawVal model =
             )
 
         Ok (JobDone ev) ->
-            finishAsyncConversationTurn ev.convId ev.messageId ev.stats model
+            let
+                targetMsgId =
+                    resolveJobMessageId ev.convId ev.messageId model
+            in
+            finishAsyncConversationTurn ev.convId targetMsgId ev.stats model
 
         Ok (JobCancelled ev) ->
             let
+                targetMsgId =
+                    resolveJobMessageId ev.convId ev.messageId model
+
                 wasForced =
                     model.forceNextPrompt && ev.convId == model.activeId
 
                 updated =
                     model
                         |> updateConvMessage ev.convId
-                            ev.messageId
+                            targetMsgId
                             (\m ->
                                 let
                                     existing =
@@ -5273,6 +5576,9 @@ handleJobEvent rawVal model =
                                                 , cachedTokens = 0
                                                 , completionTokens = 0
                                                 , elapsedMs = ev.elapsedMs
+                                                , queueMs = 0
+                                                , prefillMs = 0
+                                                , decodeMs = 0
                                                 }
                                 in
                                 { m | stats = Just { existing | elapsedMs = ev.elapsedMs } }
@@ -5504,6 +5810,8 @@ processNextToolCall model =
                                 , name = nextCall.name
                                 , ok = False
                                 , output = errText
+                                , renderedWith = ""
+                                , elapsedMs = 0
                                 , images = []
                                 , generatedFiles = []
                                 }
@@ -5696,7 +6004,7 @@ continueAfterToolResult model =
 
 
 appendToolResultMessage :
-    { callId : String, name : String, ok : Bool, output : String, images : List String, generatedFiles : List GeneratedFile }
+    { callId : String, name : String, ok : Bool, output : String, renderedWith : String, elapsedMs : Int, images : List String, generatedFiles : List GeneratedFile }
     -> Model
     -> Model
 appendToolResultMessage res model =
@@ -5711,6 +6019,8 @@ appendToolResultMessage res model =
             , toolCallId = Just res.callId
             , toolName = Just res.name
             , toolOk = res.ok
+            , toolRenderedWith = res.renderedWith
+            , toolElapsedMs = res.elapsedMs
             , images = res.images
             , generatedFiles = res.generatedFiles
             , photoRefs = []
@@ -5745,10 +6055,10 @@ maxToolOutputChars model =
                 6000
 
             else
-                12000
+                8000
 
         _ ->
-            12000
+            8000
 
 
 dispatchToolCall : Model -> ToolCall -> Cmd Msg
@@ -6109,7 +6419,7 @@ buildEnabledTools model =
                     , ( "function"
                       , Encode.object
                             [ ( "name", Encode.string "web_search" )
-                            , ( "description", Encode.string "Search shared server service bookmarks first and then the public web, returning ranked titles, URLs, and snippets. Results marked [Bookmark] are saved preferred service URLs on this server—prefer them when interacting with that service. Skip search and call web_fetch or web_browse directly if the user already named a specific domain or URL. Otherwise search first, then copy the most relevant result URL(s) verbatim into web_fetch or web_browse (never guess, translate, or alter URL paths)." )
+                            , ( "description", Encode.string "Search shared server service bookmarks first and then the public web, returning ranked titles, URLs, and snippets. Results marked [Bookmark] are saved preferred service URLs on this server—prefer them when interacting with that service. Use concise queries in the site/region's native language (and site:<domain> when targeting a specific domain). Search snippets are incomplete previews: for opening hours, menus, schedules, holiday exceptions, or prices, fetch the official primary URL with web_fetch and cite source URLs. Skip search and call web_fetch or web_browse directly if the user already named a specific domain or URL." )
                             , ( "parameters"
                               , Encode.object
                                     [ ( "type", Encode.string "object" )
@@ -6142,10 +6452,10 @@ buildEnabledTools model =
 
         webFetchDesc =
             if srv.browser then
-                "Fetch a public HTTP/HTTPS web page and return readable Markdown. Best for reading articles, docs, and static pages (automatically renders JS/SPA pages when needed). Always copy URLs verbatim from web_search results or links. For interactive pages requiring clicking, typing, or form/timetable lookup, use web_browse instead."
+                "Fetch a public HTTP/HTTPS web page and return readable Markdown with preserved inline links [text](url) and [Navigation links] (automatically renders JS/SPA pages when needed). Use optional 'query' keywords to focus extraction on relevant sections of long pages. Always copy URLs verbatim from web_search results or page links. For interactive pages requiring clicking, typing, or form/timetable lookup, use web_browse instead."
 
             else
-                "Fetch a public HTTP/HTTPS web page and return extracted readable text/Markdown. Always copy URLs verbatim from web_search results."
+                "Fetch a public HTTP/HTTPS web page and return extracted readable text/Markdown with preserved links. Use optional 'query' keywords to focus extraction on relevant sections of long pages. Always copy URLs verbatim from web_search results or page links."
 
         webFetchTool =
             if model.settings.enableWebFetch && srv.fetch then
@@ -6164,6 +6474,12 @@ buildEnabledTools model =
                                               , Encode.object
                                                     [ ( "type", Encode.string "string" )
                                                     , ( "description", Encode.string "Public http:// or https:// URL to fetch." )
+                                                    ]
+                                              )
+                                            , ( "query"
+                                              , Encode.object
+                                                    [ ( "type", Encode.string "string" )
+                                                    , ( "description", Encode.string "Optional keywords to focus extraction on relevant sections of long pages." )
                                                     ]
                                               )
                                             ]
@@ -6186,7 +6502,7 @@ buildEnabledTools model =
                     , ( "function"
                       , Encode.object
                             [ ( "name", Encode.string "web_browse" )
-                            , ( "description", Encode.string "Open a public HTTP/HTTPS web page in headless Chromium, optionally run UI actions, and return readable Markdown plus [Interactive elements]. Each call starts a fresh page from url (stateless), so include all needed steps in one actions array (e.g. chain fill + press Enter or fill + click) rather than calling fill alone and fetching again. Match target to the label/placeholder shown in [Interactive elements]." )
+                            , ( "description", Encode.string "Open a public HTTP/HTTPS web page in headless Chromium, optionally run UI actions, and return readable Markdown plus [Interactive elements]. Each call starts a fresh page from url (stateless). For autocomplete/dropdown search inputs (such as station or timetable lookups), run fill alone first to inspect dropdown options in [Interactive elements], then chain fill + click on the exact option text. Match target to the label/placeholder shown in [Interactive elements]." )
                             , ( "parameters"
                               , Encode.object
                                     [ ( "type", Encode.string "object" )
@@ -7425,9 +7741,26 @@ viewDrawerSettings model caps =
                                     ]
                                     []
                                 ]
+                            , div [ Attr.class "field" ]
+                                [ div [ Attr.class "field-header" ]
+                                    [ label [ Attr.for "setting-thinking-budget" ] [ text t.thinkingBudget ]
+                                    , viewSettingHelpButton model "thinkingBudget" t.thinkingBudget
+                                    ]
+                                , input
+                                    [ Attr.id "setting-thinking-budget"
+                                    , Attr.type_ "number"
+                                    , Attr.min "32"
+                                    , Attr.max "8192"
+                                    , Attr.placeholder t.autoPlaceholder
+                                    , Attr.value model.settings.thinkingBudget
+                                    , Events.onInput UpdateThinkingBudget
+                                    ]
+                                    []
+                                ]
                             ]
                         , viewSettingHelpBox model "temperature" t.helpTemperature
                         , viewSettingHelpBox model "maxTokens" t.helpMaxTokens
+                        , viewSettingHelpBox model "thinkingBudget" t.helpThinkingBudget
                         ]
                     , if isApiKeyRequired model then
                         div [ Attr.class "field" ]
@@ -8337,13 +8670,18 @@ viewMessages model conv =
                     else
                         msgList |> List.drop (i - 1) |> List.head
 
-                precedingUserIdAt i =
-                    msgList
-                        |> List.take (i + 1)
-                        |> List.reverse
-                        |> List.filter (\msg -> msg.role == UserRole)
-                        |> List.head
-                        |> Maybe.map .id
+                canRetryToolAt i msg =
+                    if msg.role /= ToolRole then
+                        False
+
+                    else
+                        msgList
+                            |> List.take i
+                            |> List.reverse
+                            |> List.filter (\m -> m.role == AssistantRole)
+                            |> List.head
+                            |> Maybe.map (\am -> not (List.isEmpty am.toolCalls))
+                            |> Maybe.withDefault False
             in
             div [ Attr.class "messages-inner" ]
                 (h1 [ Attr.class "sr-only" ] [ text (conversationTitle t conv) ]
@@ -8390,12 +8728,7 @@ viewMessages model conv =
                                         (canSaveShortcut && Just m.id == lastCompletedAssistantId)
                                         (canBookmarkService && Just m.id == lastCompletedAssistantId)
                                         canInteract
-                                        (if m.role == UserRole then
-                                            Just m.id
-
-                                         else
-                                            precedingUserIdAt idx
-                                        )
+                                        (canRetryToolAt idx m)
                                         msgPendingJob
                                         prevWritablePhotos
                                         m
@@ -8824,8 +9157,8 @@ viewShortcutCard t caps batchesEnabled editMode idx total sc =
             ]
 
 
-viewMessage : I18n.Lang -> Maybe String -> Bool -> Bool -> Bool -> Bool -> Maybe Int -> Maybe PendingJob -> List ChatPhotoRef -> ChatMessage -> Html Msg
-viewMessage lang copiedBlockId isActiveStream canSaveAsShortcut canBookmarkService canInteract maybeRetryUserId maybePendingJob prevWritablePhotos message =
+viewMessage : I18n.Lang -> Maybe String -> Bool -> Bool -> Bool -> Bool -> Bool -> Maybe PendingJob -> List ChatPhotoRef -> ChatMessage -> Html Msg
+viewMessage lang copiedBlockId isActiveStream canSaveAsShortcut canBookmarkService canInteract canRetryTool maybePendingJob prevWritablePhotos message =
     let
         t =
             I18n.translations lang
@@ -8855,7 +9188,7 @@ viewMessage lang copiedBlockId isActiveStream canSaveAsShortcut canBookmarkServi
                         , Attr.class "output-action-btn"
                         , Attr.title t.retryTitle
                         , Attr.disabled (not canInteract)
-                        , Events.onClick (RetryPrompt message.id)
+                        , Events.onClick (RetryFromMessage message.id)
                         ]
                         [ Icons.rotateCcw 13
                         , span [] [ text t.retry ]
@@ -8910,49 +9243,96 @@ viewMessage lang copiedBlockId isActiveStream canSaveAsShortcut canBookmarkServi
 
                 toolDlName =
                     tName ++ "-" ++ String.fromInt message.id ++ toolDlExt
+
+                toolMetaLabel =
+                    let
+                        metaParts =
+                            (if not (String.isEmpty (String.trim message.toolRenderedWith)) then
+                                [ String.trim message.toolRenderedWith ]
+
+                             else
+                                []
+                            )
+                                ++ (if message.toolElapsedMs > 0 then
+                                        [ I18n.formatOneDecimal lang (toFloat message.toolElapsedMs / 1000.0) ++ "s" ]
+
+                                    else
+                                        []
+                                   )
+                    in
+                    String.join " · " metaParts
             in
             div [ Attr.class "msg assistant" ]
                 [ div [ Attr.class "bubble bubble-tool" ]
                     [ details [ Attr.class "tool-card" ]
                         [ summary []
-                            [ span [ Attr.class "summary-label" ]
+                            ([ span [ Attr.class "summary-label" ]
                                 [ Icons.wrench 13
                                 , text tName
                                 ]
-                            , span [ Attr.class badgeClass ] [ text badgeText ]
-                            ]
+                             ]
+                                ++ (if String.isEmpty toolMetaLabel then
+                                        []
+
+                                    else
+                                        [ span [ Attr.class "tool-meta" ] [ text toolMetaLabel ] ]
+                                   )
+                                ++ [ span [ Attr.class badgeClass ] [ text badgeText ] ]
+                            )
                         , div [ Attr.class "tool-body" ] [ text message.content ]
-                        , if not (String.isEmpty trimmedOut) then
+                        , if not (String.isEmpty trimmedOut) || canRetryTool then
                             div [ Attr.class "output-actions" ]
-                                [ button
-                                    [ Attr.type_ "button"
-                                    , Attr.classList [ ( "output-action-btn", True ), ( "copied", toolCopied ) ]
-                                    , Events.onClick (CopyCode toolCopyId message.content)
-                                    ]
-                                    [ if toolCopied then
-                                        Icons.check 13
+                                ((if not (String.isEmpty trimmedOut) then
+                                    [ button
+                                        [ Attr.type_ "button"
+                                        , Attr.classList [ ( "output-action-btn", True ), ( "copied", toolCopied ) ]
+                                        , Events.onClick (CopyCode toolCopyId message.content)
+                                        ]
+                                        [ if toolCopied then
+                                            Icons.check 13
 
-                                      else
-                                        Icons.copy 13
-                                    , span []
-                                        [ text
-                                            (if toolCopied then
-                                                t.copied
+                                          else
+                                            Icons.copy 13
+                                        , span []
+                                            [ text
+                                                (if toolCopied then
+                                                    t.copied
 
-                                             else
-                                                t.copyRaw
-                                            )
+                                                 else
+                                                    t.copyRaw
+                                                )
+                                            ]
+                                        ]
+                                    , button
+                                        [ Attr.type_ "button"
+                                        , Attr.class "output-action-btn"
+                                        , Events.onClick (DownloadRawOutput toolDlName toolDlMime message.content)
+                                        ]
+                                        [ Icons.download 13
+                                        , span [] [ text t.downloadRaw ]
                                         ]
                                     ]
-                                , button
-                                    [ Attr.type_ "button"
-                                    , Attr.class "output-action-btn"
-                                    , Events.onClick (DownloadRawOutput toolDlName toolDlMime message.content)
-                                    ]
-                                    [ Icons.download 13
-                                    , span [] [ text t.downloadRaw ]
-                                    ]
-                                ]
+
+                                  else
+                                    []
+                                 )
+                                    ++ (if canRetryTool then
+                                            [ button
+                                                [ Attr.type_ "button"
+                                                , Attr.class "output-action-btn"
+                                                , Attr.title t.retryToolTitle
+                                                , Attr.disabled (not canInteract)
+                                                , Events.onClick (RetryFromMessage message.id)
+                                                ]
+                                                [ Icons.rotateCcw 13
+                                                , span [] [ text t.retry ]
+                                                ]
+                                            ]
+
+                                        else
+                                            []
+                                       )
+                                )
 
                           else
                             text ""
@@ -9207,24 +9587,17 @@ viewMessage lang copiedBlockId isActiveStream canSaveAsShortcut canBookmarkServi
                               else
                                 []
                              )
-                                ++ (case maybeRetryUserId of
-                                        Just uid ->
-                                            [ button
-                                                [ Attr.type_ "button"
-                                                , Attr.class "output-action-btn"
-                                                , Attr.title t.retryTitle
-                                                , Attr.disabled (not canInteract)
-                                                , Events.onClick (RetryPrompt uid)
-                                                ]
-                                                [ Icons.rotateCcw 13
-                                                , span [] [ text t.retry ]
-                                                ]
-                                            ]
-
-                                        Nothing ->
-                                            []
-                                   )
                                 ++ [ button
+                                        [ Attr.type_ "button"
+                                        , Attr.class "output-action-btn"
+                                        , Attr.title t.retryAssistantTitle
+                                        , Attr.disabled (not canInteract)
+                                        , Events.onClick (RetryFromMessage message.id)
+                                        ]
+                                        [ Icons.rotateCcw 13
+                                        , span [] [ text t.retry ]
+                                        ]
+                                   , button
                                         [ Attr.type_ "button"
                                         , Attr.class "output-action-btn"
                                         , Attr.title t.forkTitle
@@ -9353,9 +9726,16 @@ viewStats lang st =
         secs =
             toFloat st.elapsedMs / 1000.0
 
+        decodeSecs =
+            if st.decodeMs > 0 then
+                toFloat st.decodeMs / 1000.0
+
+            else
+                secs
+
         tpsText =
-            if st.completionTokens > 0 && secs > 0 then
-                t.statsTps (I18n.formatOneDecimal lang (toFloat st.completionTokens / secs))
+            if st.completionTokens > 0 && decodeSecs > 0 then
+                t.statsTps (I18n.formatOneDecimal lang (toFloat st.completionTokens / decodeSecs))
 
             else
                 ""
@@ -9367,9 +9747,23 @@ viewStats lang st =
             else
                 ""
 
+        prefillPart =
+            if st.prefillMs > 0 then
+                t.statsPrefill (I18n.formatOneDecimal lang (toFloat st.prefillMs / 1000.0))
+
+            else
+                ""
+
+        queuePart =
+            if st.queueMs > 0 then
+                t.statsQueue (I18n.formatOneDecimal lang (toFloat st.queueMs / 1000.0))
+
+            else
+                ""
+
         toksText =
             if st.promptTokens > 0 || st.completionTokens > 0 then
-                t.statsTokens st.promptTokens cachedPart st.completionTokens tpsText
+                t.statsTokens st.promptTokens cachedPart st.completionTokens tpsText ++ prefillPart ++ queuePart
 
             else
                 I18n.formatOneDecimal lang secs
@@ -9380,6 +9774,7 @@ viewStats lang st =
                             I18n.Fi ->
                                 " s"
                        )
+                    ++ queuePart
     in
     div [ Attr.class "msg-stats" ]
         [ span [] [ text toksText ] ]
@@ -11003,9 +11398,10 @@ renderItalic str =
 
 flagsDecoder : Decoder Flags
 flagsDecoder =
-    Decode.map5 Flags
+    Decode.map6 Flags
         (Decode.field "savedState" (Decode.nullable persistedStateDecoder))
         (Decode.field "nowMs" Decode.int)
+        (optionalField "currentDateLabel" Decode.string "")
         (optionalField "browserLanguages" (Decode.list Decode.string) [ "en" ])
         (optionalField "harnessToken" Decode.string "")
         (optionalField "sessionApiKey" Decode.string "")
@@ -11033,6 +11429,7 @@ settingsDecoder =
         |> andMap (optionalField "enableThinking" Decode.bool defaultSettings.enableThinking)
         |> andMap (optionalField "temperature" Decode.string defaultSettings.temperature)
         |> andMap (optionalField "maxTokens" Decode.string defaultSettings.maxTokens)
+        |> andMap (optionalField "thinkingBudget" Decode.string defaultSettings.thinkingBudget)
         |> andMap (optionalField "apiKey" Decode.string defaultSettings.apiKey)
         |> andMap (optionalField "rememberApiKey" Decode.bool defaultSettings.rememberApiKey)
         |> andMap (optionalField "enableWebFetch" Decode.bool defaultSettings.enableWebFetch)
@@ -11139,6 +11536,8 @@ messageDecoder =
         |> andMap (optionalField "toolCallId" (Decode.nullable Decode.string) Nothing)
         |> andMap (optionalField "toolName" (Decode.nullable Decode.string) Nothing)
         |> andMap (optionalField "toolOk" Decode.bool True)
+        |> andMap (optionalField "toolRenderedWith" Decode.string "")
+        |> andMap (optionalField "toolElapsedMs" Decode.int 0)
         |> andMap (optionalField "images" (Decode.list Decode.string) [])
         |> andMap (optionalField "generatedFiles" (Decode.list generatedFileDecoder) [])
         |> andMap (Decode.succeed [])
@@ -11172,6 +11571,9 @@ statsDecoder =
         |> andMap (optionalField "cachedTokens" Decode.int 0)
         |> andMap (Decode.field "completionTokens" Decode.int)
         |> andMap (Decode.field "elapsedMs" Decode.int)
+        |> andMap (optionalField "queueMs" Decode.int 0)
+        |> andMap (optionalField "prefillMs" Decode.int 0)
+        |> andMap (optionalField "decodeMs" Decode.int 0)
 
 
 queueActiveDecoder : Decoder QueueActive
@@ -11293,6 +11695,7 @@ type alias JobToolResult =
     , ok : Bool
     , output : String
     , renderedWith : String
+    , elapsedMs : Int
     }
 
 
@@ -11375,13 +11778,14 @@ type JobEvent
 
 jobToolResultDecoder : Decoder JobToolResult
 jobToolResultDecoder =
-    Decode.map5
-        (\callId name ok output renderedWith ->
+    Decode.map6
+        (\callId name ok output renderedWith elapsedMs ->
             { callId = callId
             , name = name
             , ok = ok
             , output = output
             , renderedWith = renderedWith
+            , elapsedMs = elapsedMs
             }
         )
         (optionalField "callId" Decode.string "")
@@ -11389,6 +11793,7 @@ jobToolResultDecoder =
         (optionalField "ok" Decode.bool True)
         (optionalField "output" Decode.string "")
         (optionalField "renderedWith" Decode.string "")
+        (optionalField "elapsedMs" Decode.int 0)
 
 
 jobTurnDecoder : Decoder JobTurn
@@ -11627,6 +12032,7 @@ type alias ToolResultPayload =
     , images : List String
     , generatedFiles : List GeneratedFile
     , renderedWith : String
+    , elapsedMs : Int
     }
 
 
@@ -11648,6 +12054,7 @@ toolResultDecoder =
         |> andMap (optionalField "images" (Decode.list Decode.string) [])
         |> andMap (optionalField "files" (Decode.list generatedFileDecoder) [])
         |> andMap (optionalField "renderedWith" Decode.string "")
+        |> andMap (optionalField "elapsedMs" Decode.int 0)
 
 
 attachedFileDecoder : Decoder AttachedFile
@@ -11709,6 +12116,7 @@ encodeSettings s =
         , ( "enableThinking", Encode.bool s.enableThinking )
         , ( "temperature", Encode.string s.temperature )
         , ( "maxTokens", Encode.string s.maxTokens )
+        , ( "thinkingBudget", Encode.string s.thinkingBudget )
         , ( "apiKey", Encode.string s.apiKey )
         , ( "rememberApiKey", Encode.bool s.rememberApiKey )
         , ( "enableWebFetch", Encode.bool s.enableWebFetch )
@@ -11760,6 +12168,8 @@ encodeTranscriptExport fmt model =
                   , Maybe.map Encode.string m.toolName |> Maybe.withDefault Encode.null
                   )
                 , ( "toolOk", Encode.bool m.toolOk )
+                , ( "toolRenderedWith", Encode.string m.toolRenderedWith )
+                , ( "toolElapsedMs", Encode.int m.toolElapsedMs )
                 , ( "imageCount", Encode.int (List.length m.images) )
                 , ( "stats"
                   , case m.stats of
@@ -11769,6 +12179,9 @@ encodeTranscriptExport fmt model =
                                 , ( "cachedTokens", Encode.int st.cachedTokens )
                                 , ( "completionTokens", Encode.int st.completionTokens )
                                 , ( "elapsedMs", Encode.int st.elapsedMs )
+                                , ( "queueMs", Encode.int st.queueMs )
+                                , ( "prefillMs", Encode.int st.prefillMs )
+                                , ( "decodeMs", Encode.int st.decodeMs )
                                 ]
 
                         Nothing ->
@@ -11863,7 +12276,10 @@ encodeTranscriptExport fmt model =
                 , ( "toolCall", Encode.string t.exportMdToolCall )
                 , ( "stats", Encode.string t.exportMdStats )
                 , ( "prompt", Encode.string t.exportMdPrompt )
+                , ( "cached", Encode.string t.exportMdCached )
                 , ( "gen", Encode.string t.exportMdGen )
+                , ( "prefill", Encode.string t.exportMdPrefill )
+                , ( "queue", Encode.string t.exportMdQueue )
                 , ( "clientLog", Encode.string t.exportMdClientLog )
                 ]
           )
@@ -11982,6 +12398,8 @@ encodeMessage m =
                     Encode.null
           )
         , ( "toolOk", Encode.bool m.toolOk )
+        , ( "toolRenderedWith", Encode.string m.toolRenderedWith )
+        , ( "toolElapsedMs", Encode.int m.toolElapsedMs )
         -- Omit large base64 PNGs from localStorage so chats/settings never hit the 5 MB quota
         , ( "images", Encode.list Encode.string [] )
         , ( "generatedFiles", Encode.list Encode.string [] )
@@ -12001,6 +12419,9 @@ encodeMessage m =
                         , ( "cachedTokens", Encode.int st.cachedTokens )
                         , ( "completionTokens", Encode.int st.completionTokens )
                         , ( "elapsedMs", Encode.int st.elapsedMs )
+                        , ( "queueMs", Encode.int st.queueMs )
+                        , ( "prefillMs", Encode.int st.prefillMs )
+                        , ( "decodeMs", Encode.int st.decodeMs )
                         ]
 
                 Nothing ->
@@ -12083,12 +12504,21 @@ encodeStreamRequest :
     , attachedFiles : List AttachedFile
     , includeImages : Bool
     , maxOutputChars : Int
+    , currentDateLabel : String
+    , forceSynthesis : Bool
     }
     -> Encode.Value
 encodeStreamRequest req =
     let
         sysBase =
             String.trim req.settings.systemPrompt
+
+        dateNote =
+            if String.isEmpty (String.trim req.currentDateLabel) then
+                ""
+
+            else
+                "Current date: " ++ String.trim req.currentDateLabel ++ "."
 
         langInstruction =
             case req.settings.promptLanguage of
@@ -12101,15 +12531,19 @@ encodeStreamRequest req =
                 _ ->
                     ""
 
-        sysWithLang =
-            if String.isEmpty langInstruction then
-                sysBase
-
-            else if String.isEmpty sysBase then
-                langInstruction
+        webGroundingNote =
+            if req.settings.enableWebFetch && not req.forceSynthesis && not (List.isEmpty req.tools) then
+                "When answering from web results, verify official sources with web_fetch rather than relying only on search snippets, cite source URLs, and preserve original local terms/codes (such as dish names or dietary labels like L, G, M) accurately."
 
             else
-                sysBase ++ "\n\n" ++ langInstruction
+                ""
+
+        synthesisNote =
+            if req.forceSynthesis then
+                "Tool call limit reached. Do not call any more tools; provide your best final answer now summarizing what you found and noting any missing data or blockers."
+
+            else
+                ""
 
         filesNote =
             attachedFilesSummary
@@ -12117,7 +12551,10 @@ encodeStreamRequest req =
                 req.attachedFiles
 
         fullSystem =
-            sysWithLang ++ filesNote
+            [ sysBase, dateNote, langInstruction, webGroundingNote, synthesisNote ]
+                |> List.filter (not << String.isEmpty)
+                |> String.join "\n\n"
+                |> (\s -> s ++ filesNote)
 
         systemMessages =
             if String.isEmpty (String.trim fullSystem) then
@@ -12241,6 +12678,10 @@ encodeStreamRequest req =
         maxToks =
             String.toInt (String.trim req.settings.maxTokens)
                 |> Maybe.withDefault 0
+
+        maxThinkToks =
+            String.toInt (String.trim req.settings.thinkingBudget)
+                |> Maybe.withDefault 0
     in
     Encode.object
         [ ( "model", Encode.string req.model )
@@ -12248,6 +12689,7 @@ encodeStreamRequest req =
         , ( "apiKey", Encode.string req.apiKey )
         , ( "temperature", Maybe.map Encode.float maybeTemp |> Maybe.withDefault Encode.null )
         , ( "maxTokens", Encode.int maxToks )
+        , ( "maxThinkingTokens", Encode.int maxThinkToks )
         , ( "enableThinking", Encode.bool req.settings.enableThinking )
         , ( "confirmWebTools", Encode.bool req.settings.confirmWebFetch )
         , ( "maxOutputChars", Encode.int req.maxOutputChars )
@@ -12763,6 +13205,8 @@ openBatchInChat batchId model =
                     , toolCallId = Nothing
                     , toolName = Nothing
                     , toolOk = True
+                    , toolRenderedWith = ""
+                    , toolElapsedMs = 0
                     , images = []
                     , generatedFiles = []
                     , photoRefs = []
@@ -12956,6 +13400,8 @@ handleBatchEvent rawVal model =
                             , toolCallId = Nothing
                             , toolName = Nothing
                             , toolOk = True
+                            , toolRenderedWith = ""
+                            , toolElapsedMs = 0
                             , images = []
                             , generatedFiles = []
                             , photoRefs = []
@@ -12972,6 +13418,8 @@ handleBatchEvent rawVal model =
                             , toolCallId = Nothing
                             , toolName = Nothing
                             , toolOk = True
+                            , toolRenderedWith = ""
+                            , toolElapsedMs = 0
                             , images = []
                             , generatedFiles = []
                             , photoRefs = []

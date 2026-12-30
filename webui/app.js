@@ -176,11 +176,36 @@
         conversations: saved && Array.isArray(saved.conversations) ? saved.conversations.length : 0
       });
 
+      function getCurrentDateLabel() {
+        try {
+          const now = new Date();
+          const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+          const parts = new Intl.DateTimeFormat("en-CA", {
+            timeZone: tz,
+            year: "numeric",
+            month: "2-digit",
+            day: "2-digit",
+            weekday: "long"
+          }).formatToParts(now);
+          const get = (t) => (parts.find((p) => p.type === t) || {}).value || "";
+          const weekday = get("weekday");
+          const y = get("year");
+          const m = get("month");
+          const d = get("day");
+          if (weekday && y && m && d) {
+            return `${weekday}, ${y}-${m}-${d} (${tz})`;
+          }
+        } catch (_) {}
+        const d = new Date();
+        return d.toISOString().slice(0, 10) + " (UTC)";
+      }
+
       const app = Elm.Main.init({
         node: document.getElementById("elm-root"),
         flags: {
           savedState: saved,
           nowMs: Date.now(),
+          currentDateLabel: getCurrentDateLabel(),
           browserLanguages,
           harnessToken: initialHarnessToken,
           sessionApiKey: initialSessionApiKey
@@ -1652,9 +1677,12 @@
           }
           if (m.role === "tool") {
             const status = m.toolOk ? (L.toolOk || "ok") : (L.toolError || "error");
+            const metaBits = [status];
+            if (m.toolRenderedWith) metaBits.push(m.toolRenderedWith);
+            if (m.toolElapsedMs > 0) metaBits.push((m.toolElapsedMs / 1000).toFixed(1) + "s");
+            if (m.toolCallId) metaBits.push("id=`" + m.toolCallId + "`");
             lines.push(
-              "### " + num + ". " + (L.tool || "Tool") + " · `" + (m.toolName || "tool") + "` (" + status +
-              (m.toolCallId ? ", id=`" + m.toolCallId + "`" : "") + ")"
+              "### " + num + ". " + (L.tool || "Tool") + " · `" + (m.toolName || "tool") + "` (" + metaBits.join(", ") + ")"
             );
             lines.push("");
             if (m.imageCount > 0) {
@@ -1695,13 +1723,25 @@
           }
           if (m.stats) {
             const secs = (m.stats.elapsedMs || 0) / 1000;
-            const tps = secs > 0 && m.stats.completionTokens > 0
-              ? " · " + (m.stats.completionTokens / secs).toFixed(1) + " tok/s"
+            const decodeSecs = (m.stats.decodeMs || 0) > 0 ? (m.stats.decodeMs / 1000) : secs;
+            const tps = decodeSecs > 0 && m.stats.completionTokens > 0
+              ? " · " + (m.stats.completionTokens / decodeSecs).toFixed(1) + " tok/s"
               : "";
+            const cachedPart = (m.stats.cachedTokens || 0) > 0
+              ? " (" + m.stats.cachedTokens + " " + (L.cached || "cached") + ")"
+              : "";
+            const extraParts = [];
+            if ((m.stats.prefillMs || 0) > 0) {
+              extraParts.push((L.prefill || "prefill") + " " + (m.stats.prefillMs / 1000).toFixed(1) + "s");
+            }
+            if ((m.stats.queueMs || 0) > 0) {
+              extraParts.push((L.queue || "queue") + " " + (m.stats.queueMs / 1000).toFixed(1) + "s");
+            }
+            const extraSuffix = extraParts.length > 0 ? " · " + extraParts.join(" · ") : "";
             lines.push(
-              "_" + (L.stats || "Stats") + ": " + (m.stats.promptTokens || 0) + " " + (L.prompt || "prompt") + " · " +
+              "_" + (L.stats || "Stats") + ": " + (m.stats.promptTokens || 0) + " " + (L.prompt || "prompt") + cachedPart + " · " +
               (m.stats.completionTokens || 0) + " " + (L.gen || "gen") + " · " +
-              secs.toFixed(2) + "s" + tps + "_"
+              secs.toFixed(2) + "s" + tps + extraSuffix + "_"
             );
             lines.push("");
           }
@@ -2350,12 +2390,13 @@
             const safeImages = sanitizeToolImages(images);
             const safeFiles = sanitizeGeneratedFiles(filesOut);
             const backendTag = typeof renderedWith === "string" ? renderedWith : "";
+            const elapsedMs = Math.max(0, Math.round(performance.now() - t0));
             log("tool done", {
               callId,
               name,
               ok,
               renderedWith: backendTag || undefined,
-              ms: Math.round(performance.now() - t0),
+              ms: elapsedMs,
               outputChars: output ? output.length : 0,
               images: safeImages.length,
               files: safeFiles.length
@@ -2366,7 +2407,8 @@
               output,
               images: safeImages,
               files: safeFiles,
-              renderedWith: backendTag
+              renderedWith: backendTag,
+              elapsedMs
             });
           };
           const coerceCode = (val) => {
@@ -2433,6 +2475,9 @@
                 url,
                 max_chars: Math.min(Math.max(500, Number(parsedArgs.max_chars) || outLimit), outLimit)
               };
+              if (!isBrowse && typeof parsedArgs.query === "string" && parsedArgs.query.trim()) {
+                reqBody.query = parsedArgs.query.trim();
+              }
               if (isBrowse) {
                 reqBody.mode = "browser";
                 if (Array.isArray(parsedArgs.actions) && parsedArgs.actions.length > 0) {
@@ -2612,6 +2657,9 @@
           if (req.maxTokens && req.maxTokens > 0) {
             body.max_tokens = req.maxTokens;
           }
+          if (req.maxThinkingTokens && req.maxThinkingTokens > 0) {
+            body.max_thinking_tokens = Math.floor(req.maxThinkingTokens);
+          }
           if (Array.isArray(req.tools) && req.tools.length > 0) {
             body.tools = req.tools;
           }
@@ -2653,6 +2701,9 @@
             let promptTokens = 0;
             let cachedTokens = 0;
             let completionTokens = 0;
+            let queueMs = 0;
+            let prefillMs = 0;
+            let decodeMs = 0;
             let finishReason = "stop";
             const accumulatedTools = new Map();
 
@@ -2686,6 +2737,11 @@
                       typeof ev.usage.prompt_tokens_details.cached_tokens === "number"
                     ) {
                       cachedTokens = ev.usage.prompt_tokens_details.cached_tokens;
+                    }
+                    if (ev.usage.timings && typeof ev.usage.timings === "object") {
+                      if (typeof ev.usage.timings.queue_ms === "number") queueMs = Math.round(ev.usage.timings.queue_ms);
+                      if (typeof ev.usage.timings.prefill_ms === "number") prefillMs = Math.round(ev.usage.timings.prefill_ms);
+                      if (typeof ev.usage.timings.decode_ms === "number") decodeMs = Math.round(ev.usage.timings.decode_ms);
                     }
                   }
                   const choice = ev.choices && ev.choices[0];
@@ -2749,6 +2805,9 @@
               cachedTokens,
               completionTokens,
               elapsedMs,
+              queueMs,
+              prefillMs,
+              decodeMs,
               finishReason
             });
           } catch (err) {
@@ -2800,11 +2859,15 @@
         const cached = (u.prompt_tokens_details && typeof u.prompt_tokens_details.cached_tokens === "number")
           ? u.prompt_tokens_details.cached_tokens
           : 0;
+        const timings = u.timings && typeof u.timings === "object" ? u.timings : {};
         return {
           promptTokens: typeof u.prompt_tokens === "number" ? u.prompt_tokens : 0,
           cachedTokens: cached,
           completionTokens: typeof u.completion_tokens === "number" ? u.completion_tokens : 0,
-          elapsedMs: Math.max(0, Math.round(Number(elapsedMs) || 0))
+          elapsedMs: Math.max(0, Math.round(Number(elapsedMs) || 0)),
+          queueMs: Math.max(0, Math.round(Number(timings.queue_ms) || 0)),
+          prefillMs: Math.max(0, Math.round(Number(timings.prefill_ms) || 0)),
+          decodeMs: Math.max(0, Math.round(Number(timings.decode_ms) || 0))
         };
       }
 
@@ -2817,7 +2880,8 @@
               name: String((r && r.name) || ""),
               ok: r && r.ok !== undefined ? Boolean(r.ok) : true,
               output: String((r && r.output) || ""),
-              renderedWith: String((r && r.rendered_with) || "")
+              renderedWith: String((r && r.rendered_with) || ""),
+              elapsedMs: Math.max(0, Math.round(Number(r && r.elapsed_ms) || 0))
             }))
           : [];
         return {
@@ -3090,6 +3154,9 @@
           }
           if (req && req.maxTokens && req.maxTokens > 0) {
             body.max_tokens = req.maxTokens;
+          }
+          if (req && req.maxThinkingTokens && req.maxThinkingTokens > 0) {
+            body.max_thinking_tokens = Math.floor(req.maxThinkingTokens);
           }
           if (reqTools.length > 0) {
             body.tools = reqTools;

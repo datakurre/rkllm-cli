@@ -324,6 +324,7 @@ class ChatCompletionRequest(BaseModel):
     parallel_tool_calls: bool = True
     response_format: dict[str, Any] | None = None
     enable_thinking: bool | None = None
+    max_thinking_tokens: int | None = None
     reasoning_effort: str | None = None
     chat_template_kwargs: dict[str, Any] | None = None
     prompt_cache_key: str | None = None
@@ -397,6 +398,7 @@ class WebFetchRequest(BaseModel):
     max_chars: int = DEFAULT_MAX_CHARS
     mode: str | None = None
     actions: list[dict[str, Any]] | None = None
+    query: str | None = None
 
 
 class WebSearchRequest(BaseModel):
@@ -597,13 +599,39 @@ def _finish_reason(
     return "stop"
 
 
-def _usage_payload(stats: GenerationStats) -> dict[str, Any]:
+def _resolve_max_thinking_tokens(req: ChatCompletionRequest) -> int | None:
+    raw = getattr(req, "max_thinking_tokens", None)
+    if raw is None:
+        return None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None
+    if val <= 0:
+        return None
+    return max(32, min(8192, val))
+
+
+def _thinking_close_tag(chat_template: str) -> str:
+    if (chat_template or "").strip().lower() == "gemma4":
+        return "<channel|>\n"
+    return "</think>\n"
+
+
+def _usage_payload(
+    stats: GenerationStats, *, queue_wait_ms: float = 0.0
+) -> dict[str, Any]:
     return {
         "prompt_tokens": stats.prompt_tokens,
         "completion_tokens": stats.completion_tokens,
         "total_tokens": stats.prompt_tokens + stats.completion_tokens,
         "prompt_tokens_details": {
             "cached_tokens": stats.cached_tokens,
+        },
+        "timings": {
+            "queue_ms": round(max(0.0, float(queue_wait_ms)), 1),
+            "prefill_ms": round(max(0.0, float(stats.prefill_time_ms)), 1),
+            "decode_ms": round(max(0.0, float(stats.generate_time_ms)), 1),
         },
     }
 
@@ -702,9 +730,7 @@ class RKLLMServerEngine:
             if vision_encoder is not None
             else None
         )
-        self._preencoded_batch_images: dict[
-            tuple[str, str], MultiModalImageBatch
-        ] = {}
+        self._preencoded_batch_images: dict[tuple[str, str], MultiModalImageBatch] = {}
         self._preencoded_batch_errors: dict[tuple[str, str], Exception] = {}
         self.audio_encoder: RKNNAudioEncoder | None = audio_encoder
         self.external_asr: ExternalCommandASRBackend | None = asr_backend
@@ -2239,8 +2265,8 @@ class RKLLMServerEngine:
         elif self.vision_encoder is not None and not self._external_vision:
             self.vision_encoder.unload_context()
         if self.model is None:
-            will_have_rknn = (
-                self.audio_encoder is not None or bool(profile.audio_model_path)
+            will_have_rknn = self.audio_encoder is not None or bool(
+                profile.audio_model_path
             )
             self._init_rkllm_handle_sync(profile, will_have_rknn=will_have_rknn)
 
@@ -2277,7 +2303,10 @@ class RKLLMServerEngine:
             # base_domain_id=1 so RKNN and RKLLM do not share NPU domain 0.
             # In exclusive vision mode, RKNN vision is never resident alongside RKLLM.
             will_have_rknn = (
-                (not exclusive_vision and (self.vision_encoder is not None or bool(vision_paths)))
+                (
+                    not exclusive_vision
+                    and (self.vision_encoder is not None or bool(vision_paths))
+                )
                 or self.audio_encoder is not None
                 or bool(profile.audio_model_path)
             )
@@ -2288,9 +2317,7 @@ class RKLLMServerEngine:
                 list(profile.vision_model_specs)
                 if profile.vision_model_specs
                 else [
-                    RKNNVisionModelSpec(
-                        model_path=p, core_num=profile.vision_core_num
-                    )
+                    RKNNVisionModelSpec(model_path=p, core_num=profile.vision_core_num)
                     for p in vision_paths
                 ]
             )
@@ -2501,13 +2528,16 @@ class RKLLMServerEngine:
             await self._encode_queued_waiters_in_vision_phase(loop)
 
             if self.batch_manager is not None:
-                max_bytes = (
-                    max(0, int(self.config.vision_batch_max_mb)) * 1024 * 1024
-                )
+                max_bytes = max(0, int(self.config.vision_batch_max_mb)) * 1024 * 1024
                 total_bytes = sum(
                     len(b.embed_bytes) for b in self._preencoded_batch_images.values()
                 )
-                for q_bid, q_iid, q_preset, q_meta in self.batch_manager.list_queued_items():
+                for (
+                    q_bid,
+                    q_iid,
+                    q_preset,
+                    q_meta,
+                ) in self.batch_manager.list_queued_items():
                     if max_bytes > 0 and total_bytes >= max_bytes:
                         break
                     q_key = (q_bid, q_iid)
@@ -2610,7 +2640,11 @@ class RKLLMServerEngine:
             self._slot_holder = waiter
             self._notify_queue_change()
         else:
-            if not is_async and kind in ("chat", "completion") and len(self._waiters) >= 32:
+            if (
+                not is_async
+                and kind in ("chat", "completion")
+                and len(self._waiters) >= 32
+            ):
                 raise HTTPException(
                     status_code=429,
                     detail="Too many queued synchronous requests; retry shortly or use async jobs.",
@@ -3408,6 +3442,7 @@ def _client_sampling_overrides(req: Any) -> dict[str, Any]:
         "max_tokens",
         "max_completion_tokens",
         "enable_thinking",
+        "max_thinking_tokens",
         "reasoning_effort",
         "chat_template_kwargs",
     ):
@@ -3894,7 +3929,9 @@ def create_app(
 
     class _PayloadTooLarge(Exception):
         def __init__(self, max_bytes: int):
-            super().__init__(f"Request payload exceeds maximum allowed size ({max_bytes} bytes).")
+            super().__init__(
+                f"Request payload exceeds maximum allowed size ({max_bytes} bytes)."
+            )
             self.max_bytes = max_bytes
 
     def _json_body_limit_for_path(path: str, method: str) -> int | None:
@@ -3943,7 +3980,9 @@ def create_app(
 
             raw_headers = list(scope.get("headers") or [])
             client = scope.get("client")
-            client_host = client[0] if isinstance(client, (tuple, list)) and client else None
+            client_host = (
+                client[0] if isinstance(client, (tuple, list)) and client else None
+            )
             bind_host = (getattr(engine.config, "bind_host", "") or "").strip().lower()
             raw_host = self._header_value(raw_headers, b"host").split(",", 1)[0].strip()
 
@@ -3971,7 +4010,9 @@ def create_app(
             path = str(scope.get("path") or "")
             max_json_bytes = _json_body_limit_for_path(path, method)
             ctype = self._header_value(raw_headers, b"content-type").lower()
-            if max_json_bytes is not None and not ctype.startswith("multipart/form-data"):
+            if max_json_bytes is not None and not ctype.startswith(
+                "multipart/form-data"
+            ):
                 cl_raw = self._header_value(raw_headers, b"content-length")
                 if cl_raw:
                     try:
@@ -4021,9 +4062,7 @@ def create_app(
                     if b"referrer-policy" not in present:
                         hdrs.append((b"referrer-policy", b"no-referrer"))
                     if is_https and b"strict-transport-security" not in present:
-                        hdrs.append(
-                            (b"strict-transport-security", b"max-age=31536000")
-                        )
+                        hdrs.append((b"strict-transport-security", b"max-age=31536000"))
                     message = {**message, "headers": hdrs}
                 await send(message)
 
@@ -4595,9 +4634,7 @@ def create_app(
                     return
                 raw_auth_txt = auth_msg.get("text")
                 try:
-                    auth_payload = (
-                        json.loads(raw_auth_txt) if raw_auth_txt else {}
-                    )
+                    auth_payload = json.loads(raw_auth_txt) if raw_auth_txt else {}
                 except Exception:
                     auth_payload = {}
                 supplied = (
@@ -5164,8 +5201,7 @@ def create_app(
             "active_model_cache_key": engine.active_model_cache_key,
             "summary": summary,
             "data": [
-                e.to_public_dict(engine.prompt_cache_manager.cache_dir)
-                for e in entries
+                e.to_public_dict(engine.prompt_cache_manager.cache_dir) for e in entries
             ],
         }
 
@@ -5269,6 +5305,7 @@ def create_app(
                     "Headless browser mode is disabled by server configuration (--web-fetch-backend http).",
                 )
             fetch_kwargs: dict[str, Any] = {"max_chars": req.max_chars}
+            req_query = str(req.query or "").strip()
             try:
                 sig = inspect.signature(web_fetcher)
                 has_var_kw = any(
@@ -5279,6 +5316,8 @@ def create_app(
                     fetch_kwargs["mode"] = eff_mode
                 if norm_actions and (has_var_kw or "actions" in sig.parameters):
                     fetch_kwargs["actions"] = norm_actions
+                if req_query and (has_var_kw or "query" in sig.parameters):
+                    fetch_kwargs["query"] = req_query
             except (TypeError, ValueError):
                 pass
             result = await asyncio.to_thread(web_fetcher, req.url, **fetch_kwargs)
@@ -5322,8 +5361,7 @@ def create_app(
         try:
             sig = inspect.signature(web_searcher)
             has_var_kw = any(
-                p.kind == inspect.Parameter.VAR_KEYWORD
-                for p in sig.parameters.values()
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             )
             if not has_var_kw:
                 search_kwargs = {
@@ -5473,10 +5511,9 @@ def create_app(
     async def tools_pdf_extract(req: PdfExtractRequest):
         if not engine.config.enable_pdf_extract:
             return _openai_error(403, "pdf_extract tool is disabled on this server.")
-        if (
-            (req.backend or "auto").strip().lower() == "builtin"
-            and shutil.which("pdftotext") is not None
-        ):
+        if (req.backend or "auto").strip().lower() == "builtin" and shutil.which(
+            "pdftotext"
+        ) is not None:
             return _openai_error(
                 403,
                 "In-process builtin PDF backend is disabled when sandboxed pdftotext is available.",
@@ -5921,7 +5958,9 @@ def create_app(
             url = str(args.get("url") or "")
             out_limit = max(500, min(int(req.tool_max_chars or 12000), 64000))
             try:
-                max_chars = min(max(500, int(args.get("max_chars") or out_limit)), out_limit)
+                max_chars = min(
+                    max(500, int(args.get("max_chars") or out_limit)), out_limit
+                )
             except (TypeError, ValueError):
                 max_chars = out_limit
             try:
@@ -5936,10 +5975,13 @@ def create_app(
                     else (
                         "http"
                         if req.confirm_web_tools
-                        else normalize_web_fetch_backend(engine.config.web_fetch_backend)
+                        else normalize_web_fetch_backend(
+                            engine.config.web_fetch_backend
+                        )
                     )
                 )
                 fetch_kwargs: dict[str, Any] = {"max_chars": max_chars}
+                arg_query = str(args.get("query") or "").strip()
                 try:
                     sig = inspect.signature(web_fetcher)
                     has_var_kw = any(
@@ -5950,6 +5992,8 @@ def create_app(
                         fetch_kwargs["mode"] = eff_mode
                     if norm_actions and (has_var_kw or "actions" in sig.parameters):
                         fetch_kwargs["actions"] = norm_actions
+                    if arg_query and (has_var_kw or "query" in sig.parameters):
+                        fetch_kwargs["query"] = arg_query
                 except (TypeError, ValueError):
                     pass
                 result = await asyncio.to_thread(web_fetcher, url, **fetch_kwargs)
@@ -5999,6 +6043,8 @@ def create_app(
             latest_user_prompt = _latest_user_prompt_text(current_messages)
             max_rounds = max(0, min(int(req.max_tool_rounds), 10))
             tool_round = 0
+            force_final_synthesis = False
+            eff_max_thinking = _resolve_max_thinking_tokens(req)
             prior_signatures: set[str] = set()
             last_tool_error: tuple[str, str] | None = None
             consecutive_same_err = 0
@@ -6011,6 +6057,8 @@ def create_app(
                 round_t0 = time.monotonic()
                 should_auto_exec = False
                 round_stats = GenerationStats()
+                queue_wait_ms = 0.0
+                acq_t0 = time.monotonic()
 
                 async with engine.acquire_slot(
                     kind="chat",
@@ -6019,6 +6067,7 @@ def create_app(
                     waiter_id=job.job_id,
                     raw_images=current_images or None,
                 ):
+                    queue_wait_ms = (time.monotonic() - acq_t0) * 1000.0
                     if job._cancel_requested:
                         engine.job_manager.finish_cancelled(job)
                         return
@@ -6058,13 +6107,36 @@ def create_app(
                     enable_thinking = _resolve_enable_thinking(
                         req, engine.config.enable_thinking
                     )
+                    round_messages = current_messages
+                    round_tools = None if force_final_synthesis else req.tools
+                    round_tool_choice = (
+                        None if force_final_synthesis else req.tool_choice
+                    )
+                    round_parse_tools = False if force_final_synthesis else parse_tools
+                    if force_final_synthesis:
+                        round_messages = [dict(m) for m in current_messages]
+                        synth_note = (
+                            "\n\n[System note: Tool call limit reached. Do not call any more "
+                            "tools; provide your best final answer now summarizing what you "
+                            "found and noting any missing data or blockers.]"
+                        )
+                        if round_messages and round_messages[-1].get("role") == "tool":
+                            round_messages[-1]["content"] = (
+                                str(round_messages[-1].get("content") or "")
+                                + synth_note
+                            )
+                        else:
+                            round_messages.append(
+                                {"role": "system", "content": synth_note.strip()}
+                            )
+
                     prepared = prepare_chat_prompt(
-                        current_messages,
+                        round_messages,
                         template=engine.chat_template,
                         model_name=engine._model_hint,
                         enable_thinking=enable_thinking,
-                        tools=req.tools,
-                        tool_choice=req.tool_choice,
+                        tools=round_tools,
+                        tool_choice=round_tool_choice,
                         response_format=req.response_format,
                         hf_tokenizer=engine.hf_tokenizer,
                     )
@@ -6095,7 +6167,7 @@ def create_app(
                     )
                     parser = OutputStreamParser(
                         prefilled_thinking=prepared.prefilled_thinking,
-                        parse_tools=parse_tools,
+                        parse_tools=round_parse_tools,
                         stop_sequences=stop_sequences,
                     )
                     req_log.on_start(
@@ -6136,6 +6208,15 @@ def create_app(
                     stats = GenerationStats()
                     tool_index = 0
                     aborted_sent = False
+                    can_cap_thinking = (
+                        eff_max_thinking is not None
+                        and enable_thinking
+                        and isinstance(prepared.prompt_or_tokens, str)
+                        and not current_images
+                    )
+                    raw_thinking_chunks: list[str] = []
+                    thinking_tok_est = 0
+                    thinking_capped = False
 
                     try:
                         while True:
@@ -6165,6 +6246,19 @@ def create_app(
                                     reasoning_content=delta.reasoning_content,
                                     tool_calls=delta_tools or None,
                                 )
+                                if (
+                                    can_cap_thinking
+                                    and not thinking_capped
+                                    and parser.in_thinking
+                                    and not parser.content_text
+                                    and tool_index == 0
+                                ):
+                                    raw_thinking_chunks.append(payload)
+                                    thinking_tok_est += max(1, len(payload) // 4)
+                                    if thinking_tok_est >= eff_max_thinking:
+                                        thinking_capped = True
+                                        stats.stopped_by_seq = True
+                                        engine.abort_current(stopped_by_seq=True)
                                 if delta.stopped:
                                     stats.stopped_by_seq = True
                                     engine.abort_current(stopped_by_seq=True)
@@ -6189,6 +6283,123 @@ def create_app(
                                 stats = final_stats
                         except BaseException:
                             pass
+
+                    if (
+                        thinking_capped
+                        and not job._cancel_requested
+                        and not (stats.error and not stats.stopped_by_seq)
+                        and isinstance(prepared.prompt_or_tokens, str)
+                    ):
+                        close_tag = _thinking_close_tag(engine.chat_template)
+                        close_delta = parser.feed(close_tag)
+                        if close_delta.reasoning_content or close_delta.content:
+                            engine.job_manager.append_delta(
+                                job,
+                                content=close_delta.content,
+                                reasoning_content=close_delta.reasoning_content,
+                            )
+                        cont_prompt = (
+                            prepared.prompt_or_tokens
+                            + "".join(raw_thinking_chunks)
+                            + close_tag
+                        )
+                        rem_tokens = (
+                            max(64, max_new_tokens - stats.completion_tokens)
+                            if max_new_tokens > 0
+                            else engine.config.max_context_len
+                        )
+                        phase1_stats = stats
+                        q2, f2 = engine._start_generation(
+                            prompt_or_tokens=cont_prompt,
+                            role=prepared.role,
+                            enable_thinking=False,
+                            max_new_tokens=rem_tokens,
+                            sampling_params=sampling_params,
+                            system_prompt=prepared.system_prompt,
+                            runtime_tools_json=prepared.runtime_tools_json,
+                            raw_images=None,
+                            preencoded_image=None,
+                            prompt_cache_key=None,
+                        )
+                        stats2 = GenerationStats()
+                        aborted_sent2 = False
+                        try:
+                            while True:
+                                if job._cancel_requested and not aborted_sent2:
+                                    aborted_sent2 = True
+                                    engine.abort_current()
+                                try:
+                                    kind2, payload2 = await asyncio.wait_for(
+                                        q2.get(), timeout=0.25
+                                    )
+                                except TimeoutError:
+                                    continue
+                                if kind2 == "text":
+                                    req_log.on_raw_chunk(payload2)
+                                    delta2 = parser.feed(payload2)
+                                    delta_tools2: list[dict[str, Any]] = []
+                                    for tc in delta2.tool_calls:
+                                        if (
+                                            not req.parallel_tool_calls
+                                            and tool_index >= 1
+                                        ):
+                                            continue
+                                        delta_tools2.append(
+                                            tc.to_openai_dict(index=tool_index)
+                                        )
+                                        tool_index += 1
+                                    engine.job_manager.append_delta(
+                                        job,
+                                        content=delta2.content,
+                                        reasoning_content=delta2.reasoning_content,
+                                        tool_calls=delta_tools2 or None,
+                                    )
+                                    if delta2.stopped:
+                                        stats2.stopped_by_seq = True
+                                        engine.abort_current(stopped_by_seq=True)
+                                elif kind2 == "error":
+                                    stats2.error = str(payload2)
+                                elif kind2 == "done":
+                                    stopped2 = stats2.stopped_by_seq
+                                    prev_err2 = stats2.error
+                                    stats2 = payload2
+                                    stats2.stopped_by_seq = stopped2
+                                    if prev_err2 and not stats2.error:
+                                        stats2.error = prev_err2
+                                    break
+                        except BaseException:
+                            engine.abort_current()
+                            raise
+                        finally:
+                            try:
+                                final_stats2 = await asyncio.shield(f2)
+                                if (
+                                    not stats2.prompt_tokens
+                                    and final_stats2.prompt_tokens
+                                ):
+                                    stats2 = final_stats2
+                            except BaseException:
+                                pass
+                        stats = GenerationStats(
+                            prompt_tokens=phase1_stats.prompt_tokens,
+                            prefill_tokens=phase1_stats.prefill_tokens,
+                            cached_tokens=phase1_stats.cached_tokens,
+                            completion_tokens=(
+                                phase1_stats.completion_tokens
+                                + stats2.completion_tokens
+                            ),
+                            prefill_time_ms=(
+                                phase1_stats.prefill_time_ms + stats2.prefill_time_ms
+                            ),
+                            generate_time_ms=(
+                                phase1_stats.generate_time_ms + stats2.generate_time_ms
+                            ),
+                            hit_eos=stats2.hit_eos,
+                            stopped_by_seq=stats2.stopped_by_seq,
+                            aborted=stats2.aborted,
+                            error=stats2.error,
+                            prompt_cache_hit=phase1_stats.prompt_cache_hit,
+                        )
 
                     if job._cancel_requested and not stats.stopped_by_seq:
                         req_log.on_finish(stats, parser=parser, aborted=True)
@@ -6247,7 +6458,8 @@ def create_app(
                     round_stats = stats
 
                     should_auto_exec = (
-                        tool_index > 0
+                        not force_final_synthesis
+                        and tool_index > 0
                         and not parser.truncated_tool_call
                         and tool_round < max_rounds
                         and _can_auto_execute_tool_calls(
@@ -6257,21 +6469,27 @@ def create_app(
                         )
                     )
                     if not should_auto_exec:
+                        final_round_elapsed_ms = max(
+                            0, int(round((time.monotonic() - round_t0) * 1000.0))
+                        )
+                        usage_out = _usage_payload(stats, queue_wait_ms=queue_wait_ms)
                         if (
-                            tool_index > 0
+                            not force_final_synthesis
+                            and tool_index > 0
                             and not parser.truncated_tool_call
                             and req.suspend_on_tool_call
                         ):
                             engine.job_manager.suspend_for_tool(
                                 job,
                                 finish_reason=reason,
-                                usage=_usage_payload(stats),
+                                usage=usage_out,
                             )
                         else:
                             engine.job_manager.finish_completed(
                                 job,
                                 finish_reason=reason,
-                                usage=_usage_payload(stats),
+                                usage=usage_out,
+                                elapsed_ms=final_round_elapsed_ms,
                             )
                         return
 
@@ -6298,6 +6516,7 @@ def create_app(
                     fn = tc.get("function") or {}
                     tc_name = str(fn.get("name") or "")
                     tc_id = str(tc.get("id") or "")
+                    tool_t0 = time.monotonic()
                     if tc_idx >= max_calls_per_round:
                         ok = False
                         output = (
@@ -6309,6 +6528,9 @@ def create_app(
                         ok, output, rendered_with = await _execute_server_tool_call(
                             tc, req=req, prior_signatures=prior_signatures
                         )
+                    tool_elapsed_ms = max(
+                        0, int(round((time.monotonic() - tool_t0) * 1000.0))
+                    )
                     if not ok:
                         err_pair = (tc_name, output)
                         if last_tool_error == err_pair:
@@ -6327,6 +6549,7 @@ def create_app(
                             "ok": ok,
                             "output": output,
                             "rendered_with": rendered_with,
+                            "elapsed_ms": tool_elapsed_ms,
                         }
                     )
                     tool_msg: dict[str, Any] = {
@@ -6345,27 +6568,21 @@ def create_app(
                 round_elapsed_ms = max(
                     0, int(round((time.monotonic() - round_t0) * 1000.0))
                 )
+                round_usage = _usage_payload(round_stats, queue_wait_ms=queue_wait_ms)
                 engine.job_manager.commit_server_tool_turn(
                     job,
                     tool_results=tool_results,
-                    usage=_usage_payload(round_stats),
+                    usage=round_usage,
                     elapsed_ms=round_elapsed_ms,
                 )
 
                 if job._cancel_requested:
-                    engine.job_manager.finish_cancelled(
-                        job, usage=_usage_payload(round_stats)
-                    )
-                    return
-                if consecutive_same_err >= 3:
-                    engine.job_manager.finish_completed(
-                        job,
-                        finish_reason="stop",
-                        usage=_usage_payload(round_stats),
-                    )
+                    engine.job_manager.finish_cancelled(job, usage=round_usage)
                     return
 
                 tool_round += 1
+                if consecutive_same_err >= 3 or tool_round >= max_rounds:
+                    force_final_synthesis = True
         except asyncio.CancelledError:
             if not job.is_terminal:
                 engine.job_manager.finish_cancelled(job)
@@ -6623,7 +6840,11 @@ def create_app(
             engine.job_manager.finish_cancelled(job)
         elif engine.is_slot_holder(job.job_id):
             engine.abort_current()
-        elif job.status == "running_tool" and job._task is not None and not job._task.done():
+        elif (
+            job.status == "running_tool"
+            and job._task is not None
+            and not job._task.done()
+        ):
             job._task.cancel()
         return _job_public_payload(job)
 
@@ -6819,6 +7040,7 @@ def create_app(
                 await stack.aclose()
 
             try:
+                acq_t0 = time.monotonic()
                 try:
                     await stack.enter_async_context(
                         engine.acquire_slot(
@@ -6831,6 +7053,7 @@ def create_app(
                 except _ClientDisconnectedWhileQueued:
                     await _cleanup_stream()
                     return JSONResponse(status_code=499, content={})
+                stream_queue_wait_ms = (time.monotonic() - acq_t0) * 1000.0
                 try:
                     await engine._ensure_active_model_locked(target_model)
                 except Exception as exc:
@@ -6841,9 +7064,7 @@ def create_app(
                         error_message=f"Failed to load model '{target_model}': {exc}",
                     )
                     await _cleanup_stream()
-                    return _openai_error(
-                        500, f"Failed to load model '{target_model}'."
-                    )
+                    return _openai_error(500, f"Failed to load model '{target_model}'.")
                 enable_thinking = _resolve_enable_thinking(
                     req, engine.config.enable_thinking
                 )
@@ -7230,7 +7451,9 @@ def create_app(
                                 "created": created,
                                 "model": model_id,
                                 "choices": [],
-                                "usage": _usage_payload(stats),
+                                "usage": _usage_payload(
+                                    stats, queue_wait_ms=stream_queue_wait_ms
+                                ),
                             }
                         )
                     yield "data: [DONE]\n\n"
@@ -7255,12 +7478,14 @@ def create_app(
 
         # Non-streaming chat completion
         try:
+            acq_t0 = time.monotonic()
             async with engine.acquire_slot(
                 kind="chat",
                 model=target_model,
                 request=request,
                 raw_images=raw_images or None,
             ):
+                nonstream_queue_wait_ms = (time.monotonic() - acq_t0) * 1000.0
                 try:
                     await engine._ensure_active_model_locked(target_model)
                 except Exception as exc:
@@ -7270,9 +7495,7 @@ def create_app(
                         error_code=500,
                         error_message=f"Failed to load model '{target_model}'.",
                     )
-                    return _openai_error(
-                        500, f"Failed to load model '{target_model}'."
-                    )
+                    return _openai_error(500, f"Failed to load model '{target_model}'.")
                 enable_thinking = _resolve_enable_thinking(
                     req, engine.config.enable_thinking
                 )
@@ -7433,7 +7656,9 @@ def create_app(
                             "finish_reason": reason,
                         }
                     ],
-                    "usage": _usage_payload(stats),
+                    "usage": _usage_payload(
+                        stats, queue_wait_ms=nonstream_queue_wait_ms
+                    ),
                 }
         except _ClientDisconnectedWhileQueued:
             return JSONResponse(status_code=499, content={})
@@ -7497,6 +7722,7 @@ def create_app(
                 await stack.aclose()
 
             try:
+                acq_t0 = time.monotonic()
                 try:
                     await stack.enter_async_context(
                         engine.acquire_slot(
@@ -7508,6 +7734,7 @@ def create_app(
                 except _ClientDisconnectedWhileQueued:
                     await _cleanup_cmpl_stream()
                     return JSONResponse(status_code=499, content={})
+                stream_queue_wait_ms = (time.monotonic() - acq_t0) * 1000.0
                 try:
                     await engine._ensure_active_model_locked(target_model)
                 except Exception as exc:
@@ -7518,9 +7745,7 @@ def create_app(
                         error_message=f"Failed to load model '{target_model}': {exc}",
                     )
                     await _cleanup_cmpl_stream()
-                    return _openai_error(
-                        500, f"Failed to load model '{target_model}'."
-                    )
+                    return _openai_error(500, f"Failed to load model '{target_model}'.")
                 sampling_params = _build_sampling_params(
                     engine.config,
                     enable_thinking=False,
@@ -7819,7 +8044,9 @@ def create_app(
                                 "created": created,
                                 "model": model_id,
                                 "choices": [],
-                                "usage": _usage_payload(stats),
+                                "usage": _usage_payload(
+                                    stats, queue_wait_ms=stream_queue_wait_ms
+                                ),
                             }
                         )
                     yield "data: [DONE]\n\n"
@@ -7841,11 +8068,13 @@ def create_app(
             )
 
         try:
+            acq_t0 = time.monotonic()
             async with engine.acquire_slot(
                 kind="completion",
                 model=target_model,
                 request=request,
             ):
+                nonstream_queue_wait_ms = (time.monotonic() - acq_t0) * 1000.0
                 try:
                     await engine._ensure_active_model_locked(target_model)
                 except Exception as exc:
@@ -7855,9 +8084,7 @@ def create_app(
                         error_code=500,
                         error_message=f"Failed to load model '{target_model}'.",
                     )
-                    return _openai_error(
-                        500, f"Failed to load model '{target_model}'."
-                    )
+                    return _openai_error(500, f"Failed to load model '{target_model}'.")
                 sampling_params = _build_sampling_params(
                     engine.config,
                     enable_thinking=False,
@@ -7966,7 +8193,9 @@ def create_app(
                             "finish_reason": reason,
                         }
                     ],
-                    "usage": _usage_payload(stats),
+                    "usage": _usage_payload(
+                        stats, queue_wait_ms=nonstream_queue_wait_ms
+                    ),
                 }
         except _ClientDisconnectedWhileQueued:
             return JSONResponse(status_code=499, content={})

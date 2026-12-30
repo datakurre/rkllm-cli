@@ -80,6 +80,7 @@ class ChatJob:
     has_images: bool = False
     request_payload: dict[str, Any] | None = None
     turns: list[dict[str, Any]] = field(default_factory=list)
+    last_round_elapsed_ms: int | None = None
 
     # Runtime-only fields (never written to disk)
     _events: deque[tuple[int, dict[str, Any]]] = field(
@@ -204,7 +205,11 @@ class ChatJob:
             "finished_at": (
                 round(self.finished_at, 3) if self.finished_at is not None else None
             ),
-            "elapsed_ms": self.elapsed_ms(),
+            "elapsed_ms": (
+                self.last_round_elapsed_ms
+                if self.last_round_elapsed_ms is not None
+                else self.elapsed_ms()
+            ),
             "seq": self.seq,
             "content_chars": len(self.content),
             "reasoning_chars": len(self.reasoning_content),
@@ -241,7 +246,11 @@ class ChatJob:
             "finished_at": (
                 round(self.finished_at, 3) if self.finished_at is not None else None
             ),
-            "elapsed_ms": self.elapsed_ms(),
+            "elapsed_ms": (
+                self.last_round_elapsed_ms
+                if self.last_round_elapsed_ms is not None
+                else self.elapsed_ms()
+            ),
             "seq": self.seq,
             "content": self.content,
             "reasoning_content": self.reasoning_content,
@@ -890,6 +899,7 @@ class ChatJobManager:
         *,
         finish_reason: str,
         usage: dict[str, Any],
+        elapsed_ms: int | None = None,
     ) -> None:
         with self._lock:
             if job.is_terminal:
@@ -898,6 +908,13 @@ class ChatJobManager:
             job.finished_at = time.time()
             job.finish_reason = finish_reason
             job.usage = usage
+            if elapsed_ms is not None:
+                job.last_round_elapsed_ms = max(0, int(elapsed_ms))
+            eff_elapsed = (
+                job.last_round_elapsed_ms
+                if job.last_round_elapsed_ms is not None
+                else job.elapsed_ms()
+            )
             job.seq += 1
             job._events.clear()
             self._scrub_finished_locked(job)
@@ -912,7 +929,7 @@ class ChatJobManager:
                     "status": "completed",
                     "finish_reason": finish_reason,
                     "usage": usage,
-                    "elapsed_ms": job.elapsed_ms(),
+                    "elapsed_ms": eff_elapsed,
                 },
             )
 
@@ -986,7 +1003,9 @@ class ChatJobManager:
         job.request_payload = None
         if self.persist_to_disk and self._db is not None:
             try:
-                self._db.execute("DELETE FROM job_events WHERE job_id = ?", (job.job_id,))
+                self._db.execute(
+                    "DELETE FROM job_events WHERE job_id = ?", (job.job_id,)
+                )
                 self._db.commit()
             except sqlite3.Error:
                 logger.warning(

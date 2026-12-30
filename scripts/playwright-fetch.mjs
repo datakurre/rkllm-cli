@@ -367,8 +367,18 @@ async function runDeclarativeActions(page, actions, deadline, allowedSiteHost) {
       const loc = await resolveAccessibleLocator(page, step.target, "fill", stepTimeout);
       await assertNotSensitiveInput(loc, "fill");
       await loc.click({ timeout: stepTimeout }).catch(() => {});
-      await loc.fill(String(step.value ?? ""), { timeout: stepTimeout });
-      await settleAfterAction(page, deadline, 1500);
+      const val = String(step.value ?? "");
+      if (val.length > 0 && val.length <= 60) {
+        try {
+          await loc.fill("", { timeout: stepTimeout });
+          await loc.pressSequentially(val, { delay: 20, timeout: stepTimeout });
+        } catch {
+          await loc.fill(val, { timeout: stepTimeout });
+        }
+      } else {
+        await loc.fill(val, { timeout: stepTimeout });
+      }
+      await settleAfterAction(page, deadline, 1800);
       continue;
     }
 
@@ -482,6 +492,26 @@ async function run() {
     const page = await context.newPage();
     let mainNavCount = 0;
     const allowedSiteHost = parsedInit.hostname;
+    const blockedRequestsMap = new Map();
+
+    function recordBlockedRequest(host, method, resourceType, reason) {
+      const cleanHost = String(host || "").trim().toLowerCase();
+      if (!cleanHost) return;
+      const key = `${cleanHost}|${method}|${reason}`;
+      const existing = blockedRequestsMap.get(key);
+      if (existing) {
+        existing.count += 1;
+        return;
+      }
+      if (blockedRequestsMap.size >= 6) return;
+      blockedRequestsMap.set(key, {
+        host: cleanHost,
+        method: String(method || "GET").toUpperCase(),
+        resource_type: String(resourceType || ""),
+        reason: String(reason || "blocked"),
+        count: 1,
+      });
+    }
 
     await context.addInitScript(() => {
       try {
@@ -497,6 +527,10 @@ async function run() {
 
     if (typeof context.routeWebSocket === "function") {
       await context.routeWebSocket("**/*", (ws) => {
+        try {
+          const wsUrl = new URL(ws.url());
+          recordBlockedRequest(wsUrl.hostname, "WS", "websocket", "websocket_blocked");
+        } catch {}
         try {
           ws.close();
         } catch {}
@@ -525,6 +559,7 @@ async function run() {
         return;
       }
 
+      const rtype = String(request.resourceType() || "").toLowerCase();
       const method = String(request.method() || "GET").toUpperCase();
       if (method !== "GET" && method !== "HEAD") {
         const sameSite =
@@ -532,6 +567,12 @@ async function run() {
           method === "POST" &&
           hostsShareSite(parsedReq.hostname, allowedSiteHost);
         if (!sameSite) {
+          recordBlockedRequest(
+            parsedReq.hostname,
+            method,
+            rtype || "xhr",
+            "cross_site_or_write_blocked"
+          );
           await route.abort("blockedbyclient");
           return;
         }
@@ -552,8 +593,10 @@ async function run() {
         }
       }
 
-      const rtype = String(request.resourceType() || "").toLowerCase();
       if (rtype !== "document" && blockedTypes.has(rtype)) {
+        if (rtype === "websocket" || rtype === "eventsource") {
+          recordBlockedRequest(parsedReq.hostname, method, rtype, "realtime_blocked");
+        }
         await route.abort("blockedbyclient");
         return;
       }
@@ -631,27 +674,36 @@ async function run() {
 
     // Wait briefly for SPA hydration / XHR bursts without stalling on long-polls.
     let preActionTexts = [];
+    let preActionUrl = "";
+    let preActionBodySample = "";
     if (mime === "text/html" || mime === "application/xhtml+xml") {
       await settleAfterAction(page, deadline, 2500);
       if (actions.length > 0) {
-        preActionTexts = await page
+        preActionUrl = page.url() || url;
+        const preSnap = await page
           .evaluate(() => {
             const seen = new Set();
             const body = document.body;
-            if (!body) return [];
+            if (!body) return { texts: [], bodySample: "" };
             const nodes = body.querySelectorAll("a,button,li,div,span,p,[role]");
             for (const el of nodes) {
-              if (seen.size >= 400) break;
+              if (seen.size >= 600) break;
               const txt = String(el.innerText || el.textContent || "")
                 .replace(/\s+/g, " ")
                 .trim();
-              if (txt.length >= 2 && txt.length <= 100) {
-                seen.add(txt);
+              if (txt.length >= 2) {
+                seen.add(txt.slice(0, 80));
               }
             }
-            return Array.from(seen);
+            const bodySample = String(body.innerText || "")
+              .replace(/\s+/g, " ")
+              .trim()
+              .slice(0, 4000);
+            return { texts: Array.from(seen), bodySample };
           })
-          .catch(() => []);
+          .catch(() => ({ texts: [], bodySample: "" }));
+        preActionTexts = preSnap.texts || [];
+        preActionBodySample = preSnap.bodySample || "";
         await runDeclarativeActions(page, actions, deadline, allowedSiteHost);
       }
     }
@@ -944,11 +996,28 @@ async function run() {
             addControlDesc(`item "${name}"`, `click:${name.toLowerCase()}`);
           }
 
+          // Prioritize explicit dropdown/listbox options first after actions
+          if (hadActions && interactiveElements.length < MAX_INTERACTIVE) {
+            const priorityOptions = Array.from(
+              document.querySelectorAll(
+                '[role="listbox"] [role="option"], [role="option"], [aria-selected]'
+              )
+            );
+            for (const el of priorityOptions) {
+              if (interactiveElements.length >= MAX_INTERACTIVE) break;
+              if (!isVisible(el)) continue;
+              const fullText = normText(el.innerText || el.textContent);
+              if (fullText.length < 2 || fullText.length > 90) continue;
+              const name = fullText.slice(0, 80);
+              addControlDesc(`option "${name}"`, `click:${name.toLowerCase()}`);
+            }
+          }
+
           // When actions ran (e.g. fill in an autocomplete input), also surface newly appeared
           // compact leaf/row elements inside root even if the SPA uses plain divs with hashed classes.
           if (hadActions && interactiveElements.length < MAX_INTERACTIVE) {
             const postNodes = Array.from(
-              root.querySelectorAll("div,li,a,span,p")
+              root.querySelectorAll("div,li,a,span")
             );
             for (const el of postNodes) {
               if (interactiveElements.length >= MAX_INTERACTIVE) break;
@@ -960,11 +1029,9 @@ async function run() {
               ) {
                 continue;
               }
-              const name = normText(el.innerText || el.textContent).slice(
-                0,
-                80
-              );
-              if (name.length < 2 || name.length > 80) continue;
+              const fullText = normText(el.innerText || el.textContent);
+              if (fullText.length < 2 || fullText.length > 90) continue;
+              const name = fullText.slice(0, 80);
               if (preSet.has(name)) continue;
               if (tag === "a" && el.getAttribute("href")) {
                 const hrefHint = formatLinkHref(el);
@@ -1016,7 +1083,11 @@ async function run() {
         if (innerText.length > maxBytes) {
           innerText = innerText.slice(0, maxBytes);
         }
-        return { title, html, innerText, interactiveElements };
+        const postBodySample = String(body.innerText || "")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 4000);
+        return { title, html, innerText, interactiveElements, postBodySample };
       },
       {
         maxBytes: maxHtmlBytes,
@@ -1024,6 +1095,12 @@ async function run() {
         baselineTexts: preActionTexts,
       }
     );
+
+    const actionsChangedPage =
+      actions.length > 0
+        ? finalUrl !== preActionUrl ||
+          (extracted.postBodySample || "") !== preActionBodySample
+        : undefined;
 
     emit({
       ok: true,
@@ -1034,6 +1111,10 @@ async function run() {
       html: extracted.html || "",
       inner_text: extracted.innerText || "",
       interactive_elements: extracted.interactiveElements || [],
+      blocked_requests: Array.from(blockedRequestsMap.values()),
+      ...(actionsChangedPage !== undefined
+        ? { actions_changed_page: actionsChangedPage }
+        : {}),
     });
   } catch (err) {
     const msg = err && err.message ? String(err.message) : String(err);

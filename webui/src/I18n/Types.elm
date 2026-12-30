@@ -139,6 +139,8 @@ type alias Translations =
     , helpAutoTrimContext : String
     , helpTemperature : String
     , helpMaxTokens : String
+    , thinkingBudget : String
+    , helpThinkingBudget : String
     , helpApiKey : String
     , themeLabel : String
     , themeAuto : String
@@ -240,6 +242,8 @@ type alias Translations =
     , statsCached : Int -> String
     , statsTokens : Int -> String -> Int -> String -> String
     , statsTps : String -> String
+    , statsPrefill : String -> String
+    , statsQueue : String -> String
     , codeBlockFallback : String
     , copied : String
     , copyCode : String
@@ -443,6 +447,8 @@ type alias Translations =
     , downloadMarkdown : String
     , retry : String
     , retryTitle : String
+    , retryAssistantTitle : String
+    , retryToolTitle : String
     , fork : String
     , forkTitle : String
     , bookmarkServiceBtn : String
@@ -507,6 +513,9 @@ type alias Translations =
     , exportMdToolCall : String
     , exportMdStats : String
     , exportMdPrompt : String
+    , exportMdCached : String
     , exportMdGen : String
+    , exportMdPrefill : String
+    , exportMdQueue : String
     , exportMdClientLog : String
     }

@@ -2509,7 +2509,7 @@ def test_truncated_tool_call_reports_length_not_tool_calls(tmp_path):
             [
                 b"<tool_call>\n<function=edit>\n<parameter=path>\ngame.js\n</parameter>\n",
                 b'<parameter=edits>\n[{"oldText": "foo',
-                b' // Spawn',
+                b" // Spawn",
             ],
             # Call 3 (stream=False, write truncated at 2 tokens)
             [
@@ -2711,22 +2711,35 @@ def test_chat_job_auto_progresses_server_tools_until_user_or_browser_tool(tmp_pa
         fetch_calls.append(url)
         return _FakeToolResult(
             {
-                "wrapped_content": f"<untrusted_web_content url=\"{url}\">Page body</untrusted_web_content>",
+                "wrapped_content": f'<untrusted_web_content url="{url}">Page body</untrusted_web_content>',
                 "rendered_with": "http",
             }
         )
 
     tools = [
-        {"type": "function", "function": {"name": "web_search", "parameters": {"type": "object"}}},
-        {"type": "function", "function": {"name": "web_fetch", "parameters": {"type": "object"}}},
-        {"type": "function", "function": {"name": "run_python", "parameters": {"type": "object"}}},
+        {
+            "type": "function",
+            "function": {"name": "web_search", "parameters": {"type": "object"}},
+        },
+        {
+            "type": "function",
+            "function": {"name": "web_fetch", "parameters": {"type": "object"}},
+        },
+        {
+            "type": "function",
+            "function": {"name": "run_python", "parameters": {"type": "object"}},
+        },
     ]
 
     # 1. Server auto-progresses web_search -> web_fetch -> final answer (user input required)
     fake_auto = MockStreamingRKLLMLib(
         responses=[
-            [b'<tool_call>\n<function=web_search>\n<parameter=query>rk3588</parameter>\n</function>\n</tool_call>'],
-            [b'<tool_call>\n<function=web_fetch>\n<parameter=url>https://example.com/a</parameter>\n</function>\n</tool_call>'],
+            [
+                b"<tool_call>\n<function=web_search>\n<parameter=query>rk3588</parameter>\n</function>\n</tool_call>"
+            ],
+            [
+                b"<tool_call>\n<function=web_fetch>\n<parameter=url>https://example.com/a</parameter>\n</function>\n</tool_call>"
+            ],
             [b"Here is the summary."],
         ]
     )
@@ -2801,8 +2814,12 @@ def test_chat_job_auto_progresses_server_tools_until_user_or_browser_tool(tmp_pa
     # 2. Server auto-progresses web_search, then stops when in-browser run_python is called
     fake_browser_stop = MockStreamingRKLLMLib(
         responses=[
-            [b'<tool_call>\n<function=web_search>\n<parameter=query>pi</parameter>\n</function>\n</tool_call>'],
-            [b'<tool_call>\n<function=run_python>\n<parameter=code>print(3.14)</parameter>\n</function>\n</tool_call>'],
+            [
+                b"<tool_call>\n<function=web_search>\n<parameter=query>pi</parameter>\n</function>\n</tool_call>"
+            ],
+            [
+                b"<tool_call>\n<function=run_python>\n<parameter=code>print(3.14)</parameter>\n</function>\n</tool_call>"
+            ],
         ]
     )
     engine2 = RKLLMServerEngine(
@@ -2857,7 +2874,9 @@ def test_chat_job_auto_progresses_server_tools_until_user_or_browser_tool(tmp_pa
     search_calls.clear()
     fake_confirm = MockStreamingRKLLMLib(
         responses=[
-            [b'<tool_call>\n<function=web_search>\n<parameter=query>blocked</parameter>\n</function>\n</tool_call>'],
+            [
+                b"<tool_call>\n<function=web_search>\n<parameter=query>blocked</parameter>\n</function>\n</tool_call>"
+            ],
         ]
     )
     engine3 = RKLLMServerEngine(
@@ -2906,3 +2925,138 @@ def test_chat_job_auto_progresses_server_tools_until_user_or_browser_tool(tmp_pa
         assert search_calls == []
 
     asyncio.run(run_with_fakes(engine3, scenario_confirm_stop))
+
+
+def test_chat_job_max_tool_rounds_runs_final_synthesis_and_thinking_cap(tmp_path):
+    class _FakeToolResult:
+        def __init__(self, payload: dict[str, Any]):
+            self._payload = payload
+
+        def to_dict(self) -> dict[str, Any]:
+            return dict(self._payload)
+
+    def fake_search(query: str, **kwargs):
+        return _FakeToolResult(
+            {
+                "wrapped_content": f"<untrusted_web_search>Result for {query}</untrusted_web_search>",
+                "backend": "ddg",
+            }
+        )
+
+    tools = [
+        {
+            "type": "function",
+            "function": {"name": "web_search", "parameters": {"type": "object"}},
+        },
+    ]
+
+    # 1. Hitting max_tool_rounds=1 executes 1 tool round then runs 1 synthesis pass with tools=None
+    fake_synth = MockStreamingRKLLMLib(
+        responses=[
+            [
+                b"<tool_call>\n<function=web_search>\n<parameter=query>rkllm</parameter>\n</function>\n</tool_call>"
+            ],
+            [b"Final synthesized answer based on search."],
+        ]
+    )
+    cfg = ServerConfig(
+        model_path="/models/Qwen3.5-4B.rkllm",
+        model_name="Qwen/Qwen3.5-4B",
+        chat_template="chatml",
+        jobs_dir=str(tmp_path / "jobs_synth"),
+        enable_web_search=True,
+        auto_prompt_cache=False,
+    )
+    engine = RKLLMServerEngine(cfg, rkllm_lib=fake_synth)
+
+    async def scenario_synth(app):
+        s, _, b = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/jobs",
+            headers={"X-RKLLM-Harness-Token": app.state.harness_token},
+            json_body={
+                "model": "Qwen/Qwen3.5-4B",
+                "messages": [{"role": "user", "content": "Find rkllm info"}],
+                "tools": tools,
+                "server_auto_tools": True,
+                "confirm_web_tools": False,
+                "max_tool_rounds": 1,
+                "client_request_id": "synth-1",
+            },
+        )
+        assert s == 202
+        job_id = json.loads(b)["job_id"]
+        deadline = time.monotonic() + 3.0
+        state = None
+        while time.monotonic() < deadline:
+            _, _, bj = await asgi_request(app, "GET", f"/v1/chat/jobs/{job_id}")
+            state = json.loads(bj)
+            if state["status"] == "completed":
+                break
+            await asyncio.sleep(0.02)
+        assert state is not None
+        assert state["status"] == "completed"
+        assert state["finish_reason"] == "stop"
+        assert state["content"] == "Final synthesized answer based on search."
+        assert len(state["turns"]) == 1
+        assert state["turns"][0]["tool_results"][0]["elapsed_ms"] >= 0
+        assert "timings" in state["usage"]
+        assert "queue_ms" in state["usage"]["timings"]
+        assert "prefill_ms" in state["usage"]["timings"]
+        assert "decode_ms" in state["usage"]["timings"]
+
+    async def run_with_fakes(eng, fn):
+        app = create_app(eng, web_searcher=fake_search)
+        async with app.router.lifespan_context(app):
+            await fn(app)
+
+    asyncio.run(run_with_fakes(engine, scenario_synth))
+
+    # 2. max_thinking_tokens caps phase 1 thinking and continues into phase 2 answer
+    long_thought = b"<think>\n" + (b"reasoning step about the problem " * 12)
+    fake_cap = MockStreamingRKLLMLib(
+        responses=[
+            [long_thought],
+            [b"Capped final answer."],
+        ]
+    )
+    cfg2 = ServerConfig(
+        model_path="/models/Qwen3.5-4B.rkllm",
+        model_name="Qwen/Qwen3.5-4B",
+        chat_template="chatml",
+        jobs_dir=str(tmp_path / "jobs_think_cap"),
+        auto_prompt_cache=False,
+    )
+    engine2 = RKLLMServerEngine(cfg2, rkllm_lib=fake_cap)
+
+    async def scenario_think_cap(app):
+        s, _, b = await asgi_request(
+            app,
+            "POST",
+            "/v1/chat/jobs",
+            json_body={
+                "model": "Qwen/Qwen3.5-4B",
+                "messages": [{"role": "user", "content": "Think briefly and answer"}],
+                "enable_thinking": True,
+                "max_thinking_tokens": 32,
+                "client_request_id": "think-cap-1",
+            },
+        )
+        assert s == 202
+        job_id = json.loads(b)["job_id"]
+        deadline = time.monotonic() + 3.0
+        state = None
+        while time.monotonic() < deadline:
+            _, _, bj = await asgi_request(app, "GET", f"/v1/chat/jobs/{job_id}")
+            state = json.loads(bj)
+            if state["status"] == "completed":
+                break
+            await asyncio.sleep(0.02)
+        assert state is not None
+        assert state["status"] == "completed"
+        assert state["content"] == "Capped final answer."
+        assert "reasoning step" in state["reasoning_content"]
+        assert len(fake_cap.runs) == 2
+
+    asyncio.run(run_with_fakes(engine2, scenario_think_cap))
