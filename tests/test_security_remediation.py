@@ -251,6 +251,21 @@ def test_health_auth_strips_paths_and_loopback_rebinding_and_kv_clear_cors(
         )
         assert s_rebind == 403
 
+        # Trusted loopback proxy (including IPv4-mapped IPv6 / scoped ::1) allows forwarded Host
+        engine.config.trusted_proxies = ["127.0.0.1", "::1"]
+        try:
+            for peer_ip in ("127.0.0.1", "::ffff:127.0.0.1", "::1%lo"):
+                s_proxy, _, _ = await asgi_request(
+                    app,
+                    "GET",
+                    "/health",
+                    headers={"Host": "mind2.example.ts.net"},
+                    client=(peer_ip, 12345),
+                )
+                assert s_proxy == 200
+        finally:
+            engine.config.trusted_proxies = []
+
         # /v1/kv_cache/clear rejects cross-site browser requests and omits wildcard CORS
         s_cors, h_cors, _ = await asgi_request(
             app,
@@ -729,6 +744,8 @@ def test_webui_sandbox_playwright_extension_and_nixos_hardening(tmp_path):
 
     flake_nix = (REPO_ROOT / "flake.nix").read_text(encoding="utf-8")
     assert 'default = "127.0.0.1";' in flake_nix
+    assert "trustedProxies = lib.mkOption" in flake_nix
+    assert '"--trusted-proxy"' in flake_nix
     assert "users.users.rkllm =" in flake_nix
     assert 'User = "rkllm";' in flake_nix
     assert "NoNewPrivileges = true;" in flake_nix

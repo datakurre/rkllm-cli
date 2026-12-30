@@ -155,6 +155,11 @@
               default = 8080;
               description = "Listen port.";
             };
+            trustedProxies = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              default = [ ];
+              description = "Trusted reverse-proxy IPs or CIDRs allowed to forward Host/X-Forwarded-Host/Proto (e.g. [ \"127.0.0.1\" \"::1\" ] for Tailscale Serve).";
+            };
             tlsCert = lib.mkOption {
               type = lib.types.nullOr lib.types.str;
               default = null;
@@ -245,6 +250,10 @@
                     "--port"
                     (toString cfg.port)
                   ]
+                  ++ lib.concatMap (p: [
+                    "--trusted-proxy"
+                    p
+                  ]) cfg.trustedProxies
                   ++ lib.optionals (cfg.configFile != null) [
                     "--config"
                     cfg.configFile

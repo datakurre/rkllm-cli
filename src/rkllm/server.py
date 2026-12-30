@@ -3890,6 +3890,18 @@ def create_app(
             bare = h.rsplit(":", 1)[0]
         return bare in _LOOPBACK_HOSTS
 
+    def _normalize_ip(raw_ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+        bare = raw_ip.strip().split("%", 1)[0]
+        if not bare:
+            return None
+        try:
+            addr = ipaddress.ip_address(bare)
+        except ValueError:
+            return None
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            return addr.ipv4_mapped
+        return addr
+
     def _is_trusted_proxy(client_host: str | None) -> bool:
         if not client_host:
             return False
@@ -3899,10 +3911,7 @@ def create_app(
         host_str = client_host.strip()
         if not host_str:
             return False
-        try:
-            client_ip = ipaddress.ip_address(host_str)
-        except ValueError:
-            client_ip = None
+        client_ip = _normalize_ip(host_str)
         for entry in proxies:
             cand = str(entry).strip()
             if not cand:
@@ -3921,8 +3930,10 @@ def create_app(
                 if "/" in cand:
                     if client_ip in ipaddress.ip_network(cand, strict=False):
                         return True
-                elif client_ip == ipaddress.ip_address(cand):
-                    return True
+                else:
+                    cand_ip = _normalize_ip(cand)
+                    if cand_ip is not None and client_ip == cand_ip:
+                        return True
             except ValueError:
                 continue
         return False

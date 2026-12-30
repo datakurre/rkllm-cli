@@ -1468,6 +1468,7 @@ def serve(
             port=eff_port,
             log_level=eff_log_level,
             log_config=_build_uvicorn_log_config(),
+            proxy_headers=False,
             **ssl_kwargs,
         )
         return
@@ -1616,6 +1617,7 @@ def serve(
             port=port,
             log_level=log_level,
             log_config=_build_uvicorn_log_config(),
+            proxy_headers=False,
             **ssl_kwargs,
         )
         return
@@ -1697,6 +1699,7 @@ def serve(
         image_end=image_end,
         image_content=image_content,
         api_key=api_key,
+        trusted_proxies=_parse_trusted_proxies(trusted_proxy),
         webui_dir=webui_dir if webui else None,
         webui_title=webui_title,
         enable_web_fetch=False if offline else web_fetch,
@@ -1732,6 +1735,7 @@ def serve(
         port=port,
         log_level=log_level,
         log_config=_build_uvicorn_log_config(),
+        proxy_headers=False,
         **ssl_kwargs,
     )
 

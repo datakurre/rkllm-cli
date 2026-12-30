@@ -141,6 +141,7 @@ cat <<'EOF' > rkllm.toml
 [server]
 host = "127.0.0.1"
 port = 8080
+# trusted_proxies = ["127.0.0.1", "::1"]  # enable when exposing via Tailscale Serve or a local reverse proxy
 default_model = "Qwen/Qwen3.5-4B"
 perf = true
 auto_prompt_cache = true
@@ -338,12 +339,14 @@ rkllm top --once
 
 The recommended setup keeps `rkllm serve` bound to loopback (`127.0.0.1`) and uses **Tailscale Serve** for automatic HTTPS and MagicDNS access restricted strictly to your tailnet.
 
+> **Important:** Because `rkllm serve` enforces loopback DNS rebinding protection, you must trust the local Tailscale Serve proxy (`trusted_proxies = ["127.0.0.1", "::1"]` in `rkllm.toml`, or `--trusted-proxy 127.0.0.1 --trusted-proxy ::1`) so it accepts your `*.ts.net` `Host` header.
+
 ### 1. Start `rkllm serve` on the RK3588 host
 
-On your Mind2 / RK3588 device, start the server using the `rkllm.toml` configuration file from above (loads `Qwen/Qwen3.5-4B` with vision by default, keeps 9B models batch-only in the WebUI, and enables Parakeet TDT ASR + the NVMe batch queue):
+On your Mind2 / RK3588 device, start the server using the `rkllm.toml` configuration file from above (with `trusted_proxies = ["127.0.0.1", "::1"]` uncommented, or pass `--trusted-proxy 127.0.0.1 --trusted-proxy ::1` on the CLI):
 
 ```bash
-rkllm serve --config ./rkllm.toml
+rkllm serve --config ./rkllm.toml --trusted-proxy 127.0.0.1 --trusted-proxy ::1
 ```
 
 Or run a single model directly without a config file:
@@ -354,6 +357,8 @@ rkllm serve ./Ornith-1.5-9B-rk3588-w4a8-opt-1-hybrid-ratio-0.0.rkllm \
   --vision-model ./Ornith-1.5-9B-vision-rk3588.rknn \
   --host 127.0.0.1 \
   --port 8080 \
+  --trusted-proxy 127.0.0.1 \
+  --trusted-proxy ::1 \
   --max-context-len 16384 \
   --cpu-order 4,5,6,7 \
   --chat-template chatml \
