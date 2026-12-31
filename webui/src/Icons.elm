@@ -1,5 +1,6 @@
 module Icons exposing
     ( alertCircle
+    , arrowDown
     , arrowUp
     , bookmark
     , braces
@@ -140,6 +141,14 @@ camera size =
     icon size
         [ path "M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"
         , circle "12" "13" "3"
+        ]
+
+
+arrowDown : Int -> Html msg
+arrowDown size =
+    icon size
+        [ path "M12 5v14"
+        , path "m19 12-7 7-7-7"
         ]
 
 

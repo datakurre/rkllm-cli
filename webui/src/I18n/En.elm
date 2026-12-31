@@ -787,4 +787,5 @@ translations =
     , exportMdPrefill = "prefill"
     , exportMdQueue = "queue"
     , exportMdClientLog = "Client Event Log"
+    , scrollToBottomLabel = "Scroll to bottom"
     }

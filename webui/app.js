@@ -433,6 +433,171 @@
         }
       }, true);
 
+      // --- Interactive swipe-to-open & swipe-to-close for sidebar drawer ---
+      let activeDrawerSwipe = null;
+      let suppressDrawerClickUntil = 0;
+
+      function hasHorizontallyScrollableAncestor(target, stopEl) {
+        let node = target instanceof Element ? target : null;
+        while (node && node !== stopEl) {
+          const ox = window.getComputedStyle(node).overflowX;
+          if (
+            (ox === "auto" || ox === "scroll" || ox === "overlay") &&
+            node.scrollWidth > node.clientWidth + 2 &&
+            node.scrollLeft > 2
+          ) {
+            return true;
+          }
+          node = node.parentElement;
+        }
+        return false;
+      }
+
+      function clearDrawerDragStyles(s) {
+        if (!s) return;
+        if (s.sidebar) {
+          delete s.sidebar.dataset.drawerDragging;
+          s.sidebar.style.removeProperty("--drawer-x");
+        }
+        if (s.backdrop) {
+          delete s.backdrop.dataset.drawerDragging;
+          s.backdrop.style.removeProperty("--drawer-backdrop-opacity");
+        }
+      }
+
+      document.addEventListener("touchstart", (ev) => {
+        if (!ev.touches || ev.touches.length !== 1) {
+          if (activeDrawerSwipe) {
+            clearDrawerDragStyles(activeDrawerSwipe);
+            activeDrawerSwipe = null;
+          }
+          return;
+        }
+        if (activeSwipe) return;
+        if (document.querySelector(".shortcut-modal-backdrop")) return;
+        const sel = window.getSelection ? window.getSelection() : null;
+        if (sel && !sel.isCollapsed && String(sel).length > 0) return;
+
+        const sidebar = document.getElementById("sidebar-drawer");
+        const backdrop = document.getElementById("sidebar-backdrop");
+        const mainEl = document.getElementById("main-content");
+        const target = ev.target instanceof Element ? ev.target : null;
+        if (!sidebar || !backdrop || !target) return;
+
+        const wasOpen = sidebar.classList.contains("open");
+        if (wasOpen) {
+          if (openSwipeWrap) return;
+          if (target.closest('.chat-item-swipe[data-swipe-disabled="false"]')) return;
+          if (!sidebar.contains(target) && !backdrop.contains(target)) return;
+        } else {
+          if (!mainEl || !mainEl.contains(target)) return;
+          if (target.closest("input, textarea, select, [contenteditable='true'], [contenteditable=''], audio, video, [data-ptt='true'], .chat-tabs")) {
+            return;
+          }
+          if (hasHorizontallyScrollableAncestor(target, mainEl)) return;
+        }
+
+        const drawerWidth = sidebar.getBoundingClientRect().width || 300;
+        const touch = ev.touches[0];
+        activeDrawerSwipe = {
+          sidebar,
+          backdrop,
+          wasOpen,
+          drawerWidth,
+          startX: touch.clientX,
+          startY: touch.clientY,
+          lastX: touch.clientX,
+          lastT: performance.now(),
+          vx: 0,
+          progress: wasOpen ? 1 : 0,
+          locked: null,
+          crossedSnap: false
+        };
+      }, { passive: true });
+
+      document.addEventListener("touchmove", (ev) => {
+        const s = activeDrawerSwipe;
+        if (!s) return;
+        if (!ev.touches || ev.touches.length !== 1) {
+          clearDrawerDragStyles(s);
+          activeDrawerSwipe = null;
+          return;
+        }
+        const touch = ev.touches[0];
+        const x = touch.clientX;
+        const y = touch.clientY;
+        const dx = x - s.startX;
+        const dy = y - s.startY;
+        const now = performance.now();
+        const dt = now - s.lastT;
+        if (dt >= 8) {
+          s.vx = (x - s.lastX) / dt;
+          s.lastX = x;
+          s.lastT = now;
+        }
+
+        if (s.locked === null) {
+          if (Math.hypot(dx, dy) < 12) return;
+          if (Math.abs(dy) * 1.25 > Math.abs(dx) || (!s.wasOpen && dx < 0) || (s.wasOpen && dx > 0)) {
+            activeDrawerSwipe = null;
+            return;
+          }
+          s.locked = "horizontal";
+          s.sidebar.dataset.drawerDragging = "true";
+          s.backdrop.dataset.drawerDragging = "true";
+          if (!s.wasOpen && document.activeElement && document.activeElement.id === "composer-input") {
+            document.activeElement.blur();
+          }
+        }
+
+        if (s.locked !== "horizontal") return;
+        if (ev.cancelable) ev.preventDefault();
+
+        const rawProgress = s.wasOpen ? (1 + dx / s.drawerWidth) : (dx / s.drawerWidth);
+        const progress = Math.max(0, Math.min(1, rawProgress));
+        s.progress = progress;
+        const translatePx = -s.drawerWidth * (1 - progress);
+        s.sidebar.style.setProperty("--drawer-x", translatePx.toFixed(1) + "px");
+        s.backdrop.style.setProperty("--drawer-backdrop-opacity", progress.toFixed(3));
+
+        const pastThreshold = s.wasOpen ? progress <= 0.65 : progress >= 0.35;
+        if (pastThreshold && !s.crossedSnap) {
+          s.crossedSnap = true;
+          try {
+            if (navigator.vibrate) navigator.vibrate(8);
+          } catch (_) {}
+        } else if (!pastThreshold) {
+          s.crossedSnap = false;
+        }
+      }, { passive: false });
+
+      function finishDrawerSwipe(cancelled) {
+        const s = activeDrawerSwipe;
+        if (!s) return;
+        activeDrawerSwipe = null;
+        clearDrawerDragStyles(s);
+        if (s.locked !== "horizontal") return;
+        suppressDrawerClickUntil = performance.now() + 300;
+        if (cancelled) return;
+        const shouldOpen = s.wasOpen
+          ? !(s.progress <= 0.65 || s.vx <= -0.45)
+          : (s.progress >= 0.35 || s.vx >= 0.45);
+        if (shouldOpen !== s.wasOpen && app.ports.onSidebarSwipe) {
+          app.ports.onSidebarSwipe.send(shouldOpen);
+        }
+      }
+
+      document.addEventListener("touchend", () => finishDrawerSwipe(false), { passive: true });
+      document.addEventListener("touchcancel", () => finishDrawerSwipe(true), { passive: true });
+
+      document.addEventListener("click", (ev) => {
+        if (performance.now() < suppressDrawerClickUntil) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          suppressDrawerClickUntil = 0;
+        }
+      }, true);
+
       let activeController = null;
       let activeToolFetchController = null;
       let currentApiKey = (saved && saved.settings && typeof saved.settings.apiKey === "string")
@@ -1810,11 +1975,14 @@
       let lastMessagesScrollTop = 0;
       let lastUpwardScrollIntentAt = 0;
       let isTouchingMessages = false;
+      let touchMessagesStartY = null;
       let touchMessagesLastY = null;
       let touchDragDir = null;
       let isDraggingMessagesScrollbar = false;
       let pendingScrollRaf = null;
       let pendingScrollForce = false;
+      let scrollBottomBtnVisible = false;
+      let smoothScrollingUntil = 0;
 
       function getMessagesScrollEl() {
         return document.getElementById("messages-scroll");
@@ -1826,6 +1994,28 @@
 
       function hasScrollableOverflow(el) {
         return Boolean(el) && el.scrollHeight > el.clientHeight + 2;
+      }
+
+      function updateScrollBottomVisibility() {
+        const el = getMessagesScrollEl();
+        let next = false;
+        if (el && hasScrollableOverflow(el)) {
+          const dist = getDistanceFromBottom(el);
+          if (dist <= 48) {
+            smoothScrollingUntil = 0;
+          }
+          if (performance.now() < smoothScrollingUntil && chatAutoFollow) {
+            next = false;
+          } else {
+            next = scrollBottomBtnVisible ? dist > 48 : dist > 120;
+          }
+        }
+        if (next !== scrollBottomBtnVisible) {
+          scrollBottomBtnVisible = next;
+          if (app.ports.onScrollBottomVisibility) {
+            app.ports.onScrollBottomVisibility.send(next);
+          }
+        }
       }
 
       function hasScrollableAncestorAbove(target, stopEl) {
@@ -1844,6 +2034,7 @@
 
       function pauseChatAutoFollow() {
         chatAutoFollow = false;
+        smoothScrollingUntil = 0;
         lastUpwardScrollIntentAt = performance.now();
       }
 
@@ -1879,15 +2070,25 @@
         const el = getMessagesScrollEl();
         if (!el || !el.contains(ev.target) || !ev.touches || ev.touches.length !== 1) return;
         isTouchingMessages = true;
-        touchMessagesLastY = ev.touches[0].clientY;
+        touchMessagesStartY = ev.touches[0].clientY;
+        touchMessagesLastY = touchMessagesStartY;
         touchDragDir = null;
       }, { passive: true, capture: true });
 
       document.addEventListener("touchmove", (ev) => {
         if (!isTouchingMessages || touchMessagesLastY === null || !ev.touches || ev.touches.length !== 1) return;
+        if (activeDrawerSwipe && activeDrawerSwipe.locked === "horizontal") return;
         const el = getMessagesScrollEl();
         if (!el) return;
         const y = ev.touches[0].clientY;
+        if (
+          touchMessagesStartY !== null &&
+          y - touchMessagesStartY > 18 &&
+          document.activeElement &&
+          document.activeElement.id === "composer-input"
+        ) {
+          document.activeElement.blur();
+        }
         const dy = y - touchMessagesLastY;
         if (dy > 3) {
           touchDragDir = "up-chat";
@@ -1904,6 +2105,7 @@
       function endTouchMessages() {
         const dir = touchDragDir;
         isTouchingMessages = false;
+        touchMessagesStartY = null;
         touchMessagesLastY = null;
         touchDragDir = null;
         if (dir === "down-chat" && !chatAutoFollow) {
@@ -1981,6 +2183,7 @@
           chatAutoFollow = true;
         }
         lastMessagesScrollTop = currentTop;
+        updateScrollBottomVisibility();
       }, true);
 
       if (app.ports.scrollBottom) {
@@ -1991,6 +2194,7 @@
             pendingScrollForce = true;
           } else if (!chatAutoFollow) {
             resetEmptyComposerHeight();
+            updateScrollBottomVisibility();
             return;
           }
           if (pendingScrollRaf !== null) return;
@@ -2004,6 +2208,7 @@
               resetEmptyComposerHeight();
             }
             if (!shouldForce && (!chatAutoFollow || isTouchingMessages || isDraggingMessagesScrollbar)) {
+              updateScrollBottomVisibility();
               return;
             }
             const el = getMessagesScrollEl();
@@ -2011,9 +2216,77 @@
               el.scrollTop = el.scrollHeight;
               lastMessagesScrollTop = el.scrollTop;
             }
+            updateScrollBottomVisibility();
           });
         });
       }
+
+      if (app.ports.smoothScrollBottom) {
+        app.ports.smoothScrollBottom.subscribe(() => {
+          chatAutoFollow = true;
+          if (scrollBottomBtnVisible) {
+            scrollBottomBtnVisible = false;
+            if (app.ports.onScrollBottomVisibility) {
+              app.ports.onScrollBottomVisibility.send(false);
+            }
+          }
+          const el = getMessagesScrollEl();
+          if (el) {
+            const reduced =
+              window.matchMedia &&
+              window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+            smoothScrollingUntil = reduced ? 0 : performance.now() + 900;
+            el.scrollTo({
+              top: el.scrollHeight,
+              behavior: reduced ? "auto" : "smooth"
+            });
+            lastMessagesScrollTop = el.scrollTop;
+          }
+        });
+      }
+
+      let vvRaf = null;
+      function syncVisualViewport() {
+        const vv = window.visualViewport;
+        if (!vv) {
+          updateScrollBottomVisibility();
+          return;
+        }
+        const vvHeight = Math.round(vv.height);
+        const keyboardDelta = window.innerHeight - vv.height;
+        const root = document.documentElement;
+        if (keyboardDelta > 120) {
+          root.style.setProperty("--app-height", vvHeight + "px");
+          root.classList.add("keyboard-open");
+          if (vv.offsetTop > 0) {
+            window.scrollTo(0, 0);
+          }
+          if (chatAutoFollow) {
+            const el = getMessagesScrollEl();
+            if (el) {
+              el.scrollTop = el.scrollHeight;
+              lastMessagesScrollTop = el.scrollTop;
+            }
+          }
+        } else if (keyboardDelta <= 60) {
+          root.classList.remove("keyboard-open");
+          root.style.removeProperty("--app-height");
+        }
+        updateScrollBottomVisibility();
+      }
+      function scheduleVisualViewportSync() {
+        if (vvRaf !== null) return;
+        vvRaf = requestAnimationFrame(() => {
+          vvRaf = null;
+          syncVisualViewport();
+        });
+      }
+      if (window.visualViewport) {
+        window.visualViewport.addEventListener("resize", scheduleVisualViewportSync);
+        window.visualViewport.addEventListener("scroll", scheduleVisualViewportSync);
+      }
+      window.addEventListener("orientationchange", scheduleVisualViewportSync);
+      window.addEventListener("resize", scheduleVisualViewportSync);
 
       if (app.ports.abortStream) {
         app.ports.abortStream.subscribe(() => {
@@ -3458,11 +3731,116 @@
       scheduleHealthPoll(false);
 
       // Accessibility: Escape closes open drawer/queue panel, focus management for drawer,
-      // and arrow-key navigation for ARIA tablist and radiogroup controls.
+      // hardware/gesture Back button support for overlays, and arrow-key navigation for ARIA controls.
       let wasSidebarOpen = false;
+      let overlayHistoryPushed = false;
+      let handlingPopstate = false;
+      let ignoringNextPopstate = false;
+      let overlayCheckRaf = null;
+
+      if (window.history && window.history.state && window.history.state.rkllmOverlay) {
+        try {
+          window.history.replaceState(null, "");
+        } catch (_) {}
+      }
+
+      function hasAnyOverlayOpen() {
+        return Boolean(
+          document.querySelector('button[data-shortcut-modal-close]') ||
+          document.querySelector('button[data-bookmark-modal-close]') ||
+          document.querySelector('#sidebar-drawer.open') ||
+          document.querySelector('.queue-panel button[data-queue-close]')
+        );
+      }
+
+      function closeTopOverlay() {
+        const shortcutClose = document.querySelector('button[data-shortcut-modal-close]');
+        if (shortcutClose) {
+          shortcutClose.click();
+          return true;
+        }
+        const bookmarkClose = document.querySelector('button[data-bookmark-modal-close]');
+        if (bookmarkClose) {
+          bookmarkClose.click();
+          return true;
+        }
+        const sidebar = document.getElementById("sidebar-drawer");
+        if (sidebar && sidebar.classList.contains("open")) {
+          const closeBtn = sidebar.querySelector('button[data-drawer-close]');
+          if (closeBtn) {
+            closeBtn.click();
+            return true;
+          }
+        }
+        const queueClose = document.querySelector('.queue-panel button[data-queue-close]');
+        if (queueClose) {
+          queueClose.click();
+          const queuePill = document.querySelector(".queue-pill");
+          if (queuePill) queuePill.focus();
+          return true;
+        }
+        return false;
+      }
+
+      function syncOverlayHistory() {
+        if (handlingPopstate) return;
+        const anyOpen = hasAnyOverlayOpen();
+        if (anyOpen && !overlayHistoryPushed) {
+          overlayHistoryPushed = true;
+          try {
+            window.history.pushState({ rkllmOverlay: true }, "");
+          } catch (_) {
+            overlayHistoryPushed = false;
+          }
+        } else if (!anyOpen && overlayHistoryPushed) {
+          overlayHistoryPushed = false;
+          if (window.history && window.history.state && window.history.state.rkllmOverlay) {
+            ignoringNextPopstate = true;
+            try {
+              window.history.back();
+            } catch (_) {
+              ignoringNextPopstate = false;
+            }
+          }
+        }
+      }
+
+      window.addEventListener("popstate", () => {
+        if (ignoringNextPopstate) {
+          ignoringNextPopstate = false;
+          return;
+        }
+        if (hasAnyOverlayOpen()) {
+          handlingPopstate = true;
+          overlayHistoryPushed = false;
+          closeTopOverlay();
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+              handlingPopstate = false;
+              if (hasAnyOverlayOpen() && !overlayHistoryPushed) {
+                overlayHistoryPushed = true;
+                try {
+                  window.history.pushState({ rkllmOverlay: true }, "");
+                } catch (_) {
+                  overlayHistoryPushed = false;
+                }
+              }
+            });
+          });
+        } else {
+          overlayHistoryPushed = false;
+        }
+      });
+
       const rootEl = document.getElementById("elm-root");
       if (rootEl && typeof MutationObserver !== "undefined") {
         const drawerObserver = new MutationObserver(() => {
+          if (overlayCheckRaf === null) {
+            overlayCheckRaf = requestAnimationFrame(() => {
+              overlayCheckRaf = null;
+              syncOverlayHistory();
+            });
+          }
           const sidebar = document.getElementById("sidebar-drawer");
           if (!sidebar) return;
           const isOpen = sidebar.classList.contains("open");
@@ -3478,32 +3856,13 @@
             }
           }
         });
-        drawerObserver.observe(rootEl, { subtree: true, attributes: true, attributeFilter: ["class"] });
+        drawerObserver.observe(rootEl, { childList: true, subtree: true, attributes: true, attributeFilter: ["class"] });
       }
 
       document.addEventListener("keydown", (ev) => {
         if (ev.key === "Escape") {
-          const shortcutClose = document.querySelector('button[data-shortcut-modal-close]');
-          if (shortcutClose) {
+          if (closeTopOverlay()) {
             ev.preventDefault();
-            shortcutClose.click();
-            return;
-          }
-          const sidebar = document.getElementById("sidebar-drawer");
-          if (sidebar && sidebar.classList.contains("open")) {
-            const closeBtn = sidebar.querySelector('button[data-drawer-close]');
-            if (closeBtn) {
-              ev.preventDefault();
-              closeBtn.click();
-              return;
-            }
-          }
-          const queueClose = document.querySelector('.queue-panel button[data-queue-close]');
-          if (queueClose) {
-            ev.preventDefault();
-            queueClose.click();
-            const queuePill = document.querySelector(".queue-pill");
-            if (queuePill) queuePill.focus();
             return;
           }
         }

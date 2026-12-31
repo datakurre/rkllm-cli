@@ -531,4 +531,5 @@ type alias Translations =
     , exportMdPrefill : String
     , exportMdQueue : String
     , exportMdClientLog : String
+    , scrollToBottomLabel : String
     }

@@ -70,6 +70,9 @@ port downloadTranscript : Encode.Value -> Cmd msg
 port scrollBottom : Bool -> Cmd msg
 
 
+port smoothScrollBottom : () -> Cmd msg
+
+
 port fetchPyodideAvailable : String -> Cmd msg
 
 
@@ -125,6 +128,12 @@ port onFilesSkipped : (Encode.Value -> msg) -> Sub msg
 
 
 port onSwipeDelete : (String -> msg) -> Sub msg
+
+
+port onSidebarSwipe : (Bool -> msg) -> Sub msg
+
+
+port onScrollBottomVisibility : (Bool -> msg) -> Sub msg
 
 
 port onBatchEvent : (Encode.Value -> msg) -> Sub msg
@@ -677,6 +686,7 @@ type alias Model =
     , statusNotice : Maybe String
     , lastDeletedChat : Maybe DeletedChatUndo
     , sidebarOpen : Bool
+    , showScrollToBottom : Bool
     , queuePanelOpen : Bool
     , drawerTab : DrawerTab
     , advancedSettingsOpen : Bool
@@ -913,6 +923,7 @@ init rawFlags =
             , statusNotice = Nothing
             , lastDeletedChat = Nothing
             , sidebarOpen = False
+            , showScrollToBottom = False
             , queuePanelOpen = False
             , drawerTab = ChatsTab
             , advancedSettingsOpen = False
@@ -1047,6 +1058,9 @@ type Msg
     | DismissUndoDelete
     | ToggleSidebar
     | CloseSidebar
+    | SetSidebarOpen Bool
+    | SetScrollBottomVisible Bool
+    | ScrollToBottom
     | SelectDrawerTab DrawerTab
     | ToggleAdvancedSettings
     | ToggleSettingHelp String
@@ -2967,6 +2981,7 @@ update msg model =
                             , statusNotice = Nothing
                             , lastDeletedChat = Nothing
                             , sidebarOpen = False
+                            , showScrollToBottom = False
                             , toolRound = 0
                         }
                 in
@@ -3347,6 +3362,7 @@ update msg model =
                             , statusNotice = Nothing
                             , lastDeletedChat = Nothing
                             , sidebarOpen = False
+                            , showScrollToBottom = False
                             , toolRound = 0
                         }
 
@@ -3424,6 +3440,7 @@ update msg model =
                                         , armedShortcutInputs = Dict.empty
                                         , errorBanner = Nothing
                                         , statusNotice = Nothing
+                                        , showScrollToBottom = False
                                         , toolRound = 0
                                     }
 
@@ -3482,6 +3499,7 @@ update msg model =
                                         , draft = ""
                                         , errorBanner = Nothing
                                         , statusNotice = Nothing
+                                        , showScrollToBottom = False
                                         , toolRound = 0
                                     }
                             in
@@ -3640,6 +3658,15 @@ update msg model =
 
         CloseSidebar ->
             ( { model | sidebarOpen = False, openSettingHelp = Nothing }, Cmd.none )
+
+        SetSidebarOpen isOpen ->
+            ( { model | sidebarOpen = isOpen, openSettingHelp = Nothing }, Cmd.none )
+
+        SetScrollBottomVisible visible ->
+            ( { model | showScrollToBottom = visible }, Cmd.none )
+
+        ScrollToBottom ->
+            ( { model | showScrollToBottom = False }, smoothScrollBottom () )
 
         SelectDrawerTab tab ->
             if tab == BatchesTab then
@@ -4664,6 +4691,12 @@ sendPreparedPrompt forceScroll effectiveContent photos model =
                 , statusNotice = Nothing
                 , lastDeletedChat = Nothing
                 , copiedBlockId = Nothing
+                , showScrollToBottom =
+                    if forceScroll then
+                        False
+
+                    else
+                        model.showScrollToBottom
             }
     in
     launchAssistantStream forceScroll assistantMsg.id updatedModel
@@ -7169,6 +7202,8 @@ subscriptions _ =
         , onChatFilesPrepared ChatFilesPrepared
         , onFilesSkipped FilesSkipped
         , onSwipeDelete DeleteChat
+        , onSidebarSwipe SetSidebarOpen
+        , onScrollBottomVisibility SetScrollBottomVisible
         , onBatchEvent BatchEventReceived
         , onAudioEvent AudioEventReceived
         , onShortcutCompressed ShortcutCompressedReceived
@@ -7202,7 +7237,8 @@ view model =
     div [ Attr.class "app" ]
         [ a [ Attr.href "#main-content", Attr.class "skip-link" ] [ text t.skipToMain ]
         , div
-            [ Attr.classList [ ( "backdrop", True ), ( "open", model.sidebarOpen ) ]
+            [ Attr.id "sidebar-backdrop"
+            , Attr.classList [ ( "backdrop", True ), ( "open", model.sidebarOpen ) ]
             , Attr.attribute "aria-hidden" "true"
             , Events.onClick CloseSidebar
             ]
@@ -7211,7 +7247,10 @@ view model =
         , main_ [ Attr.id "main-content", Attr.tabindex -1, Attr.class "main" ]
             [ viewTopbar model
             , viewQueuePanel model
-            , viewMessages model conv
+            , div [ Attr.class "messages-stage" ]
+                [ viewMessages model conv
+                , viewScrollToBottomButton model conv
+                ]
             , viewComposer model
             ]
         , viewShortcutModal model
@@ -8872,6 +8911,53 @@ viewContextWarningBanner model conv =
 
         _ ->
             text ""
+
+
+viewScrollToBottomButton : Model -> Conversation -> Html Msg
+viewScrollToBottomButton model conv =
+    let
+        t =
+            activeTranslations model
+
+        visible =
+            model.showScrollToBottom && not (List.isEmpty conv.messages)
+
+        isActive =
+            model.streaming || conv.pendingJob /= Nothing
+    in
+    button
+        [ Attr.id "scroll-to-bottom-btn"
+        , Attr.type_ "button"
+        , Attr.classList
+            [ ( "scroll-bottom-btn", True )
+            , ( "visible", visible )
+            , ( "is-streaming", isActive )
+            ]
+        , Attr.title t.scrollToBottomLabel
+        , Attr.attribute "aria-label" t.scrollToBottomLabel
+        , Attr.attribute "aria-hidden"
+            (if visible then
+                "false"
+
+             else
+                "true"
+            )
+        , Attr.tabindex
+            (if visible then
+                0
+
+             else
+                -1
+            )
+        , Events.onClick ScrollToBottom
+        ]
+        [ Icons.arrowDown 18
+        , if isActive then
+            span [ Attr.class "scroll-bottom-dot", Attr.attribute "aria-hidden" "true" ] []
+
+          else
+            text ""
+        ]
 
 
 viewMessages : Model -> Conversation -> Html Msg
@@ -15871,6 +15957,7 @@ viewBookmarkModal model =
                         , button
                             [ Attr.type_ "button"
                             , Attr.class "btn-icon btn-icon-sm"
+                            , Attr.attribute "data-bookmark-modal-close" "true"
                             , Attr.title t.shortcutCancelBtn
                             , Attr.attribute "aria-label" t.shortcutCancelBtn
                             , Events.onClick CloseBookmarkModal

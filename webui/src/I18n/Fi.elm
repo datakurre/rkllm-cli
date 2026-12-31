@@ -787,4 +787,5 @@ translations =
     , exportMdPrefill = "esitäyttö"
     , exportMdQueue = "jono"
     , exportMdClientLog = "Asiakkaan tapahtumaloki"
+    , scrollToBottomLabel = "Vieritä loppuun"
     }
