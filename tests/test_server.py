@@ -3001,6 +3001,7 @@ def test_chat_job_max_tool_rounds_runs_final_synthesis_and_thinking_cap(tmp_path
         assert state["finish_reason"] == "stop"
         assert state["content"] == "Final synthesized answer based on search."
         assert len(state["turns"]) == 1
+        assert "<tools>" in fake_synth.runs[1]["prompt"]
         assert state["turns"][0]["tool_results"][0]["elapsed_ms"] >= 0
         assert "timings" in state["usage"]
         assert "queue_ms" in state["usage"]["timings"]
@@ -3061,3 +3062,62 @@ def test_chat_job_max_tool_rounds_runs_final_synthesis_and_thinking_cap(tmp_path
         assert len(fake_cap.runs) == 2
 
     asyncio.run(run_with_fakes(engine2, scenario_think_cap))
+
+
+def test_sticky_slot_affinity_and_llm_url_sanitization(tmp_path):
+    from rkllm.server import _sanitize_llm_tool_url
+
+    assert (
+        _sanitize_llm_tool_url("https://junalahdot.fi/ turku")
+        == "https://junalahdot.fi/turku"
+    )
+    assert (
+        _sanitize_llm_tool_url("  https://junajuoksu.fi/asema/Turku satama  ")
+        == "https://junajuoksu.fi/asema/Turku satama"
+    )
+
+    cfg = ServerConfig(
+        model_path="/models/Qwen3.5-4B.rkllm",
+        model_name="Qwen/Qwen3.5-4B",
+        chat_template="chatml",
+        auto_prompt_cache=False,
+    )
+    engine = RKLLMServerEngine(cfg, rkllm_lib=MockStreamingRKLLMLib())
+
+    async def scenario():
+        order: list[str] = []
+        gate = asyncio.Event()
+
+        async def holder():
+            async with engine.acquire_slot(kind="chat", waiter_id="holder"):
+                order.append("holder_start")
+                await gate.wait()
+                order.append("holder_end")
+
+        async def normal_w(label: str):
+            async with engine.acquire_slot(kind="chat", waiter_id=label):
+                order.append(label)
+
+        async def priority_w(label: str):
+            async with engine.acquire_slot(kind="chat", waiter_id=label, priority=True):
+                order.append(label)
+
+        t_holder = asyncio.create_task(holder())
+        await asyncio.sleep(0.01)
+        t_n1 = asyncio.create_task(normal_w("normal_1"))
+        await asyncio.sleep(0.005)
+        t_n2 = asyncio.create_task(normal_w("normal_2"))
+        await asyncio.sleep(0.005)
+        t_p1 = asyncio.create_task(priority_w("priority_1"))
+        await asyncio.sleep(0.01)
+        gate.set()
+        await asyncio.gather(t_holder, t_n1, t_n2, t_p1)
+        assert order == [
+            "holder_start",
+            "holder_end",
+            "priority_1",
+            "normal_1",
+            "normal_2",
+        ]
+
+    asyncio.run(scenario())

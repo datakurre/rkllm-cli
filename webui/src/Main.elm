@@ -361,6 +361,7 @@ type alias ChatMessage =
     , generatedFiles : List GeneratedFile
     , photoRefs : List ChatPhotoRef
     , batchId : Maybe String
+    , cancelled : Bool
     }
 
 
@@ -712,7 +713,7 @@ defaultSettings =
     , enableThinking = True
     , temperature = ""
     , maxTokens = ""
-    , thinkingBudget = ""
+    , thinkingBudget = "512"
     , apiKey = ""
     , rememberApiKey = False
     , enableWebFetch = True
@@ -2407,7 +2408,7 @@ update msg model =
                                                         , decodeMs = 0
                                                         }
                                         in
-                                        { m | stats = Just { existing | elapsedMs = elapsedMs } }
+                                        { m | stats = Just { existing | elapsedMs = elapsedMs }, cancelled = True }
                                     )
                                 |> (\m ->
                                         { m
@@ -4619,6 +4620,7 @@ sendPreparedPrompt forceScroll effectiveContent photos model =
             , generatedFiles = []
             , photoRefs = photoRefs
             , batchId = Nothing
+            , cancelled = False
             }
 
         assistantMsg =
@@ -4744,6 +4746,7 @@ emptyAssistantMessage msgId =
     , generatedFiles = []
     , photoRefs = []
     , batchId = Nothing
+    , cancelled = False
     }
 
 
@@ -5395,6 +5398,7 @@ applyServerToolTurn convId seq turn model =
                             , generatedFiles = []
                             , photoRefs = []
                             , batchId = Nothing
+                            , cancelled = False
                             }
                         )
                         turn.toolResults
@@ -5638,7 +5642,7 @@ handleJobEvent rawVal model =
                 let
                     updated =
                         withMsg
-                            |> updateConvMessage ev.convId targetMsgId (\m -> { m | stats = Just ev.stats })
+                            |> updateConvMessage ev.convId targetMsgId (\m -> { m | stats = Just ev.stats, cancelled = True })
                             |> setConvPendingJob ev.convId Nothing
                             |> (\m ->
                                     { m
@@ -5777,7 +5781,7 @@ handleJobEvent rawVal model =
                                                 , decodeMs = 0
                                                 }
                                 in
-                                { m | stats = Just { existing | elapsedMs = ev.elapsedMs } }
+                                { m | stats = Just { existing | elapsedMs = ev.elapsedMs }, cancelled = True }
                             )
                         |> setConvPendingJob ev.convId Nothing
                         |> (\m ->
@@ -5885,7 +5889,6 @@ isEmptyAbortedAssistant m =
     m.role
         == AssistantRole
         && String.isEmpty (String.trim m.content)
-        && String.isEmpty (String.trim m.reasoning)
         && List.isEmpty m.toolCalls
 
 
@@ -6173,6 +6176,9 @@ processNextToolCall model =
                         if nextCall.name == "run_python" then
                             t.runningPythonSandbox
 
+                        else if nextCall.name == "create_pdf" then
+                            t.creatingPdf
+
                         else if nextCall.name == "read_document" then
                             t.readingAttachedDoc
 
@@ -6221,6 +6227,7 @@ appendToolResultMessage res model =
             , generatedFiles = res.generatedFiles
             , photoRefs = []
             , batchId = Nothing
+            , cancelled = False
             }
 
         updatedConvs =
@@ -6322,7 +6329,7 @@ buildEnabledToolNames model =
                 []
            )
         ++ (if model.settings.enablePySandbox && srv.py then
-                [ "run_python" ]
+                [ "run_python", "create_pdf" ]
 
             else
                 []
@@ -6675,7 +6682,7 @@ buildEnabledTools model =
                                             , ( "query"
                                               , Encode.object
                                                     [ ( "type", Encode.string "string" )
-                                                    , ( "description", Encode.string "Optional keywords to focus extraction on relevant sections of long pages." )
+                                                    , ( "description", Encode.string "Optional topic keywords from the user's question (not generic words like 'article text') to focus extraction on long pages." )
                                                     ]
                                               )
                                             ]
@@ -6698,7 +6705,7 @@ buildEnabledTools model =
                     , ( "function"
                       , Encode.object
                             [ ( "name", Encode.string "web_browse" )
-                            , ( "description", Encode.string "Open a public HTTP/HTTPS web page in headless Chromium, optionally run UI actions, and return readable Markdown plus [Interactive elements]. Each call starts a fresh page from url (stateless). For autocomplete/dropdown search inputs (such as station or timetable lookups), run fill alone first to inspect dropdown options in [Interactive elements], then chain fill + click on the exact option text. Match target to the label/placeholder shown in [Interactive elements]." )
+                            , ( "description", Encode.string "Open a public HTTP/HTTPS web page in headless Chromium, optionally run UI actions, and return readable Markdown plus [Interactive elements]. Each call starts a fresh page from url (stateless)—always include prior fill/click steps in the same actions array when clicking dropdown results. For autocomplete/dropdown search inputs (such as station or timetable lookups), run fill alone first to inspect dropdown options in [Interactive elements], then chain fill + click on the exact option text. Match target to the label/placeholder shown in [Interactive elements]." )
                             , ( "parameters"
                               , Encode.object
                                     [ ( "type", Encode.string "object" )
@@ -6794,19 +6801,19 @@ buildEnabledTools model =
                 Just pkgs ->
                     if isCacheOnly then
                         if List.isEmpty pkgs then
-                            "Run Python inside an isolated Pyodide WebAssembly sandbox (no network, cache-only offline mode). Only Python standard library modules are currently cached (no third-party wheels). Attached files are available in FILES[filename] and /files/<filename>."
+                            "Run Python inside an isolated Pyodide WebAssembly sandbox (no network, cache-only offline mode). Only Python standard library modules are currently cached (no third-party wheels). Built-in helper markdown_to_pdf(text, filename='document.pdf', title='') creates downloadable PDFs in /output/ (works offline without extra packages; for converting text/Markdown/tables to PDF prefer the create_pdf tool). Attached files are available in FILES[filename] and /files/<filename>."
 
                         else
-                            "Run Python inside an isolated Pyodide WebAssembly sandbox (no network, cache-only offline mode). Available pre-cached packages: " ++ String.join ", " pkgs ++ ". Attached files are available in FILES[filename] and /files/<filename>."
+                            "Run Python inside an isolated Pyodide WebAssembly sandbox (no network, cache-only offline mode). Available pre-cached packages: " ++ String.join ", " pkgs ++ ". Built-in helper markdown_to_pdf(text, filename='document.pdf', title='') creates downloadable PDFs in /output/ (works offline without extra packages; for converting text/Markdown/tables to PDF prefer the create_pdf tool). Attached files are available in FILES[filename] and /files/<filename>."
 
                     else if List.isEmpty pkgs then
-                        "Run Python inside an isolated Pyodide WebAssembly sandbox (no network). Supports numpy, pandas, matplotlib (figures render inline), pillow, openpyxl, xlsxwriter, python-docx, python-pptx, pypdf, fpdf2, tabulate, markdown, csv, zipfile. For .xlsx spreadsheets prefer openpyxl. Attached files are available in FILES[filename] and /files/<filename>. Files saved to the working directory (or /output/) are automatically offered to the user for download. After creating or modifying a file, read it back and print a short verification summary (e.g. sheet names, row/column count, or sample cells) before finishing."
+                        "Run Python inside an isolated Pyodide WebAssembly sandbox (no network). Supports numpy, pandas, matplotlib (figures render inline), pillow, openpyxl, xlsxwriter, python-docx, python-pptx, pypdf, fpdf2, tabulate, markdown, csv, zipfile. Built-in helper markdown_to_pdf(text, filename='document.pdf', title='') creates downloadable PDFs in /output/ (works offline without extra packages; for converting text/Markdown/tables to PDF prefer the create_pdf tool). For .xlsx spreadsheets prefer openpyxl. Attached files are available in FILES[filename] and /files/<filename>. Files saved to the working directory (or /output/) are automatically offered to the user for download. After creating or modifying a file, read it back and print a short verification summary (e.g. sheet names, row/column count, or sample cells) before finishing."
 
                     else
-                        "Run Python inside an isolated Pyodide WebAssembly sandbox (no network). Supports numpy, pandas, matplotlib (figures render inline), pillow, openpyxl, xlsxwriter, python-docx, python-pptx, pypdf, fpdf2, tabulate, markdown, csv, zipfile; pre-cached packages: " ++ String.join ", " pkgs ++ ". For .xlsx spreadsheets prefer openpyxl. Attached files are available in FILES[filename] and /files/<filename>. Files saved to the working directory (or /output/) are automatically offered to the user for download. After creating or modifying a file, read it back and print a short verification summary (e.g. sheet names, row/column count, or sample cells) before finishing."
+                        "Run Python inside an isolated Pyodide WebAssembly sandbox (no network). Supports numpy, pandas, matplotlib (figures render inline), pillow, openpyxl, xlsxwriter, python-docx, python-pptx, pypdf, fpdf2, tabulate, markdown, csv, zipfile; already cached for instant startup: " ++ String.join ", " pkgs ++ " (all other listed packages install automatically on demand). Built-in helper markdown_to_pdf(text, filename='document.pdf', title='') creates downloadable PDFs in /output/ (works offline without extra packages; for converting text/Markdown/tables to PDF prefer the create_pdf tool). For .xlsx spreadsheets prefer openpyxl. Attached files are available in FILES[filename] and /files/<filename>. Files saved to the working directory (or /output/) are automatically offered to the user for download. After creating or modifying a file, read it back and print a short verification summary (e.g. sheet names, row/column count, or sample cells) before finishing."
 
                 Nothing ->
-                    "Run Python inside an isolated Pyodide WebAssembly sandbox (no network). Supports numpy, pandas, matplotlib (figures render inline), pillow, openpyxl, xlsxwriter, python-docx, python-pptx, pypdf, fpdf2, tabulate, markdown, csv, zipfile. For .xlsx spreadsheets prefer openpyxl. Attached files are available in FILES[filename] and /files/<filename>. Files saved to the working directory (or /output/) are automatically offered to the user for download. After creating or modifying a file, read it back and print a short verification summary (e.g. sheet names, row/column count, or sample cells) before finishing."
+                    "Run Python inside an isolated Pyodide WebAssembly sandbox (no network). Supports numpy, pandas, matplotlib (figures render inline), pillow, openpyxl, xlsxwriter, python-docx, python-pptx, pypdf, fpdf2, tabulate, markdown, csv, zipfile. Built-in helper markdown_to_pdf(text, filename='document.pdf', title='') creates downloadable PDFs in /output/ (works offline without extra packages; for converting text/Markdown/tables to PDF prefer the create_pdf tool). For .xlsx spreadsheets prefer openpyxl. Attached files are available in FILES[filename] and /files/<filename>. Files saved to the working directory (or /output/) are automatically offered to the user for download. After creating or modifying a file, read it back and print a short verification summary (e.g. sheet names, row/column count, or sample cells) before finishing."
 
         pyTool =
             if model.settings.enablePySandbox && srv.py then
@@ -6837,6 +6844,43 @@ buildEnabledTools model =
                                             ]
                                       )
                                     , ( "required", Encode.list Encode.string [ "code" ] )
+                                    ]
+                              )
+                            ]
+                      )
+                    ]
+                , Encode.object
+                    [ ( "type", Encode.string "function" )
+                    , ( "function"
+                      , Encode.object
+                            [ ( "name", Encode.string "create_pdf" )
+                            , ( "description", Encode.string "Convert Markdown, plain text, articles, summaries, or tables into a downloadable PDF file. Prefer this tool whenever the user asks to create, export, save, or print content as a PDF (fast, reliable, handles Unicode/Finnish text, headings, lists, tables, and code blocks automatically). For custom matplotlib charts embedded in a PDF, use run_python." )
+                            , ( "parameters"
+                              , Encode.object
+                                    [ ( "type", Encode.string "object" )
+                                    , ( "properties"
+                                      , Encode.object
+                                            [ ( "content"
+                                              , Encode.object
+                                                    [ ( "type", Encode.string "string" )
+                                                    , ( "description", Encode.string "Markdown or plain text content to render into the PDF document." )
+                                                    ]
+                                              )
+                                            , ( "filename"
+                                              , Encode.object
+                                                    [ ( "type", Encode.string "string" )
+                                                    , ( "description", Encode.string "Optional output filename ending in .pdf (default 'document.pdf')." )
+                                                    ]
+                                              )
+                                            , ( "title"
+                                              , Encode.object
+                                                    [ ( "type", Encode.string "string" )
+                                                    , ( "description", Encode.string "Optional document title heading." )
+                                                    ]
+                                              )
+                                            ]
+                                      )
+                                    , ( "required", Encode.list Encode.string [ "content" ] )
                                     ]
                               )
                             ]
@@ -7416,7 +7460,16 @@ viewSidebar model =
               else
                 text ""
             , viewToggleChip
-                { label = t.thinking
+                { label =
+                    let
+                        trimmedBudget =
+                            String.trim model.settings.thinkingBudget
+                    in
+                    if model.settings.enableThinking && (String.toInt trimmedBudget |> Maybe.withDefault 0) > 0 then
+                        t.thinking ++ " (" ++ trimmedBudget ++ ")"
+
+                    else
+                        t.thinking
                 , title = t.thinkingTooltip
                 , active = model.settings.enableThinking
                 , icon = Icons.sparkles 14
@@ -7977,6 +8030,21 @@ viewDrawerSettings model caps =
                                     , Events.onInput UpdateThinkingBudget
                                     ]
                                     []
+                                , div [ Attr.class "think-budget-presets" ]
+                                    (List.map
+                                        (\( val, lbl ) ->
+                                            button
+                                                [ Attr.type_ "button"
+                                                , Attr.classList
+                                                    [ ( "think-budget-pill", True )
+                                                    , ( "active", String.trim model.settings.thinkingBudget == val )
+                                                    ]
+                                                , Events.onClick (UpdateThinkingBudget val)
+                                                ]
+                                                [ text lbl ]
+                                        )
+                                        [ ( "", t.thinkingBudgetAuto ), ( "256", "256" ), ( "512", "512" ), ( "1024", "1024" ) ]
+                                    )
                                 ]
                             ]
                         , viewSettingHelpBox model "temperature" t.helpTemperature
@@ -9795,7 +9863,7 @@ viewMessage lang copiedBlockId isActiveStream canSaveAsShortcut canBookmarkServi
                       else
                         text ""
                     , if hasBodyContent || isActiveStream then
-                        div []
+                        div [ Attr.class "md-body" ]
                             (renderMarkdown
                                 t
                                 ("m" ++ String.fromInt message.id)
@@ -10001,11 +10069,21 @@ viewMessage lang copiedBlockId isActiveStream canSaveAsShortcut canBookmarkServi
                         Nothing ->
                             text ""
                     ]
-                , case message.stats of
-                    Just st ->
+                , case ( message.stats, message.cancelled ) of
+                    ( Just st, True ) ->
+                        div [ Attr.class "msg-stats-row" ]
+                            [ viewStats lang st
+                            , span [ Attr.class "msg-cancelled-badge" ] [ text t.stoppedBadge ]
+                            ]
+
+                    ( Just st, False ) ->
                         viewStats lang st
 
-                    Nothing ->
+                    ( Nothing, True ) ->
+                        div [ Attr.class "msg-stats-row" ]
+                            [ span [ Attr.class "msg-cancelled-badge" ] [ text t.stoppedBadge ] ]
+
+                    ( Nothing, False ) ->
                         text ""
                 ]
 
@@ -11881,6 +11959,7 @@ messageDecoder =
         |> andMap (optionalField "generatedFiles" (Decode.list generatedFileDecoder) [])
         |> andMap (Decode.succeed [])
         |> andMap (optionalField "batchId" (Decode.nullable Decode.string) Nothing)
+        |> andMap (optionalField "cancelled" Decode.bool False)
 
 
 roleDecoder : Decoder Role
@@ -12515,6 +12594,7 @@ encodeTranscriptExport fmt model =
                 , ( "toolOk", Encode.bool m.toolOk )
                 , ( "toolRenderedWith", Encode.string m.toolRenderedWith )
                 , ( "toolElapsedMs", Encode.int m.toolElapsedMs )
+                , ( "cancelled", Encode.bool m.cancelled )
                 , ( "imageCount", Encode.int (List.length m.images) )
                 , ( "stats"
                   , case m.stats of
@@ -12625,15 +12705,19 @@ encodeTranscriptExport fmt model =
                 , ( "gen", Encode.string t.exportMdGen )
                 , ( "prefill", Encode.string t.exportMdPrefill )
                 , ( "queue", Encode.string t.exportMdQueue )
+                , ( "stopped", Encode.string t.stoppedBadge )
                 , ( "clientLog", Encode.string t.exportMdClientLog )
                 ]
           )
+        , ( "currentDateLabel", Encode.string model.currentDateLabel )
         , ( "settings"
           , Encode.object
                 [ ( "systemPrompt", Encode.string s.systemPrompt )
                 , ( "enableThinking", Encode.bool s.enableThinking )
+                , ( "thinkingBudget", Encode.string s.thinkingBudget )
                 , ( "temperature", Encode.string s.temperature )
                 , ( "maxTokens", Encode.string s.maxTokens )
+                , ( "promptLanguage", Encode.string s.promptLanguage )
                 , ( "enableWebFetch", Encode.bool s.enableWebFetch )
                 , ( "enableJsSandbox", Encode.bool s.enableJsSandbox )
                 , ( "enablePySandbox", Encode.bool s.enablePySandbox )
@@ -12756,6 +12840,7 @@ encodeMessage m =
                 Nothing ->
                     Encode.null
           )
+        , ( "cancelled", Encode.bool m.cancelled )
         , ( "stats"
           , case m.stats of
                 Just st ->
@@ -12874,7 +12959,7 @@ encodeStreamRequest req =
                     "Always respond in English."
 
                 _ ->
-                    ""
+                    "Always respond in the same language as the user's message, even if fetched web pages are in another language."
 
         webGroundingNote =
             if req.settings.enableWebFetch && not req.forceSynthesis && not (List.isEmpty req.tools) then
@@ -13556,6 +13641,7 @@ openBatchInChat batchId model =
                     , generatedFiles = []
                     , photoRefs = []
                     , batchId = Just batchId
+                    , cancelled = False
                     }
 
                 newConv =
@@ -13751,6 +13837,7 @@ handleBatchEvent rawVal model =
                             , generatedFiles = []
                             , photoRefs = []
                             , batchId = Nothing
+                            , cancelled = False
                             }
 
                         batchMsg =
@@ -13769,6 +13856,7 @@ handleBatchEvent rawVal model =
                             , generatedFiles = []
                             , photoRefs = []
                             , batchId = Just detail.summary.batchId
+                            , cancelled = False
                             }
 
                         updatedConvs =

@@ -927,7 +927,7 @@ def serve(
         typer.Option(
             "--tts-model",
             envvar="RKLLM_TTS_MODEL",
-            help="Phonon TTS model mapping LANG=SOURCE (repeatable, e.g. 'en=hf://Gradium/Phonon-EN-US-0.4').",
+            help="Phonon TTS model mapping LANG=SOURCE (repeatable, e.g. 'en=hf://gradium/phonon-40m-en').",
         ),
     ] = None,
     tts_default_lang: Annotated[
@@ -936,7 +936,7 @@ def serve(
             envvar="RKLLM_TTS_DEFAULT_LANG",
             help="Default Phonon TTS language key when auto-detection falls back.",
         ),
-    ] = "en",
+    ] = "auto",
     tts_quant: Annotated[
         str,
         typer.Option(
@@ -945,12 +945,12 @@ def serve(
         ),
     ] = "q8",
     tts_default_voice: Annotated[
-        str,
+        str | None,
         typer.Option(
             envvar="RKLLM_TTS_DEFAULT_VOICE",
-            help="Default Phonon voice name.",
+            help="Optional default Phonon voice name (defaults to each model's built-in voice).",
         ),
-    ] = "en-us-0",
+    ] = None,
     tts_voice: Annotated[
         list[str] | None,
         typer.Option(

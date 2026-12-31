@@ -1628,11 +1628,14 @@
           enabledTools.push(webTools + " (" + approveLabel + ")");
         }
         if (s.enableJsSandbox) enabledTools.push("run_js");
-        if (s.enablePySandbox) enabledTools.push("run_python");
+        if (s.enablePySandbox) enabledTools.push("run_python", "create_pdf");
         lines.push(
           "- **" + (L.settings || "Settings") + ":** thinking=" + Boolean(s.enableThinking) +
+          (s.thinkingBudget ? ", thinking_budget=" + s.thinkingBudget : "") +
           ", temp=" + (s.temperature || L.defaultVal || "default") +
           ", max_tokens=" + (s.maxTokens || L.auto || "auto") +
+          (s.promptLanguage ? ", prompt_language=" + s.promptLanguage : "") +
+          (payload.currentDateLabel ? ", date=" + payload.currentDateLabel : "") +
           ", tools=[" + enabledTools.join(", ") + "]"
         );
         if (payload.errorBanner) {
@@ -1737,12 +1740,18 @@
             if ((m.stats.queueMs || 0) > 0) {
               extraParts.push((L.queue || "queue") + " " + (m.stats.queueMs / 1000).toFixed(1) + "s");
             }
+            if (m.cancelled) {
+              extraParts.push(L.stopped || "Stopped");
+            }
             const extraSuffix = extraParts.length > 0 ? " · " + extraParts.join(" · ") : "";
             lines.push(
               "_" + (L.stats || "Stats") + ": " + (m.stats.promptTokens || 0) + " " + (L.prompt || "prompt") + cachedPart + " · " +
               (m.stats.completionTokens || 0) + " " + (L.gen || "gen") + " · " +
               secs.toFixed(2) + "s" + tps + extraSuffix + "_"
             );
+            lines.push("");
+          } else if (m.cancelled) {
+            lines.push("_[" + (L.stopped || "Stopped") + "]_");
             lines.push("");
           }
         });
@@ -2556,27 +2565,24 @@
               return;
             }
 
-            if (name === "run_python") {
-              const code = coerceCode(parsedArgs.code);
-              const packages = Array.isArray(parsedArgs.packages)
-                ? parsedArgs.packages.map((p) => String(p || "").trim()).filter(Boolean)
-                : (typeof parsedArgs.packages === "string"
-                    ? parsedArgs.packages.split(/[\s,]+/).map((p) => p.trim()).filter(Boolean)
-                    : []);
+            async function runPyodideSandbox({ code, filesIn, includeBinaryFiles, packages, optionalPackages, timeoutMs }) {
               const binaryFilesPayload = {};
               const transfer = [];
-              for (const [bname, bbuf] of binaryAttachments.entries()) {
-                const copy = bbuf.slice(0);
-                binaryFilesPayload[bname] = copy;
-                transfer.push(copy);
+              if (includeBinaryFiles) {
+                for (const [bname, bbuf] of binaryAttachments.entries()) {
+                  const copy = bbuf.slice(0);
+                  binaryFilesPayload[bname] = copy;
+                  transfer.push(copy);
+                }
               }
               const payload = {
                 type: "run-python",
                 code,
-                files: files || {},
+                files: filesIn || {},
                 binaryFiles: binaryFilesPayload,
-                packages,
-                timeoutMs: 45000,
+                packages: packages || [],
+                optionalPackages: optionalPackages || [],
+                timeoutMs: timeoutMs || 45000,
                 maxOutputChars: sandboxMaxChars
               };
               if (!pyodideWorkerInitialized) {
@@ -2593,6 +2599,69 @@
               if (res.pyodideReady) {
                 pyodideWorkerInitialized = true;
               }
+              return res;
+            }
+
+            if (name === "run_python") {
+              const code = coerceCode(parsedArgs.code);
+              const packages = Array.isArray(parsedArgs.packages)
+                ? parsedArgs.packages.map((p) => String(p || "").trim()).filter(Boolean)
+                : (typeof parsedArgs.packages === "string"
+                    ? parsedArgs.packages.split(/[\s,]+/).map((p) => p.trim()).filter(Boolean)
+                    : []);
+              const res = await runPyodideSandbox({
+                code,
+                filesIn: files || {},
+                includeBinaryFiles: true,
+                packages,
+                optionalPackages: [],
+                timeoutMs: 45000
+              });
+              sendToolResult(
+                Boolean(res.ok),
+                formatSandboxOutput(res, sandboxMaxChars),
+                res.images || [],
+                res.files || []
+              );
+              return;
+            }
+
+            if (name === "create_pdf") {
+              const rawContent = parsedArgs.content !== undefined
+                ? parsedArgs.content
+                : (parsedArgs.markdown !== undefined ? parsedArgs.markdown : parsedArgs.text);
+              const content = typeof rawContent === "string"
+                ? rawContent
+                : (rawContent === undefined || rawContent === null ? "" : JSON.stringify(rawContent, null, 2));
+              if (!content.trim()) {
+                sendToolResult(false, "create_pdf requires a non-empty 'content' string.", []);
+                return;
+              }
+              const filename = typeof parsedArgs.filename === "string" && parsedArgs.filename.trim()
+                ? parsedArgs.filename.trim()
+                : "document.pdf";
+              const title = typeof parsedArgs.title === "string" ? parsedArgs.title.trim() : "";
+              const createPdfCode = [
+                "import json",
+                '_spec = json.loads(FILES["__create_pdf_input.json"])',
+                "_res = markdown_to_pdf(",
+                '    _spec.get("content", ""),',
+                '    filename=_spec.get("filename") or "document.pdf",',
+                '    title=_spec.get("title") or "",',
+                ")",
+                "print(f\"Created PDF: {_res['filename']} ({_res['bytes']} bytes, {_res['pages']} page(s), engine={_res['engine']})\")"
+              ].join("\n");
+              const res = await runPyodideSandbox({
+                code: createPdfCode,
+                filesIn: {
+                  ...(files || {}),
+                  "__create_pdf_input.json": JSON.stringify({ content, filename, title })
+                },
+                includeBinaryFiles: false,
+                packages: [],
+                optionalPackages: ["fpdf2"],
+                timeoutMs: 30000
+              });
               sendToolResult(
                 Boolean(res.ok),
                 formatSandboxOutput(res, sandboxMaxChars),

@@ -141,6 +141,7 @@ type alias Translations =
     , helpMaxTokens : String
     , thinkingBudget : String
     , helpThinkingBudget : String
+    , thinkingBudgetAuto : String
     , helpApiKey : String
     , themeLabel : String
     , themeAuto : String
@@ -313,6 +314,7 @@ type alias Translations =
     , browsingUrl : String -> String
     , searchingWeb : String -> String
     , runningPythonSandbox : String
+    , creatingPdf : String
     , readingAttachedDoc : String
     , searchingAttachedDoc : String
     , runningJsSandbox : String
@@ -445,6 +447,7 @@ type alias Translations =
     , copyMarkdown : String
     , copyRaw : String
     , downloadMarkdown : String
+    , stoppedBadge : String
     , retry : String
     , retryTitle : String
     , retryAssistantTitle : String

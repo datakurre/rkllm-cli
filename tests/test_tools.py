@@ -2612,6 +2612,94 @@ def test_playwright_interactive_elements_and_webui_tool_guards(tmp_path):
     assert "getCurrentDateLabel" in app_js
     assert "max_thinking_tokens" in app_js
     assert "usage.timings" in app_js
+    assert "printMessage" not in app_js
+    assert "print-sheet" not in app_js
+    assert "create_pdf" in app_js
+    assert "markdown_to_pdf" in app_js
+    assert "subframe_blocked" in pw_src
+    assert "elemReadableText" in pw_src
+    assert "acceptedItemEls" in pw_src
+    assert "each web_browse call opens a fresh page" in pw_src
+    assert "@media print" not in index_html
+    assert "msg-cancelled-badge" in index_html
+    assert "PrintMessage" not in main_elm
+    assert "create_pdf" in main_elm
+    assert "markdown_to_pdf" in main_elm
+    assert "cancelled : Bool" in main_elm
+    assert 'thinkingBudget = "512"' in main_elm
+    sandbox_html = (repo_root / "webui" / "sandbox.html").read_text(encoding="utf-8")
+    assert "markdown_to_pdf" in sandbox_html
+
+
+def test_sandbox_markdown_to_pdf_helper(tmp_path, monkeypatch):
+    from pathlib import Path
+    from rkllm.pdf_extract import extract_pdf_from_bytes
+    import sys
+
+    sandbox_html = (
+        Path(__file__).resolve().parent.parent / "webui" / "sandbox.html"
+    ).read_text(encoding="utf-8")
+    start_marker = "/* RKLLM_PDF_HELPER_START */"
+    end_marker = "/* RKLLM_PDF_HELPER_END */"
+    assert start_marker in sandbox_html
+    assert end_marker in sandbox_html
+    raw_json = sandbox_html.split(start_marker, 1)[1].split(end_marker, 1)[0].strip()
+    helper_src = "\n".join(json.loads(raw_json))
+
+    ns: dict = {}
+    exec(compile(helper_src, "rkllm_pdf_helper.py", "exec"), ns)
+    markdown_to_pdf = ns["markdown_to_pdf"]
+
+    # Force built-in pure-Python PDF 1.4 writer (simulates offline cache-only without fpdf2)
+    monkeypatch.setitem(sys.modules, "fpdf", None)
+
+    long_rows = "\n".join(
+        f"- Kohta {idx}: junayhteys Helsinki – Ylivieska kulkee ajallaan (12 €)."
+        for idx in range(1, 55)
+    )
+    md = (
+        "# Matkareitti\n\n"
+        "Hyvää päivää! Ääkköset, öljy, ångström — hinta 12 €.\n\n"
+        "## Aikataulu\n\n"
+        "| Asema | Lähtö | Saapuminen |\n"
+        "| --- | --- | --- |\n"
+        "| Ylivieska | 08:15 | 08:20 |\n"
+        "| Helsinki | 12:30 | 12:35 |\n\n"
+        "```python\nprint('ok')\n```\n\n" + long_rows
+    )
+    out_dir = tmp_path / "out"
+    res = markdown_to_pdf(
+        md,
+        filename="matka-ylivieska.pdf",
+        title="Matkareitti",
+        output_dir=str(out_dir),
+    )
+    assert res["engine"] == "builtin"
+    assert res["filename"] == "matka-ylivieska.pdf"
+    assert res["pages"] >= 2
+    pdf_path = out_dir / "matka-ylivieska.pdf"
+    pdf_bytes = pdf_path.read_bytes()
+    assert pdf_bytes.startswith(b"%PDF-1.4")
+    assert b"xref" in pdf_bytes
+    assert pdf_bytes.endswith(b"%%EOF\n")
+
+    extracted = extract_pdf_from_bytes(pdf_bytes, backend="builtin")
+    text_all = "\n".join(p["text"] for p in extracted.pages)
+    assert extracted.page_count >= 2
+    assert "Matkareitti" in text_all
+    assert "Hyvää päivää!" in text_all
+    assert "Ääkköset, öljy, ångström" in text_all
+    assert "Ylivieska | 08:15 | 08:20" in text_all
+
+    # Path traversal and non-.pdf extension are safely normalized inside output_dir
+    res2 = markdown_to_pdf(
+        "Lyhyt testi",
+        filename="../../evil/report.txt",
+        output_dir=str(out_dir),
+    )
+    assert res2["filename"] == "report.txt.pdf"
+    assert (out_dir / "report.txt.pdf").is_file()
+    assert not (tmp_path / "evil").exists()
 
 
 def test_readable_html_preserves_links_strips_soft_hyphens_and_focuses_query(tmp_path):
@@ -2753,3 +2841,59 @@ def test_readable_html_preserves_links_strips_soft_hyphens_and_focuses_query(tmp
     assert pw_res.wrapped_content.startswith(
         '<untrusted_web_content url="https://public.example/spa">'
     )
+
+    # Empty <li> skeleton bullets are stripped from Markdown
+    skel_html = (
+        "<html><body><main><h2>Luitko jo?</h2>"
+        "<ul><li></li><li>  </li><li>Actual item</li></ul>"
+        "</main></body></html>"
+    )
+    skel_parser = _ReadableHTMLParser(base_url="https://public.example/news")
+    skel_parser.feed(skel_html)
+    skel_parser.close()
+    assert skel_parser.markdown == "## Luitko jo?\n\n- Actual item"
+
+    # Grouped [Browser notes] for subframe_blocked & same_site_post_blocked, and explicit mode="browser" sets allow_same_site_post=True
+    helper_grouped = tmp_path / "fake-pw-grouped"
+    helper_grouped.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "req = json.loads(sys.stdin.read())\n"
+        "print(json.dumps({\n"
+        "    'ok': True,\n"
+        "    'final_url': req['url'],\n"
+        "    'status': 200,\n"
+        "    'content_type': 'text/html',\n"
+        "    'title': 'News',\n"
+        "    'html': '<main><p>Article</p></main>',\n"
+        "    'inner_text': 'Article',\n"
+        "    'blocked_requests': [\n"
+        "        {'host': 'cmp.example.com', 'method': 'GET', 'resource_type': 'iframe', 'reason': 'subframe_blocked', 'count': 1},\n"
+        "        {'host': 'public.example', 'method': 'POST', 'resource_type': 'xhr', 'reason': 'same_site_post_blocked', 'count': 1},\n"
+        "    ],\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+    helper_grouped.chmod(helper_grouped.stat().st_mode | stat.S_IXUSR)
+
+    grp_res = fetch_with_playwright(
+        "https://public.example/news",
+        resolver=fake_resolver,
+        playwright_bin=str(helper_grouped),
+    )
+    assert "Blocked embedded iframe(s): cmp.example.com" in grp_res.content
+    assert "Blocked same-site POST XHR to: public.example" in grp_res.content
+
+    seen_allow_post: list[bool] = []
+
+    def fake_browser_fetcher(u: str, **kw):
+        seen_allow_post.append(bool(kw.get("allow_same_site_post")))
+        return grp_res
+
+    safe_web_fetch(
+        "https://public.example/turku",
+        mode="browser",
+        resolver=fake_resolver,
+        browser_fetcher=fake_browser_fetcher,
+    )
+    assert seen_allow_post == [True]

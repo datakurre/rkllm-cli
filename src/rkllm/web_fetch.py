@@ -1075,9 +1075,10 @@ class _ReadableHTMLParser(HTMLParser):
     @property
     def markdown(self) -> str:
         raw = "".join(self._parts)
-        # Clean spaces around newlines and collapse excessive blank lines
+        # Clean spaces around newlines, drop empty list bullets, and collapse blank lines
         lines = [line.rstrip() for line in raw.splitlines()]
         cleaned = "\n".join(lines)
+        cleaned = re.sub(r"(?m)^\s*-\s*$", "", cleaned)
         cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
         return cleaned.strip()
 
@@ -1842,6 +1843,7 @@ def fetch_with_playwright(
     max_redirects: int = DEFAULT_MAX_REDIRECTS,
     actions: list[dict[str, Any]] | None = None,
     query: str | None = None,
+    allow_same_site_post: bool | None = None,
     resolver=socket.getaddrinfo,
     playwright_bin: str | None = None,
     proxy_connect_fn=None,
@@ -1849,6 +1851,11 @@ def fetch_with_playwright(
     """Render a public HTTP/HTTPS URL via headless Chromium routed through _SSRFGuardProxy."""
     clamped_chars = max(500, min(32_000, int(max_chars)))
     norm_actions = normalize_web_fetch_actions(actions)
+    eff_allow_same_site_post = (
+        bool(norm_actions)
+        if allow_same_site_post is None
+        else bool(allow_same_site_post)
+    )
     clean_url = url.strip()
     initial_scheme, initial_host, _port, _pq, _ips = validate_url_and_resolve_all(
         clean_url, resolver=resolver
@@ -1883,7 +1890,7 @@ def fetch_with_playwright(
                 deadline=deadline,
                 max_total_bytes=max_total_bytes,
                 block_plain_http=(initial_scheme == "https"),
-                allow_same_site_post=bool(norm_actions),
+                allow_same_site_post=eff_allow_same_site_post,
                 initial_host=initial_host,
                 connect_fn=proxy_connect_fn,
             ) as proxy,
@@ -1914,7 +1921,7 @@ def fetch_with_playwright(
                 "max_html_bytes": max(65_536, min(3_000_000, int(max_bytes) * 2)),
                 "max_redirects": max(0, int(max_redirects)),
                 "user_agent": BROWSER_USER_AGENT,
-                "allow_same_site_post": bool(norm_actions),
+                "allow_same_site_post": eff_allow_same_site_post,
                 "actions": norm_actions,
                 "block_resource_types": [
                     "image",
@@ -2052,17 +2059,38 @@ def fetch_with_playwright(
 
             browser_notes: list[str] = []
             if blocked_requests:
-                summary_parts = []
-                for br in blocked_requests[:4]:
+                subframe_hosts: list[str] = []
+                same_site_hosts: list[str] = []
+                external_parts: list[str] = []
+                for br in blocked_requests:
+                    reason = br.get("reason") or ""
                     detail = br["resource_type"] or br["method"]
                     cnt = br["count"]
                     suffix = f" x{cnt}" if cnt > 1 else ""
-                    summary_parts.append(f"{br['host']} ({detail}{suffix})")
-                browser_notes.append(
-                    "Blocked external API/realtime requests: "
-                    + ", ".join(summary_parts)
-                    + ". Live data from external APIs is blocked by browser security policy."
-                )
+                    if reason == "subframe_blocked":
+                        subframe_hosts.append(f"{br['host']}{suffix}")
+                    elif reason == "same_site_post_blocked":
+                        same_site_hosts.append(f"{br['host']} ({detail}{suffix})")
+                    else:
+                        external_parts.append(f"{br['host']} ({detail}{suffix})")
+                if subframe_hosts:
+                    browser_notes.append(
+                        "Blocked embedded iframe(s): "
+                        + ", ".join(subframe_hosts[:4])
+                        + " (cookie consent or third-party widget may not be interactive)."
+                    )
+                if same_site_hosts:
+                    browser_notes.append(
+                        "Blocked same-site POST XHR to: "
+                        + ", ".join(same_site_hosts[:4])
+                        + " (use web_browse to allow same-site API requests)."
+                    )
+                if external_parts:
+                    browser_notes.append(
+                        "Blocked external API/realtime requests: "
+                        + ", ".join(external_parts[:4])
+                        + ". Live data from external APIs is blocked by browser security policy."
+                    )
             if norm_actions and parsed.get("actions_changed_page") is False:
                 browser_notes.append(
                     "Actions completed without changing URL or visible page content. "
@@ -2122,6 +2150,7 @@ def _invoke_browser_fetcher(
     max_redirects: int,
     actions: list[dict[str, Any]],
     query: str | None = None,
+    allow_same_site_post: bool = False,
     resolver,
 ) -> WebFetchResult:
     kwargs: dict[str, Any] = {
@@ -2141,6 +2170,10 @@ def _invoke_browser_fetcher(
             kwargs["actions"] = actions
         if query and (has_var_kw or "query" in sig.parameters):
             kwargs["query"] = query
+        if allow_same_site_post and (
+            has_var_kw or "allow_same_site_post" in sig.parameters
+        ):
+            kwargs["allow_same_site_post"] = True
     except (TypeError, ValueError):
         if actions:
             kwargs["actions"] = actions
@@ -2193,6 +2226,7 @@ def safe_web_fetch(
                 max_redirects=max_redirects,
                 actions=norm_actions,
                 query=query,
+                allow_same_site_post=True,
                 resolver=resolver,
             )
         return fetch_with_playwright(
@@ -2203,6 +2237,7 @@ def safe_web_fetch(
             max_redirects=max_redirects,
             actions=norm_actions,
             query=query,
+            allow_same_site_post=True,
             resolver=resolver,
         )
 

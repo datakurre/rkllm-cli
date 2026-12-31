@@ -223,9 +223,9 @@ class ServerConfig:
     asr_timeout_seconds: int = DEFAULT_ASR_TIMEOUT_SECONDS
     tts_backend: str = "auto"
     tts_models: dict[str, str] = field(default_factory=dict)
-    tts_default_lang: str = "en"
+    tts_default_lang: str = "auto"
     tts_quant: str = "q8"
-    tts_default_voice: str = "en-us-0"
+    tts_default_voice: str | None = None
     tts_voices: dict[str, str] = field(default_factory=dict)
     tts_max_concurrent: int = DEFAULT_TTS_MAX_CONCURRENT
     tts_max_chars: int = DEFAULT_TTS_MAX_CHARS
@@ -302,6 +302,7 @@ class _QueueWaiter:
     event: asyncio.Event
     granted: bool = False
     cancelled: bool = False
+    priority: bool = False
     raw_images: list[bytes] | None = None
     encoded_batch: MultiModalImageBatch | None = None
     vision_error: Exception | None = None
@@ -666,6 +667,11 @@ def _resolve_max_thinking_tokens(req: ChatCompletionRequest) -> int | None:
     if val <= 0:
         return None
     return max(32, min(8192, val))
+
+
+def _sanitize_llm_tool_url(url: str) -> str:
+    """Strip stray whitespace immediately after host '/' in LLM-generated URLs."""
+    return re.sub(r"^(https?://[^/\s]+/)[ \t]+", r"\1", (url or "").strip())
 
 
 def _thinking_close_tag(chat_template: str) -> str:
@@ -1268,9 +1274,7 @@ class RKLLMServerEngine:
                 status_code=400,
             )
 
-        station_name = (
-            (req.station_name or "").strip() or "WKLLM Medium Wave"
-        )[:80]
+        station_name = ((req.station_name or "").strip() or "WKLLM Medium Wave")[:80]
         raw_title = (req.title or "").strip()
         fallback_title = raw_title or (topic[:80] if topic else "Broadcast")
 
@@ -1279,7 +1283,10 @@ class RKLLMServerEngine:
         if req.use_llm_rewrite:
             lang_hint = (req.language or "auto").strip() or "auto"
             style_hint = (req.style or "news_bulletin").strip() or "news_bulletin"
-            body_text = source_text or f"Write a short {style_hint} radio broadcast about: {topic}"
+            body_text = (
+                source_text
+                or f"Write a short {style_hint} radio broadcast about: {topic}"
+            )
             user_prompt = (
                 f"Station: {station_name}\n"
                 f"Style: {style_hint}\n"
@@ -1308,14 +1315,19 @@ class RKLLMServerEngine:
                 )
             except Exception as exc:
                 if source_text:
-                    logger.warning("Radio LLM rewrite failed (%s); falling back to verbatim script.", exc)
+                    logger.warning(
+                        "Radio LLM rewrite failed (%s); falling back to verbatim script.",
+                        exc,
+                    )
                     script = build_fallback_radio_script(
                         source_text,
                         language=lang_hint,
                         title=fallback_title,
                     )
                 else:
-                    raise RadioError(f"Failed to generate radio script: {exc}", status_code=500) from exc
+                    raise RadioError(
+                        f"Failed to generate radio script: {exc}", status_code=500
+                    ) from exc
         else:
             script = build_fallback_radio_script(
                 source_text or topic,
@@ -1329,7 +1341,11 @@ class RKLLMServerEngine:
         if not req.include_pips or not req.include_tuning:
             filtered = []
             for seg in script.get("segments") or []:
-                st = str(seg.get("type", "")).strip().lower() if isinstance(seg, dict) else ""
+                st = (
+                    str(seg.get("type", "")).strip().lower()
+                    if isinstance(seg, dict)
+                    else ""
+                )
                 if st == "pips" and not req.include_pips:
                     continue
                 if st == "tuning" and not req.include_tuning:
@@ -1367,7 +1383,9 @@ class RKLLMServerEngine:
             return audio_bytes, media_type, dur
 
         async with self._get_tts_semaphore():
-            audio_bytes, media_type, duration_sec = await asyncio.to_thread(_render_sync)
+            audio_bytes, media_type, duration_sec = await asyncio.to_thread(
+                _render_sync
+            )
 
         meta = {
             "title": str(script.get("title") or fallback_title),
@@ -1532,7 +1550,9 @@ class RKLLMServerEngine:
             raise
         except Exception as exc:
             logger.exception("Background radio job %s failed", job_id)
-            err_msg = exc.message if isinstance(exc, (RadioError, TTSError)) else str(exc)
+            err_msg = (
+                exc.message if isinstance(exc, (RadioError, TTSError)) else str(exc)
+            )
             with self._radio_jobs_lock:
                 job = self._radio_jobs.get(job_id)
                 if job is not None:
@@ -1550,7 +1570,9 @@ class RKLLMServerEngine:
             job = self._radio_jobs.get(job_id)
             return self._public_radio_job(job) if job is not None else None
 
-    def get_radio_job_audio(self, job_id: str) -> tuple[Path | None, bytes | None, str, str]:
+    def get_radio_job_audio(
+        self, job_id: str
+    ) -> tuple[Path | None, bytes | None, str, str]:
         if not re.fullmatch(r"radio_[a-f0-9]{16}", job_id or ""):
             raise RadioError(f"Invalid radio job ID '{job_id}'.", status_code=400)
         with self._radio_jobs_lock:
@@ -1565,7 +1587,9 @@ class RKLLMServerEngine:
             audio_path = job.get("audio_path")
             audio_bytes = job.get("audio_bytes")
             fmt = str(job.get("format") or "ogg")
-            media_type = str(job.get("media_type") or RADIO_MEDIA_TYPES.get(fmt, "audio/ogg"))
+            media_type = str(
+                job.get("media_type") or RADIO_MEDIA_TYPES.get(fmt, "audio/ogg")
+            )
             p = Path(audio_path) if audio_path else None
             if p is not None and not p.is_file():
                 p = None
@@ -3186,13 +3210,21 @@ class RKLLMServerEngine:
             )
 
     def _grant_next_waiter(self) -> None:
-        while self._waiters:
-            nxt = self._waiters.popleft()
-            if nxt.cancelled:
-                continue
-            nxt.granted = True
-            self._slot_holder = nxt
-            nxt.event.set()
+        while self._waiters and self._waiters[0].cancelled:
+            self._waiters.popleft()
+        selected: _QueueWaiter | None = None
+        for w in self._waiters:
+            if not w.cancelled and w.priority:
+                selected = w
+                break
+        if selected is not None:
+            self._waiters.remove(selected)
+        elif self._waiters:
+            selected = self._waiters.popleft()
+        if selected is not None:
+            selected.granted = True
+            self._slot_holder = selected
+            selected.event.set()
             self._notify_queue_change()
             return
         self._slot_holder = None
@@ -3213,6 +3245,7 @@ class RKLLMServerEngine:
         request: Request | None = None,
         waiter_id: str | None = None,
         raw_images: list[bytes] | None = None,
+        priority: bool = False,
     ) -> AsyncIterator[None]:
         wid = waiter_id or f"slot_{uuid.uuid4().hex[:16]}"
         waiter = _QueueWaiter(
@@ -3222,6 +3255,7 @@ class RKLLMServerEngine:
             is_async=is_async,
             enqueued_at=time.perf_counter(),
             event=asyncio.Event(),
+            priority=bool(priority),
             raw_images=list(raw_images) if raw_images else None,
         )
         if self._slot_holder is None and not self._waiters:
@@ -4482,7 +4516,9 @@ def create_app(
             bare = h.rsplit(":", 1)[0]
         return bare in _LOOPBACK_HOSTS
 
-    def _normalize_ip(raw_ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    def _normalize_ip(
+        raw_ip: str,
+    ) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
         bare = raw_ip.strip().split("%", 1)[0]
         if not bare:
             return None
@@ -5557,7 +5593,9 @@ def create_app(
         except RadioError as exc:
             return _openai_error(exc.status_code, exc.message)
         headers = {
-            "Content-Disposition": _content_disposition_attachment(dl_name, "radio.ogg"),
+            "Content-Disposition": _content_disposition_attachment(
+                dl_name, "radio.ogg"
+            ),
             "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": "default-src 'none'; sandbox",
@@ -6155,7 +6193,9 @@ def create_app(
                     fetch_kwargs["query"] = req_query
             except (TypeError, ValueError):
                 pass
-            result = await asyncio.to_thread(web_fetcher, req.url, **fetch_kwargs)
+            result = await asyncio.to_thread(
+                web_fetcher, _sanitize_llm_tool_url(req.url), **fetch_kwargs
+            )
         except WebFetchError as exc:
             return _openai_error(exc.status_code, exc.message)
         return result.to_dict()
@@ -6790,7 +6830,7 @@ def create_app(
 
         if name in ("web_fetch", "web_browse"):
             is_browse = name == "web_browse"
-            url = str(args.get("url") or "")
+            url = _sanitize_llm_tool_url(str(args.get("url") or ""))
             out_limit = max(500, min(int(req.tool_max_chars or 12000), 64000))
             try:
                 max_chars = min(
@@ -6901,6 +6941,7 @@ def create_app(
                     is_async=True,
                     waiter_id=job.job_id,
                     raw_images=current_images or None,
+                    priority=(tool_round > 0),
                 ):
                     queue_wait_ms = (time.monotonic() - acq_t0) * 1000.0
                     if job._cancel_requested:
@@ -6943,9 +6984,11 @@ def create_app(
                         req, engine.config.enable_thinking
                     )
                     round_messages = current_messages
-                    round_tools = None if force_final_synthesis else req.tools
+                    round_tools = req.tools
                     round_tool_choice = (
-                        None if force_final_synthesis else req.tool_choice
+                        None
+                        if (force_final_synthesis and req.tool_choice == "required")
+                        else req.tool_choice
                     )
                     round_parse_tools = False if force_final_synthesis else parse_tools
                     if force_final_synthesis:

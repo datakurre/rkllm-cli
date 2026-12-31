@@ -270,7 +270,9 @@ async function resolveAccessibleLocator(page, target, kind, timeoutMs) {
       // Ignore invalid CSS selector or probe errors and try next strategy.
     }
   }
-  throw new Error(`Could not find visible element matching '${clean}' for ${kind}.`);
+  throw new Error(
+    `Could not find visible element matching '${clean}' for ${kind}. Note: each web_browse call opens a fresh page from url—if this element appeared after a previous fill/click, include that fill/click step first in the same actions array.`
+  );
 }
 
 async function assertNotSensitiveInput(locator, actionType) {
@@ -561,17 +563,26 @@ async function run() {
 
       const rtype = String(request.resourceType() || "").toLowerCase();
       const method = String(request.method() || "GET").toUpperCase();
+      if (rtype !== "document" && blockedTypes.has(rtype)) {
+        if (rtype === "websocket" || rtype === "eventsource") {
+          recordBlockedRequest(parsedReq.hostname, method, rtype, "realtime_blocked");
+        }
+        await route.abort("blockedbyclient");
+        return;
+      }
+
       if (method !== "GET" && method !== "HEAD") {
+        const isSameSiteHost = hostsShareSite(parsedReq.hostname, allowedSiteHost);
         const sameSite =
-          allowSameSitePost &&
-          method === "POST" &&
-          hostsShareSite(parsedReq.hostname, allowedSiteHost);
+          allowSameSitePost && method === "POST" && isSameSiteHost;
         if (!sameSite) {
           recordBlockedRequest(
             parsedReq.hostname,
             method,
             rtype || "xhr",
-            "cross_site_or_write_blocked"
+            method === "POST" && isSameSiteHost
+              ? "same_site_post_blocked"
+              : "cross_site_or_write_blocked"
           );
           await route.abort("blockedbyclient");
           return;
@@ -581,6 +592,12 @@ async function run() {
       const isNav = request.isNavigationRequest();
       if (isNav) {
         if (request.frame() !== page.mainFrame()) {
+          recordBlockedRequest(
+            parsedReq.hostname,
+            method,
+            "iframe",
+            "subframe_blocked"
+          );
           await route.abort("blockedbyclient");
           return;
         }
@@ -591,14 +608,6 @@ async function run() {
           await route.abort("blockedbyclient");
           return;
         }
-      }
-
-      if (rtype !== "document" && blockedTypes.has(rtype)) {
-        if (rtype === "websocket" || rtype === "eventsource") {
-          recordBlockedRequest(parsedReq.hostname, method, rtype, "realtime_blocked");
-        }
-        await route.abort("blockedbyclient");
-        return;
       }
 
       if (method === "POST") {
@@ -859,6 +868,21 @@ async function run() {
           }
         }
 
+        function elemReadableText(el) {
+          if (!el) return "";
+          try {
+            const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+            const parts = [];
+            let node;
+            while ((node = walker.nextNode())) {
+              const t = normText(node.nodeValue);
+              if (t) parts.push(t);
+            }
+            if (parts.length > 0) return normText(parts.join(" "));
+          } catch {}
+          return normText(el.innerText || el.textContent);
+        }
+
         const root = pickRoot();
         const MAX_INTERACTIVE = 30;
         const interactiveElements = [];
@@ -866,12 +890,13 @@ async function run() {
         const seenNames = new Set();
 
         function addControlDesc(desc, dedupeKey) {
-          if (interactiveElements.length >= MAX_INTERACTIVE) return;
-          if (seenControls.has(desc)) return;
-          if (dedupeKey && seenNames.has(dedupeKey)) return;
+          if (interactiveElements.length >= MAX_INTERACTIVE) return false;
+          if (seenControls.has(desc)) return false;
+          if (dedupeKey && seenNames.has(dedupeKey)) return false;
           seenControls.add(desc);
           if (dedupeKey) seenNames.add(dedupeKey);
           interactiveElements.push(desc);
+          return true;
         }
 
         function collectControl(el) {
@@ -926,7 +951,32 @@ async function run() {
         );
         const hintRe =
           /suggest|autocomplete|dropdown|result|option|station|train|search|list|menu|picker|item/i;
+        const acceptedItemEls = [];
+        function hasOverlappingAcceptedItem(el) {
+          return acceptedItemEls.some(
+            (prev) => prev.contains(el) || el.contains(prev)
+          );
+        }
         try {
+          // Prioritize explicit dropdown/listbox options first after actions
+          if (hadActions && interactiveElements.length < MAX_INTERACTIVE) {
+            const priorityOptions = Array.from(
+              document.querySelectorAll(
+                '[role="listbox"] [role="option"], [role="option"], [aria-selected]'
+              )
+            );
+            for (const el of priorityOptions) {
+              if (interactiveElements.length >= MAX_INTERACTIVE) break;
+              if (!isVisible(el) || hasOverlappingAcceptedItem(el)) continue;
+              const fullText = elemReadableText(el);
+              if (fullText.length < 2 || fullText.length > 90) continue;
+              const name = fullText.slice(0, 80);
+              if (addControlDesc(`option "${name}"`, `click:${name.toLowerCase()}`)) {
+                acceptedItemEls.push(el);
+              }
+            }
+          }
+
           const suggestionSelector =
             '[role="listitem"],[tabindex]:not([tabindex="-1"]),[onclick],ul > li,ol > li,[role="listbox"] > *,[role="menu"] > *,[class*="suggest" i] > *,[class*="autocomplete" i] > *,[class*="dropdown" i] > *,[class*="result" i] > *,[class*="option" i] > *';
           const candidates = Array.from(
@@ -934,7 +984,7 @@ async function run() {
           );
           for (const el of candidates) {
             if (interactiveElements.length >= MAX_INTERACTIVE) break;
-            if (!isVisible(el) || isChrome(el)) continue;
+            if (!isVisible(el) || isChrome(el) || hasOverlappingAcceptedItem(el)) continue;
             const tag = (el.tagName || "").toLowerCase();
             if (
               tag === "input" ||
@@ -967,9 +1017,14 @@ async function run() {
               const ownText = normText(el.innerText || el.textContent);
               if (innerText && innerText === ownText) continue;
             }
-            const name = normText(el.innerText || el.textContent).slice(0, 80);
-            if (name.length < 2 || name.length > 80) continue;
-            const isNew = hadActions && !preSet.has(name);
+            const rawCompact = normText(el.innerText || el.textContent);
+            const fullText = elemReadableText(el);
+            if (fullText.length < 2 || fullText.length > 90) continue;
+            const name = fullText.slice(0, 80);
+            const isNew =
+              hadActions &&
+              !preSet.has(rawCompact.slice(0, 80)) &&
+              !preSet.has(name);
             const hasExplicitAttr =
               el.hasAttribute("onclick") ||
               el.hasAttribute("tabindex") ||
@@ -993,23 +1048,8 @@ async function run() {
             ) {
               continue;
             }
-            addControlDesc(`item "${name}"`, `click:${name.toLowerCase()}`);
-          }
-
-          // Prioritize explicit dropdown/listbox options first after actions
-          if (hadActions && interactiveElements.length < MAX_INTERACTIVE) {
-            const priorityOptions = Array.from(
-              document.querySelectorAll(
-                '[role="listbox"] [role="option"], [role="option"], [aria-selected]'
-              )
-            );
-            for (const el of priorityOptions) {
-              if (interactiveElements.length >= MAX_INTERACTIVE) break;
-              if (!isVisible(el)) continue;
-              const fullText = normText(el.innerText || el.textContent);
-              if (fullText.length < 2 || fullText.length > 90) continue;
-              const name = fullText.slice(0, 80);
-              addControlDesc(`option "${name}"`, `click:${name.toLowerCase()}`);
+            if (addControlDesc(`item "${name}"`, `click:${name.toLowerCase()}`)) {
+              acceptedItemEls.push(el);
             }
           }
 
@@ -1021,7 +1061,7 @@ async function run() {
             );
             for (const el of postNodes) {
               if (interactiveElements.length >= MAX_INTERACTIVE) break;
-              if (!isVisible(el) || isChrome(el)) continue;
+              if (!isVisible(el) || isChrome(el) || hasOverlappingAcceptedItem(el)) continue;
               const tag = (el.tagName || "").toLowerCase();
               if (
                 el.querySelector &&
@@ -1029,21 +1069,26 @@ async function run() {
               ) {
                 continue;
               }
-              const fullText = normText(el.innerText || el.textContent);
+              const rawCompact = normText(el.innerText || el.textContent);
+              const fullText = elemReadableText(el);
               if (fullText.length < 2 || fullText.length > 90) continue;
               const name = fullText.slice(0, 80);
-              if (preSet.has(name)) continue;
+              if (preSet.has(rawCompact.slice(0, 80)) || preSet.has(name)) continue;
               if (tag === "a" && el.getAttribute("href")) {
                 const hrefHint = formatLinkHref(el);
                 if (hrefHint !== null) {
                   const desc = hrefHint
                     ? `link "${name}" (${hrefHint})`
                     : `link "${name}"`;
-                  addControlDesc(desc, `click:${name.toLowerCase()}`);
+                  if (addControlDesc(desc, `click:${name.toLowerCase()}`)) {
+                    acceptedItemEls.push(el);
+                  }
                   continue;
                 }
               }
-              addControlDesc(`item "${name}"`, `click:${name.toLowerCase()}`);
+              if (addControlDesc(`item "${name}"`, `click:${name.toLowerCase()}`)) {
+                acceptedItemEls.push(el);
+              }
             }
           }
         } catch {}
