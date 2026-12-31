@@ -2084,7 +2084,7 @@
 
     .output-actions.assistant-actions {
       margin-top: 6px;
-      margin-left: -7.5px;
+      margin-left: 0;
       padding-top: 0;
       border-top: none;
       gap: 2px;
@@ -3592,7 +3592,7 @@
         border-radius: 14px;
       }
       .msg.assistant .bubble {
-        padding: 2px 0 4px;
+        padding: 10px 12px;
       }
       .msg.assistant .bubble.bubble-tool {
         padding: 10px 12px;
@@ -3702,6 +3702,11 @@
       .msg.user .bubble {
         max-width: 90%;
       }
+      .toggle-chip {
+        padding: 0 6px;
+        font-size: 12px;
+        gap: 4px;
+      }
     }
 
     :root.keyboard-open .composer-wrap {
@@ -3741,6 +3746,7 @@
       .btn-icon { width: 44px; height: 44px; }
       .btn-icon-sm { width: 40px; height: 40px; }
       .btn-icon-xs { width: 34px; height: 34px; }
+      .btn-sm { min-height: 36px; }
       .chat-tab-close { width: 28px; height: 28px; }
       .chat-item { min-height: 46px; padding: 8px 10px; }
       .chat-item-del,
@@ -3749,7 +3755,7 @@
       .drawer-action-btn { min-height: 40px; }
       .output-action-btn { min-height: 40px; padding: 6px 11px; }
       .icon-action-btn { width: 42px; height: 42px; padding: 0; }
-      .output-actions.assistant-actions { margin-left: -11.5px; }
+      .output-actions.assistant-actions { margin-left: 0; }
       .user-msg-actions { margin-right: -11.5px; }
       .sheet-action-btn, .sheet-model-row, .sheet-toggle-row { min-height: 46px; }
       .code-copy { width: 38px; height: 36px; }
