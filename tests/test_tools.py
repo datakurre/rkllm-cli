@@ -929,6 +929,148 @@ def test_serve_cli_has_tools_and_pyodide_options():
     assert "--vision-keep-loaded" in res.output
 
 
+def test_configurable_cors_disabled_and_explicit_modes(tmp_path):
+    (tmp_path / "index.html").write_text(
+        '<html><head><meta name="rkllm-harness-token" content="" /></head><body>PWA</body></html>',
+        encoding="utf-8",
+    )
+    fake = MockStreamingRKLLMLib()
+
+    # 1. Disabled CORS (cors_origins=[]) -> NO Access-Control-Allow-Origin anywhere
+    eng_disabled = RKLLMServerEngine(
+        ServerConfig(
+            model_path="/models/Qwen3.5-9B.rkllm",
+            model_name="Qwen/Qwen3.5-9B",
+            webui_dir=str(tmp_path),
+            cors_origins=[],
+        ),
+        rkllm_lib=fake,
+    )
+    app_disabled = create_app(eng_disabled)
+
+    async def check_disabled():
+        s_h, h_h, _ = await asgi_request(
+            app_disabled, "GET", "/health", headers={"Origin": "https://client.example"}
+        )
+        assert s_h == 200
+        assert "access-control-allow-origin" not in h_h
+
+        s_m, h_m, _ = await asgi_request(
+            app_disabled, "GET", "/v1/models", headers={"Origin": "https://client.example"}
+        )
+        assert s_m == 200
+        assert "access-control-allow-origin" not in h_m
+
+    import asyncio
+
+    asyncio.run(check_disabled())
+
+    # 2. Explicit CORS (trusted origin + credentials + loopback DNS rebinding priority)
+    eng_explicit = RKLLMServerEngine(
+        ServerConfig(
+            model_path="/models/Qwen3.5-9B.rkllm",
+            model_name="Qwen/Qwen3.5-9B",
+            api_key="test-key",
+            bind_host="127.0.0.1",
+            webui_dir=str(tmp_path),
+            cors_origins=["https://app.example.ts.net:443"],
+            cors_allow_credentials=True,
+            cors_allow_methods=["GET", "POST", "OPTIONS"],
+            cors_allow_headers=["Authorization", "Content-Type"],
+            cors_max_age=900,
+        ),
+        rkllm_lib=fake,
+    )
+    app_explicit = create_app(eng_explicit)
+
+    async def check_explicit():
+        # Trusted origin on /health & /v1/kv_cache/clear gets echoed ACAO + credentials
+        s_h, h_h, _ = await asgi_request(
+            app_explicit,
+            "GET",
+            "/health",
+            headers={
+                "Host": "127.0.0.1:8080",
+                "Origin": "https://app.example.ts.net",
+                "Authorization": "Bearer test-key",
+            },
+        )
+        assert s_h == 200
+        assert h_h.get("access-control-allow-origin") == "https://app.example.ts.net"
+        assert h_h.get("access-control-allow-credentials") == "true"
+
+        s_kv, h_kv, _ = await asgi_request(
+            app_explicit,
+            "POST",
+            "/v1/kv_cache/clear",
+            headers={
+                "Host": "127.0.0.1:8080",
+                "Origin": "https://app.example.ts.net",
+                "Sec-Fetch-Site": "cross-site",
+                "Authorization": "Bearer test-key",
+            },
+        )
+        assert s_kv == 200
+        assert h_kv.get("access-control-allow-origin") == "https://app.example.ts.net"
+        assert h_kv.get("access-control-allow-credentials") == "true"
+
+        # Untrusted origin & Origin: null remain blocked (403) and receive no ACAO
+        s_evil, h_evil, _ = await asgi_request(
+            app_explicit,
+            "POST",
+            "/v1/kv_cache/clear",
+            headers={
+                "Host": "127.0.0.1:8080",
+                "Origin": "https://evil.example",
+                "Sec-Fetch-Site": "cross-site",
+                "Authorization": "Bearer test-key",
+            },
+        )
+        assert s_evil == 403
+        assert "access-control-allow-origin" not in h_evil
+
+        s_null, h_null, _ = await asgi_request(
+            app_explicit,
+            "POST",
+            "/v1/kv_cache/clear",
+            headers={
+                "Host": "127.0.0.1:8080",
+                "Origin": "null",
+                "Authorization": "Bearer test-key",
+            },
+        )
+        assert s_null == 403
+        assert "access-control-allow-origin" not in h_null
+
+        # WebUI / NEVER emits CORS headers even for a trusted origin
+        s_idx, h_idx, _ = await asgi_request(
+            app_explicit,
+            "GET",
+            "/",
+            headers={
+                "Host": "127.0.0.1:8080",
+                "Origin": "https://app.example.ts.net",
+            },
+        )
+        assert s_idx == 200
+        assert "access-control-allow-origin" not in h_idx
+
+        # Loopback DNS rebinding check still blocks untrusted Host even with trusted Origin
+        s_rebind, _, _ = await asgi_request(
+            app_explicit,
+            "POST",
+            "/v1/kv_cache/clear",
+            headers={
+                "Host": "evil.attacker.com:8080",
+                "Origin": "https://app.example.ts.net",
+                "Authorization": "Bearer test-key",
+            },
+        )
+        assert s_rebind == 403
+
+    asyncio.run(check_explicit())
+
+
 # --- Multimodal RKNN Vision Encoder & OpenAI image_url tests ---
 
 

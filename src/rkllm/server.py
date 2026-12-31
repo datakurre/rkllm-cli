@@ -69,8 +69,12 @@ from rkllm.chromium_sandbox import execute_search_document
 from rkllm.chromium_sandbox import sanitize_sandbox_filename
 from rkllm.config import enable_hf_offline_env
 from rkllm.config import ModelProfile
+from rkllm.config import normalize_cors_headers
+from rkllm.config import normalize_cors_methods
+from rkllm.config import normalize_cors_origins
 from rkllm.config import normalize_resident_models
 from rkllm.config import resolve_checkpoint_enabled
+from rkllm.config import validate_cors_settings
 from rkllm.describe import DescribeError
 from rkllm.describe import embed_image_metadata_bytes
 from rkllm.describe import ImageDescriptionResult
@@ -278,6 +282,11 @@ class ServerConfig:
     bind_host: str = ""
     trusted_proxies: list[str] = field(default_factory=list)
     trust_remote_code: bool = False
+    cors_origins: list[str] | None = None
+    cors_allow_credentials: bool = False
+    cors_allow_methods: list[str] | None = None
+    cors_allow_headers: list[str] | None = None
+    cors_max_age: int = 600
     webui_dir: str | None = None
     webui_title: str | None = None
     enable_web_fetch: bool = True
@@ -5184,17 +5193,45 @@ def _inject_webui_title(html_text: str, title: str | None) -> str:
 
 
 class _ScopedCORSMiddleware:
-    """Apply wildcard CORS only to OpenAI-compatible API and /health endpoints,
-    never to WebUI HTML/static files or same-origin harness endpoints."""
+    """Apply configurable CORS scoped to OpenAI API and /health endpoints (explicit origins
+    also cover other /v1/* API routes), never to WebUI HTML/static files or /vendor/* assets."""
 
-    def __init__(self, app):
+    def __init__(
+        self,
+        app,
+        *,
+        allow_origins: list[str] | None = None,
+        allow_credentials: bool = False,
+        allow_methods: list[str] | None = None,
+        allow_headers: list[str] | None = None,
+        max_age: int = 600,
+    ):
         self._app = app
+        origins = normalize_cors_origins(allow_origins)
+        validate_cors_settings(origins, allow_credentials=bool(allow_credentials))
+        self._explicit_mode = (
+            origins is not None and len(origins) > 0 and "*" not in origins
+        )
+        if origins is not None and len(origins) == 0:
+            self._cors = None
+            return
+        eff_origins = ["*"] if origins is None else origins
+        eff_methods = (
+            normalize_cors_methods(allow_methods)
+            or (
+                ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+                if self._explicit_mode
+                else ["*"]
+            )
+        )
+        eff_headers = normalize_cors_headers(allow_headers) or ["*"]
         self._cors = CORSMiddleware(
             app,
-            allow_origins=["*"],
-            allow_credentials=False,
-            allow_methods=["*"],
-            allow_headers=["*"],
+            allow_origins=eff_origins,
+            allow_credentials=bool(allow_credentials),
+            allow_methods=eff_methods,
+            allow_headers=eff_headers,
+            max_age=max(0, int(max_age)),
         )
 
     @staticmethod
@@ -5210,8 +5247,15 @@ class _ScopedCORSMiddleware:
             return True
         return False
 
+    def _allows_cors(self, path: str) -> bool:
+        if self._cors is None:
+            return False
+        if self._explicit_mode:
+            return path == "/health" or path.startswith("/v1/")
+        return self._allows_wildcard_cors(path)
+
     async def __call__(self, scope, receive, send):
-        if scope.get("type") == "http" and self._allows_wildcard_cors(
+        if scope.get("type") == "http" and self._allows_cors(
             scope.get("path", "")
         ):
             await self._cors(scope, receive, send)
@@ -5552,7 +5596,14 @@ def create_app(
                 resp = _openai_error(413, str(exc))
                 await resp(scope, receive, send_with_headers)
 
-    app.add_middleware(_ScopedCORSMiddleware)
+    app.add_middleware(
+        _ScopedCORSMiddleware,
+        allow_origins=engine.config.cors_origins,
+        allow_credentials=engine.config.cors_allow_credentials,
+        allow_methods=engine.config.cors_allow_methods,
+        allow_headers=engine.config.cors_allow_headers,
+        max_age=engine.config.cors_max_age,
+    )
     app.add_middleware(_SecurityMiddleware)
 
     @app.exception_handler(HTTPException)
@@ -5586,17 +5637,20 @@ def create_app(
             return val[:-4]
         return val
 
+    _norm_cfg_origins = normalize_cors_origins(getattr(engine.config, "cors_origins", None))
+    _explicit_cors_origins: frozenset[str] = (
+        frozenset(_norm_cfg_origins)
+        if (_norm_cfg_origins is not None and len(_norm_cfg_origins) > 0 and "*" not in _norm_cfg_origins)
+        else frozenset()
+    )
+
     def _check_origin_and_host(
         headers,
         *,
         request_scheme: str = "",
         client_host: str | None = None,
     ) -> str | None:
-        """Validate Sec-Fetch-Site, Host (loopback DNS rebinding), and Origin. Returns error detail or None."""
-        sec_fetch_site = (headers.get("sec-fetch-site") or "").strip().lower()
-        if sec_fetch_site in ("cross-site", "same-site"):
-            return "Cross-origin browser requests are not allowed for this endpoint."
-
+        """Validate Host (loopback DNS rebinding), Sec-Fetch-Site, and Origin. Returns error detail or None."""
         trusted = _is_trusted_proxy(client_host)
         raw_host = (headers.get("host") or "").strip().split(",", 1)[0].strip()
         raw_xfh = (
@@ -5614,6 +5668,20 @@ def create_app(
             return "Blocked non-loopback Host header on loopback-bound server (DNS rebinding protection)."
 
         origin = (headers.get("origin") or "").strip()
+        if _explicit_cors_origins and origin and origin.lower() != "null":
+            parsed_cors_origin = urlparse(origin)
+            cors_scheme = parsed_cors_origin.scheme.lower()
+            if cors_scheme in ("http", "https") and parsed_cors_origin.netloc:
+                norm_cors_origin = (
+                    f"{cors_scheme}://{_normalize_netloc(parsed_cors_origin.netloc, cors_scheme)}"
+                )
+                if norm_cors_origin in _explicit_cors_origins:
+                    return None
+
+        sec_fetch_site = (headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch_site in ("cross-site", "same-site"):
+            return "Cross-origin browser requests are not allowed for this endpoint."
+
         if not origin:
             return None
         if origin.lower() == "null":

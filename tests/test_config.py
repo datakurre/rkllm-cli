@@ -1,6 +1,8 @@
 from rkllm.cli import cli
 from rkllm.config import ConfigError
 from rkllm.config import load_serve_config
+from rkllm.config import normalize_cors_origins
+from rkllm.config import validate_cors_settings
 from rkllm.server import create_app
 from rkllm.server import RKLLMServerEngine
 from rkllm.server import ServerConfig
@@ -514,3 +516,81 @@ model = "./demo.rkllm"
     res_err = runner.invoke(cli, ["serve", str(mfile), "--tls-cert", str(cert)])
     assert res_err.exit_code != 0
     assert "Both --tls-cert and --tls-key must be provided together." in res_err.output
+
+
+def test_serve_config_and_cli_cors_options(tmp_path):
+    mfile = tmp_path / "demo.rkllm"
+    mfile.write_bytes(b"rkllm")
+
+    # 1. Explicit normalized origins + credentials + methods/headers/max_age
+    cfg_explicit = tmp_path / "cors_explicit.toml"
+    cfg_explicit.write_text(
+        """
+[server]
+cors_origins = ["https://App.Example.ts.net:443/", "http://localhost:3000/"]
+cors_allow_credentials = true
+cors_allow_methods = ["get", "post", "options"]
+cors_allow_headers = ["Authorization", "Content-Type"]
+cors_max_age = 1200
+
+[models.demo]
+model = "./demo.rkllm"
+""",
+        encoding="utf-8",
+    )
+    parsed = load_serve_config(cfg_explicit)
+    assert parsed.cors_origins == ["https://app.example.ts.net", "http://localhost:3000"]
+    assert parsed.cors_allow_credentials is True
+    assert parsed.cors_allow_methods == ["GET", "POST", "OPTIONS"]
+    assert parsed.cors_allow_headers == ["Authorization", "Content-Type"]
+    assert parsed.cors_max_age == 1200
+
+    # 2. Empty list disables CORS completely
+    cfg_disabled = tmp_path / "cors_disabled.toml"
+    cfg_disabled.write_text(
+        """
+[server]
+cors_origins = []
+
+[models.demo]
+model = "./demo.rkllm"
+""",
+        encoding="utf-8",
+    )
+    assert load_serve_config(cfg_disabled).cors_origins == []
+
+    # 3. Reject invalid origin values and credentials + wildcard
+    for bad in [
+        'cors_origins = ["null"]',
+        'cors_origins = ["https://example.com/subpath"]',
+        'cors_origins = ["https://user:pass@example.com"]',
+        'cors_origins = ["*", "https://example.com"]',
+        "cors_allow_credentials = true",
+        'cors_origins = ["*"]\ncors_allow_credentials = true',
+        "cors_max_age = -5",
+    ]:
+        bad_file = tmp_path / "bad_cors.toml"
+        bad_file.write_text(
+            f"[server]\n{bad}\n\n[models.demo]\nmodel = './demo.rkllm'\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ConfigError):
+            load_serve_config(bad_file)
+
+    assert normalize_cors_origins("none") == []
+    with pytest.raises(ConfigError):
+        validate_cors_settings(None, allow_credentials=True)
+
+    # 4. CLI flags help & CLI rejects --cors-allow-credentials without explicit --cors-origin
+    runner = CliRunner()
+    res_help = runner.invoke(cli, ["serve", "--help"], env={"COLUMNS": "140"})
+    assert res_help.exit_code == 0
+    assert "--cors-origin" in res_help.output
+    assert "--cors-allow-credentials" in res_help.output
+    assert "--cors-max-age" in res_help.output
+
+    res_bad_cli = runner.invoke(
+        cli, ["serve", str(mfile), "--cors-allow-credentials"]
+    )
+    assert res_bad_cli.exit_code != 0
+    assert "wildcard" in res_bad_cli.output.lower()

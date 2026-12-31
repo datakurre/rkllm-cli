@@ -122,6 +122,7 @@ Key options:
 - `--prompt-cache-path` — optional static `.bin` prompt cache file to reuse on every text request.
 - `--thinking / --no-thinking` — default thinking mode (can be overridden per request via `enable_thinking`, `chat_template_kwargs.enable_thinking`, or `reasoning_effort`).
 - `--api-key` (or `RKLLM_API_KEY`) — optional Bearer token required on `/v1/*`.
+- `--cors-origin` (`RKLLM_CORS_ORIGINS`), `--cors-allow-credentials`, `--cors-allow-method`, `--cors-allow-header`, `--cors-max-age` — configurable CORS policy (defaults to wildcard `*` on OpenAI endpoints + `/health`; pass `"none"` or `cors_origins = []` in `rkllm.toml` to disable CORS completely, or specify explicit `https://...` origin URLs to enable CORS and cross-origin API access for trusted frontends while keeping WebUI `/` CORS-free).
 - `--webui / --no-webui`, `--webui-dir` (`RKLLM_WEBUI_DIR`), and `--webui-title` (`RKLLM_WEBUI_TITLE`) — serves the built-in web UI at `/` with an optional custom brand title (pre-wired automatically in the Nix `rkllm-cli` package).
 - `--web-fetch / --no-web-fetch`, `--web-fetch-backend auto|http|browser` (`RKLLM_WEB_FETCH_BACKEND`) — enables the SSRF-hardened `POST /v1/tools/fetch` endpoint for the web UI's `web_fetch` tool. In `auto` mode (default), fetches run over the fast DNS-pinned HTTP(S) client first and escalate to a warm headless Chromium daemon (`rkllm-playwright-fetch`, routed through a local DNS-pinned SSRF guard proxy) when an HTML page looks like an unrendered JS/SPA shell or when declarative browser `actions` (`fill`, `click`, `press`, `select`, `wait`) are requested. Browser fetches also return a compact `[Interactive elements]` list for multi-step lookups (such as station/timetable forms). Setting `--web-fetch-backend http` acts as a hard ceiling disabling headless browser execution (`rkllm-cli-offline` omits the browser derivation).
 - `--server-pyodide / --no-server-pyodide` (`RKLLM_SERVER_PYODIDE`, default enabled), `--chromium-idle-timeout` (`RKLLM_CHROMIUM_IDLE_TIMEOUT`, default `300` s) — enables the isolated host Chromium WASM sandbox (`rkllm-playwright-sandbox`, `chromium-sandbox` role) for `POST /v1/tools/render-pdf` (also exposed as the `render_pdf` LLM tool in chat), `unpdf` PDF fallback when `pdftotext` is absent, and automatic server-side failover for `run_python` (Pyodide) + `read_document` / `search_document` when async `/v1/chat/jobs` clients disconnect or call headlessly without an active SSE subscriber. Strictly fail-closed inside `bwrap --unshare-all` / `firejail --net=none`, coordinated with `chromium-web` so at most one Chromium process is resident and auto-shut down after idle timeout.
@@ -144,6 +145,10 @@ cat <<'EOF' > rkllm.toml
 host = "127.0.0.1"
 port = 8080
 # trusted_proxies = ["127.0.0.1", "::1"]  # enable when exposing via Tailscale Serve or a local reverse proxy
+# Optional CORS policy (default: wildcard "*" on OpenAI endpoints & /health; [] disables CORS):
+# cors_origins = ["https://app.your-tailnet.ts.net", "http://localhost:3000"]
+# cors_allow_credentials = false
+# cors_max_age = 600
 default_model = "Qwen/Qwen3.5-4B"
 perf = true
 auto_prompt_cache = true

@@ -701,6 +701,43 @@ def serve(
             help="Trusted reverse-proxy IP or CIDR allowed to supply X-Forwarded-Host/Proto (repeatable or comma-separated).",
         ),
     ] = None,
+    cors_origin: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--cors-origin",
+            envvar="RKLLM_CORS_ORIGINS",
+            help="Allowed CORS origin(s) ('*', 'none'/'' to disable, or explicit http(s)://origin; repeatable or comma-separated).",
+        ),
+    ] = None,
+    cors_allow_credentials: Annotated[
+        bool,
+        typer.Option(
+            "--cors-allow-credentials/--no-cors-allow-credentials",
+            envvar="RKLLM_CORS_ALLOW_CREDENTIALS",
+            help="Include Access-Control-Allow-Credentials: true for explicit --cors-origin frontends (disallowed with '*').",
+        ),
+    ] = False,
+    cors_allow_method: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--cors-allow-method",
+            help="Allowed CORS HTTP methods (repeatable or comma-separated).",
+        ),
+    ] = None,
+    cors_allow_header: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--cors-allow-header",
+            help="Allowed CORS request headers (repeatable or comma-separated).",
+        ),
+    ] = None,
+    cors_max_age: Annotated[
+        int,
+        typer.Option(
+            "--cors-max-age",
+            help="Preflight Access-Control-Max-Age cache duration in seconds.",
+        ),
+    ] = 600,
     webui: Annotated[
         bool,
         typer.Option(
@@ -1091,6 +1128,10 @@ def serve(
     from rkllm.config import discover_models_dir
     from rkllm.config import enable_hf_offline_env
     from rkllm.config import load_serve_config
+    from rkllm.config import normalize_cors_headers
+    from rkllm.config import normalize_cors_methods
+    from rkllm.config import normalize_cors_origins
+    from rkllm.config import validate_cors_settings
     from rkllm.server import create_app
     from rkllm.server import RKLLMServerEngine
     from rkllm.server import ServerConfig
@@ -1188,6 +1229,36 @@ def serve(
                     out.append(cleaned)
         return out
 
+    def _parse_cors_origins_cli(values: list[str] | None) -> list[str] | None:
+        if values is None:
+            return None
+        flat: list[str] = []
+        for item in values:
+            for part in str(item).split(","):
+                cleaned = part.strip()
+                if cleaned and cleaned.lower() != "none":
+                    flat.append(cleaned)
+        try:
+            return normalize_cors_origins(flat)
+        except ConfigError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+
+    def _parse_cors_methods_cli(values: list[str] | None) -> list[str] | None:
+        if values is None:
+            return None
+        try:
+            return normalize_cors_methods([p for item in values for p in str(item).split(",")])
+        except ConfigError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+
+    def _parse_cors_headers_cli(values: list[str] | None) -> list[str] | None:
+        if values is None:
+            return None
+        try:
+            return normalize_cors_headers([p for item in values for p in str(item).split(",")])
+        except ConfigError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+
     def _warn_insecure_config_perms(file_cfg_obj) -> None:
         if not (file_cfg_obj.api_key or file_cfg_obj.web_search_brave_api_key):
             return
@@ -1240,6 +1311,52 @@ def serve(
             if (_from_cli("trusted_proxy") or not file_cfg.trusted_proxies)
             else list(file_cfg.trusted_proxies)
         )
+        eff_cors_origins = (
+            _parse_cors_origins_cli(cors_origin)
+            if _from_cli("cors_origin")
+            else (
+                list(file_cfg.cors_origins)
+                if file_cfg.cors_origins is not None
+                else None
+            )
+        )
+        eff_cors_allow_credentials = (
+            cors_allow_credentials
+            if (
+                _from_cli("cors_allow_credentials")
+                or file_cfg.cors_allow_credentials is None
+            )
+            else bool(file_cfg.cors_allow_credentials)
+        )
+        eff_cors_allow_methods = (
+            _parse_cors_methods_cli(cors_allow_method)
+            if _from_cli("cors_allow_method")
+            else (
+                list(file_cfg.cors_allow_methods)
+                if file_cfg.cors_allow_methods is not None
+                else None
+            )
+        )
+        eff_cors_allow_headers = (
+            _parse_cors_headers_cli(cors_allow_header)
+            if _from_cli("cors_allow_header")
+            else (
+                list(file_cfg.cors_allow_headers)
+                if file_cfg.cors_allow_headers is not None
+                else None
+            )
+        )
+        eff_cors_max_age = (
+            max(0, int(cors_max_age))
+            if (_from_cli("cors_max_age") or file_cfg.cors_max_age is None)
+            else max(0, int(file_cfg.cors_max_age))
+        )
+        try:
+            validate_cors_settings(
+                eff_cors_origins, allow_credentials=eff_cors_allow_credentials
+            )
+        except ConfigError as exc:
+            raise typer.BadParameter(str(exc)) from exc
         eff_trust_remote_code = (
             trust_remote_code
             if (_from_cli("trust_remote_code") or file_cfg.trust_remote_code is None)
@@ -1724,6 +1841,11 @@ def serve(
             trusted_proxies=eff_trusted_proxies,
             trust_remote_code=eff_trust_remote_code
             or selected_profile.trust_remote_code,
+            cors_origins=eff_cors_origins,
+            cors_allow_credentials=eff_cors_allow_credentials,
+            cors_allow_methods=eff_cors_allow_methods,
+            cors_allow_headers=eff_cors_allow_headers,
+            cors_max_age=eff_cors_max_age,
             webui_dir=eff_webui_dir if eff_webui else None,
             webui_title=eff_webui_title,
             enable_web_fetch=eff_web_fetch,
@@ -1815,6 +1937,16 @@ def serve(
     cli_tts_voices = _parse_kv_mappings(
         tts_voice, option_name="--tts-voice", lowercase_keys=False
     )
+    cli_cors_origins = _parse_cors_origins_cli(cors_origin)
+    cli_cors_methods = _parse_cors_methods_cli(cors_allow_method)
+    cli_cors_headers = _parse_cors_headers_cli(cors_allow_header)
+    cli_cors_max_age = max(0, int(cors_max_age))
+    try:
+        validate_cors_settings(
+            cli_cors_origins, allow_credentials=bool(cors_allow_credentials)
+        )
+    except ConfigError as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
     if not model and models_dir:
         try:
@@ -1909,6 +2041,11 @@ def serve(
             api_key=api_key,
             trusted_proxies=_parse_trusted_proxies(trusted_proxy),
             trust_remote_code=trust_remote_code,
+            cors_origins=cli_cors_origins,
+            cors_allow_credentials=cors_allow_credentials,
+            cors_allow_methods=cli_cors_methods,
+            cors_allow_headers=cli_cors_headers,
+            cors_max_age=cli_cors_max_age,
             webui_dir=webui_dir if webui else None,
             webui_title=webui_title,
             enable_web_fetch=False if offline else web_fetch,
@@ -2046,6 +2183,11 @@ def serve(
         image_content=image_content,
         api_key=api_key,
         trusted_proxies=_parse_trusted_proxies(trusted_proxy),
+        cors_origins=cli_cors_origins,
+        cors_allow_credentials=cors_allow_credentials,
+        cors_allow_methods=cli_cors_methods,
+        cors_allow_headers=cli_cors_headers,
+        cors_max_age=cli_cors_max_age,
         webui_dir=webui_dir if webui else None,
         webui_title=webui_title,
         enable_web_fetch=False if offline else web_fetch,

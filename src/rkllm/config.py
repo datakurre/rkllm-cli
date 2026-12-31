@@ -10,8 +10,10 @@ from rkllm.web_fetch import normalize_web_search_browser_engines
 from rkllm.web_fetch import normalize_web_search_region
 from rkllm.web_fetch import WebFetchError
 from typing import Any
+from urllib.parse import urlparse
 import json
 import os
+import re
 import tomllib
 
 
@@ -213,6 +215,11 @@ class ServeFileConfig:
     api_key: str | None = None
     trusted_proxies: list[str] = field(default_factory=list)
     trust_remote_code: bool | None = None
+    cors_origins: list[str] | None = None
+    cors_allow_credentials: bool | None = None
+    cors_allow_methods: list[str] | None = None
+    cors_allow_headers: list[str] | None = None
+    cors_max_age: int | None = None
     webui: bool | None = None
     webui_dir: str | None = None
     webui_title: str | None = None
@@ -283,6 +290,138 @@ class ServeFileConfig:
 
 
 ALLOWED_VISION_MODES = ("auto", "coexist", "exclusive")
+
+_CORS_METHOD_RE = re.compile(r"^[A-Z0-9-]+$")
+
+
+def _strip_default_port(netloc: str, scheme: str) -> str:
+    val = netloc.strip().lower()
+    if scheme == "http" and val.endswith(":80"):
+        return val[:-3]
+    if scheme == "https" and val.endswith(":443"):
+        return val[:-4]
+    return val
+
+
+def normalize_cors_origins(raw: Any) -> list[str] | None:
+    """Normalize CORS allow-origins (`None` = default wildcard, `[]` = disabled, else explicit or `['*']`)."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped or stripped.lower() == "none":
+            return []
+        raw_items: list[Any] = [part for part in stripped.split(",")]
+    elif isinstance(raw, (list, tuple)):
+        raw_items = list(raw)
+    else:
+        raise ConfigError(
+            "server.cors_origins must be a list of origins or a comma-separated string."
+        )
+
+    cleaned: list[str] = []
+    for item in raw_items:
+        s = str(item or "").strip().rstrip("/")
+        if not s or s.lower() == "none":
+            continue
+        if s == "*":
+            if "*" not in cleaned:
+                cleaned.append("*")
+            continue
+        if s.lower() == "null":
+            raise ConfigError(
+                "Invalid CORS origin 'null'; specify explicit http(s):// origins."
+            )
+        parsed = urlparse(s)
+        scheme = parsed.scheme.lower()
+        if (
+            scheme not in ("http", "https")
+            or not parsed.netloc
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path
+            or parsed.params
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ConfigError(
+                f"Invalid CORS origin '{item}'; expected 'http(s)://host[:port]' or '*'."
+            )
+        try:
+            _ = parsed.port
+            host = parsed.hostname
+        except ValueError as exc:
+            raise ConfigError(f"Invalid port in CORS origin '{item}'.") from exc
+        if not host:
+            raise ConfigError(f"Invalid host in CORS origin '{item}'.")
+        norm = f"{scheme}://{_strip_default_port(parsed.netloc, scheme)}"
+        if norm not in cleaned:
+            cleaned.append(norm)
+
+    if "*" in cleaned and len(cleaned) > 1:
+        raise ConfigError(
+            "server.cors_origins cannot mix wildcard '*' with explicit origins."
+        )
+    return cleaned
+
+
+def normalize_cors_methods(raw: Any) -> list[str] | None:
+    """Normalize allowed CORS HTTP methods (`None` = middleware default)."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        raw_items: list[Any] = [part for part in raw.split(",")]
+    elif isinstance(raw, (list, tuple)):
+        raw_items = list(raw)
+    else:
+        raise ConfigError(
+            "server.cors_allow_methods must be a list or comma-separated string."
+        )
+    out: list[str] = []
+    for item in raw_items:
+        tok = str(item or "").strip().upper()
+        if not tok:
+            continue
+        if tok != "*" and not _CORS_METHOD_RE.fullmatch(tok):
+            raise ConfigError(f"Invalid CORS HTTP method '{item}'.")
+        if tok not in out:
+            out.append(tok)
+    return out or None
+
+
+def normalize_cors_headers(raw: Any) -> list[str] | None:
+    """Normalize allowed CORS request headers (`None` = middleware default)."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        raw_items: list[Any] = [part for part in raw.split(",")]
+    elif isinstance(raw, (list, tuple)):
+        raw_items = list(raw)
+    else:
+        raise ConfigError(
+            "server.cors_allow_headers must be a list or comma-separated string."
+        )
+    out: list[str] = []
+    for item in raw_items:
+        tok = str(item or "").strip()
+        if not tok:
+            continue
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in tok):
+            raise ConfigError("CORS header names must not contain control characters.")
+        if tok not in out:
+            out.append(tok)
+    return out or None
+
+
+def validate_cors_settings(
+    origins: list[str] | None,
+    *,
+    allow_credentials: bool,
+) -> None:
+    if allow_credentials and (origins is None or "*" in origins):
+        raise ConfigError(
+            "cors_allow_credentials cannot be enabled with wildcard '*' origins; specify explicit cors_origins."
+        )
 
 
 def normalize_resident_models(value: Any) -> tuple[str, int]:
@@ -883,6 +1022,53 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
         bool(raw_trust_remote) if raw_trust_remote is not None else None
     )
 
+    eff_cors_origins: list[str] | None = None
+    if "cors_origins" in server_sec and server_sec["cors_origins"] is not None:
+        eff_cors_origins = normalize_cors_origins(server_sec["cors_origins"])
+
+    eff_cors_allow_credentials: bool | None = None
+    if (
+        "cors_allow_credentials" in server_sec
+        and server_sec["cors_allow_credentials"] is not None
+    ):
+        raw_cred = server_sec["cors_allow_credentials"]
+        if not isinstance(raw_cred, bool):
+            raise ConfigError("server.cors_allow_credentials must be a boolean.")
+        eff_cors_allow_credentials = raw_cred
+
+    eff_cors_allow_methods: list[str] | None = None
+    if (
+        "cors_allow_methods" in server_sec
+        and server_sec["cors_allow_methods"] is not None
+    ):
+        eff_cors_allow_methods = normalize_cors_methods(
+            server_sec["cors_allow_methods"]
+        )
+
+    eff_cors_allow_headers: list[str] | None = None
+    if (
+        "cors_allow_headers" in server_sec
+        and server_sec["cors_allow_headers"] is not None
+    ):
+        eff_cors_allow_headers = normalize_cors_headers(
+            server_sec["cors_allow_headers"]
+        )
+
+    eff_cors_max_age: int | None = None
+    if "cors_max_age" in server_sec and server_sec["cors_max_age"] is not None:
+        raw_age = server_sec["cors_max_age"]
+        if isinstance(raw_age, bool):
+            raise ConfigError("server.cors_max_age must be an integer >= 0.")
+        try:
+            eff_cors_max_age = int(raw_age)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError("server.cors_max_age must be an integer >= 0.") from exc
+        if eff_cors_max_age < 0:
+            raise ConfigError("server.cors_max_age must be >= 0.")
+
+    if eff_cors_allow_credentials:
+        validate_cors_settings(eff_cors_origins, allow_credentials=True)
+
     def _resolve_model_or_hf(raw_val: Any) -> str | None:
         if raw_val is None:
             return None
@@ -1012,6 +1198,11 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
         api_key=str(server_sec["api_key"]) if server_sec.get("api_key") else None,
         trusted_proxies=eff_trusted_proxies,
         trust_remote_code=eff_trust_remote_code,
+        cors_origins=eff_cors_origins,
+        cors_allow_credentials=eff_cors_allow_credentials,
+        cors_allow_methods=eff_cors_allow_methods,
+        cors_allow_headers=eff_cors_allow_headers,
+        cors_max_age=eff_cors_max_age,
         webui=bool(server_sec["webui"]) if "webui" in server_sec else None,
         webui_dir=_resolve_path_value(server_sec.get("webui_dir"), base_dir),
         webui_title=(
