@@ -577,6 +577,34 @@ class ChatJobManager:
                     path.unlink(missing_ok=True)
 
             self._prune_locked(now)
+            self._sweep_orphan_attachments_locked()
+
+    def _sweep_orphan_attachments_locked(self) -> int:
+        """Delete leftover per-job attachment directories for missing or terminal jobs."""
+        if not self.persist_to_disk:
+            return 0
+        att_root = self.jobs_dir / "attachments"
+        if not att_root.is_dir():
+            return 0
+        removed = 0
+        try:
+            entries = list(att_root.iterdir())
+        except OSError:
+            return 0
+        for entry in entries:
+            job = self._jobs.get(entry.name)
+            if job is None or job.is_terminal:
+                try:
+                    if entry.is_symlink() or entry.is_file():
+                        entry.unlink(missing_ok=True)
+                    else:
+                        shutil.rmtree(entry, ignore_errors=True)
+                    removed += 1
+                except OSError:
+                    pass
+        if removed:
+            logger.info("Swept %d orphan job attachment entry/entries on startup.", removed)
+        return removed
 
     def _prune_locked(self, now: float | None = None) -> int:
         ref_now = time.time() if now is None else now

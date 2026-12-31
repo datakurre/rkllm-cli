@@ -386,3 +386,39 @@ def test_radio_cli_command(tmp_path, monkeypatch):
     assert res.exit_code == 0, res.output
     assert out_file.read_bytes() == b"OggS-fake-broadcast"
     assert len(calls) == 3
+
+
+def test_radio_sweeps_stale_files_on_startup(tmp_path):
+    fake_mod = _FakePhononModule()
+    en_dir = tmp_path / "en"
+    en_dir.mkdir()
+    jobs_dir = tmp_path / "jobs"
+    radio_dir = jobs_dir / "radio"
+    radio_dir.mkdir(parents=True, exist_ok=True)
+    stale_ogg = radio_dir / "radio_old123.ogg"
+    stale_mp3 = radio_dir / "radio_old456.mp3"
+    stale_ogg.write_bytes(b"stale-ogg")
+    stale_mp3.write_bytes(b"stale-mp3")
+
+    cfg = ServerConfig(
+        model_path=str(tmp_path / "m.rkllm"),
+        model_name="demo",
+        jobs_dir=str(jobs_dir),
+        persist_jobs=True,
+        persist_bookmarks=False,
+        enable_batches=False,
+        tts_backend="phonon",
+        tts_models={"en": str(en_dir)},
+    )
+    engine = RKLLMServerEngine(
+        cfg,
+        rkllm_lib=MockStreamingRKLLMLib([[b"ok"]]),
+        model_resolver=lambda p, *_: (p, True),
+        ptts_module=fake_mod,
+    )
+    engine.start()
+    try:
+        assert not stale_ogg.exists()
+        assert not stale_mp3.exists()
+    finally:
+        engine.stop()

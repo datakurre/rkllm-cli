@@ -475,6 +475,36 @@ def test_job_manager_attachments_permissions_limits_and_scrub(tmp_path):
         mgr.close()
 
 
+def test_job_manager_sweeps_orphan_attachments_on_startup(tmp_path):
+    jobs_dir = tmp_path / "jobs"
+    mgr = ChatJobManager(jobs_dir=jobs_dir, persist_to_disk=True)
+    try:
+        # Persisted job with None request_payload (simulating a crash before scrub)
+        job, created = mgr.create_job(model="Qwen/Qwen3.5-4B", request_payload=None)
+        assert created is True
+        mgr.save_job_attachments(job.job_id, [{"name": "secret.txt", "content": "top secret"}])
+        crashed_att_dir = jobs_dir / "attachments" / job.job_id
+        assert crashed_att_dir.is_dir()
+    finally:
+        mgr.close()
+
+    # Completely orphaned attachment directory with no DB row
+    orphan_dir = jobs_dir / "attachments" / "job_deadbeefcafe1234"
+    orphan_dir.mkdir(parents=True, exist_ok=True)
+    (orphan_dir / "manifest.json").write_text("{}", encoding="utf-8")
+
+    # Restarting ChatJobManager marks non-terminal job failed and sweeps both dirs
+    restarted = ChatJobManager(jobs_dir=jobs_dir, persist_to_disk=True)
+    try:
+        assert not crashed_att_dir.exists()
+        assert not orphan_dir.exists()
+        reloaded = restarted.get(job.job_id)
+        assert reloaded is not None
+        assert reloaded.status == "failed"
+    finally:
+        restarted.close()
+
+
 # --- End-to-end FastAPI integration tests ---
 
 

@@ -3753,9 +3753,39 @@ class RKLLMServerEngine:
             len(self._resident_models),
         )
 
+    def _sweep_stale_radio_files(self) -> int:
+        """Remove rendered radio files left behind by prior server runs."""
+        if not self.config.persist_jobs or not self._radio_jobs_dir.is_dir():
+            return 0
+        with self._radio_jobs_lock:
+            active_paths = {
+                Path(str(j["audio_path"])).resolve()
+                for j in self._radio_jobs.values()
+                if j.get("audio_path")
+            }
+        removed = 0
+        try:
+            entries = list(self._radio_jobs_dir.iterdir())
+        except OSError:
+            return 0
+        for entry in entries:
+            try:
+                if not entry.is_symlink() and entry.resolve() in active_paths:
+                    continue
+                if entry.is_dir() and not entry.is_symlink():
+                    continue
+                entry.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                pass
+        if removed:
+            logger.info("Swept %d stale radio audio file(s) on startup.", removed)
+        return removed
+
     def start(self) -> None:
         if self._started:
             return
+        self._sweep_stale_radio_files()
         self._load_profile_sync(self.model_profiles[self.active_model_name])
         self._started = True
 
