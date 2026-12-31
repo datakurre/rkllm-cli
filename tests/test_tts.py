@@ -25,19 +25,63 @@ class _FakePhononEngine:
         self.voices = [f"{lang}-0", f"{lang}-1"]
         self.added_voices: list[tuple[str, str]] = []
         self.calls: list[tuple[str, dict]] = []
+        self.conditions_history: list[dict] = []
+        self.reject_duration_delta: bool = False
+        self.stream_closes: int = 0
 
     def add_voice(self, name: str, path: str) -> None:
         self.added_voices.append((name, path))
         self.voices.append(name)
 
-    def stream(self, text: str, **kwargs):
-        self.calls.append((text, dict(kwargs)))
+    def set_conditions(self, conditions: dict) -> None:
+        if self.reject_duration_delta and "duration_delta" in conditions:
+            raise ValueError("unknown condition: duration_delta")
+        self.conditions_history.append(dict(conditions))
+
+    def stream(
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        temperature: float | None = None,
+        seed: int | None = None,
+        cfg_coef: float | None = None,
+    ):
+        self.calls.append(
+            (
+                text,
+                {
+                    k: v
+                    for k, v in (
+                        ("voice", voice),
+                        ("temperature", temperature),
+                        ("seed", seed),
+                        ("cfg_coef", cfg_coef),
+                    )
+                    if v is not None
+                },
+            )
+        )
         n = max(480, min(4800, len(text) * 80))
         t = np.arange(n, dtype=np.float32) / float(DEFAULT_TTS_SAMPLE_RATE)
         tone = (0.25 * np.sin(2.0 * np.pi * 330.0 * t)).astype(np.float32)
         mid = n // 2
-        yield tone[:mid]
-        yield tone[mid:]
+        parent = self
+
+        class _ClosableStream:
+            def __init__(self):
+                self._chunks = iter((tone[:mid], tone[mid:]))
+
+            def __iter__(self):
+                return self._chunks
+
+            def __next__(self):
+                return next(self._chunks)
+
+            def close(self) -> None:
+                parent.stream_closes += 1
+
+        return _ClosableStream()
 
 
 class _FakePhononModule:
@@ -102,6 +146,16 @@ def test_phonon_backend_lazy_singleton_custom_voice_and_offline(tmp_path):
     assert wav_bytes[8:12] == b"WAVE"
     assert len(fake_mod.created) == 1
     assert fake_mod.created[0].added_voices == [("narrator", str(voice_file))]
+    # duration_delta was applied via set_conditions() and reset to {} afterwards
+    assert {"duration_delta": -0.08} in fake_mod.created[0].conditions_history
+    assert fake_mod.created[0].conditions_history[-1] == {}
+    assert fake_mod.created[0].stream_closes >= 1
+
+    # Checkpoints that reject duration_delta condition still synthesize cleanly
+    fake_mod.created[0].reject_duration_delta = True
+    pcm_delta = be.synth_float32("Slow reading test.", duration_delta=0.16)
+    assert len(pcm_delta) > 0
+    fake_mod.created[0].reject_duration_delta = False
 
     # Reuses singleton on subsequent calls
     pcm_bytes, pcm_mtype, _ = be.synthesize_bytes("Another turn.", response_format="pcm")

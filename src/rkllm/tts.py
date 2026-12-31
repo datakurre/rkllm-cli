@@ -233,6 +233,7 @@ class PhononTTSBackend:
         self._ptts_module = ptts_module
 
         self._lock = threading.Lock()
+        self._synth_lock = threading.Lock()
         self._instances: dict[str, Any] = {}
 
     @property
@@ -348,34 +349,76 @@ class PhononTTSBackend:
         speed: float,
         duration_delta: float,
     ) -> Generator[np.ndarray, None, None]:
-        eff_voice = voice.strip() if isinstance(voice, str) and voice.strip() else self.default_voice
+        eff_voice = (
+            voice.strip()
+            if isinstance(voice, str) and voice.strip()
+            else self.default_voice
+        )
         kwargs: dict[str, Any] = {}
         if eff_voice:
             kwargs["voice"] = eff_voice
         # Compute effective duration_delta: caller delta + gentle rate adjustment from speed.
+        # ptts 0.10.2 does NOT accept duration_delta on stream()/synth(); apply via set_conditions().
         rate_delta = 0.0
         if abs(speed - 1.0) > 1e-3:
             rate_delta = (1.0 - speed) * 0.4
         eff_delta = max(-0.5, min(0.5, float(duration_delta) + rate_delta))
-        if abs(eff_delta) > 1e-4:
-            kwargs["duration_delta"] = eff_delta
 
-        stream_fn = getattr(engine_obj, "stream", None)
-        if callable(stream_fn):
-            for chunk in stream_fn(sentence, **kwargs):
-                arr = _chunk_to_float32(chunk)
-                if arr.size > 0:
-                    yield arr
-            return
+        with self._synth_lock:
+            set_cond_fn = getattr(engine_obj, "set_conditions", None)
+            applied_delta = False
+            if callable(set_cond_fn):
+                if abs(eff_delta) > 1e-4:
+                    try:
+                        set_cond_fn({"duration_delta": round(eff_delta, 4)})
+                        applied_delta = True
+                    except Exception as exc:
+                        logger.debug(
+                            "Phonon set_conditions(duration_delta) ignored: %s", exc
+                        )
+                else:
+                    try:
+                        set_cond_fn({})
+                    except Exception:
+                        pass
 
-        synth_fn = getattr(engine_obj, "synthesize", None)
-        if callable(synth_fn):
-            arr = _chunk_to_float32(synth_fn(sentence, **kwargs))
-            if arr.size > 0:
-                yield arr
-            return
+            try:
+                stream_fn = getattr(engine_obj, "stream", None)
+                if callable(stream_fn):
+                    stream_obj = stream_fn(sentence, **kwargs)
+                    try:
+                        for chunk in stream_obj:
+                            arr = _chunk_to_float32(chunk)
+                            if arr.size > 0:
+                                yield arr
+                    finally:
+                        close_fn = getattr(stream_obj, "close", None)
+                        if callable(close_fn):
+                            try:
+                                close_fn()
+                            except Exception:
+                                pass
+                    return
 
-        raise TTSError("Loaded Phonon TTS object does not expose stream() or synthesize().", status_code=500)
+                synth_fn = getattr(engine_obj, "synth", None) or getattr(
+                    engine_obj, "synthesize", None
+                )
+                if callable(synth_fn):
+                    arr = _chunk_to_float32(synth_fn(sentence, **kwargs))
+                    if arr.size > 0:
+                        yield arr
+                    return
+
+                raise TTSError(
+                    "Loaded Phonon TTS object does not expose stream() or synth().",
+                    status_code=500,
+                )
+            finally:
+                if applied_delta and callable(set_cond_fn):
+                    try:
+                        set_cond_fn({})
+                    except Exception:
+                        pass
 
     def _prepare_text_and_engine(
         self,
