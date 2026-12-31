@@ -280,7 +280,7 @@ def test_health_auth_strips_paths_and_loopback_rebinding_and_kv_clear_cors(
         assert s_cors == 403
         assert h_cors.get("access-control-allow-origin") != "*"
 
-        # /v1/bookmarks and /v1/prompt_cache reject cross-origin GET
+        # /v1/bookmarks, /v1/shortcuts, and /v1/prompt_cache reject cross-origin GET
         s_bm_x, _, _ = await asgi_request(
             app,
             "GET",
@@ -288,6 +288,13 @@ def test_health_auth_strips_paths_and_loopback_rebinding_and_kv_clear_cors(
             headers={**auth, "Origin": "https://evil.example"},
         )
         assert s_bm_x == 403
+        s_sc_x, _, _ = await asgi_request(
+            app,
+            "GET",
+            "/v1/shortcuts",
+            headers={**auth, "Origin": "https://evil.example"},
+        )
+        assert s_sc_x == 403
         s_pc_x, _, _ = await asgi_request(
             app,
             "GET",
@@ -729,7 +736,7 @@ def test_webui_sandbox_playwright_extension_and_nixos_hardening(tmp_path):
         p.read_text(encoding="utf-8")
         for p in sorted((REPO_ROOT / "webui" / "src").rglob("*.elm"))
     )
-    assert "confirmWebFetch = True" in main_elm
+    assert "confirmWebFetch = False" in main_elm
     assert "rememberApiKey = False" in main_elm
     assert "approval-idn-warn" in main_elm
 

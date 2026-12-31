@@ -726,9 +726,23 @@ def serve(
         str,
         typer.Option(
             envvar="RKLLM_WEB_SEARCH_BACKEND",
-            help="web_search backend: auto (searxng/brave if configured, else ddg), ddg, searxng, or brave.",
+            help="web_search backend: auto (searxng/brave/browser if available, else ddg), browser, ddg, searxng, or brave.",
         ),
     ] = "auto",
+    web_search_browser_engines: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_WEB_SEARCH_BROWSER_ENGINES",
+            help="Comma-separated browser web_search engines in priority order (bing_web,brave_web,ddg_web,google_web).",
+        ),
+    ] = None,
+    web_search_region: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_WEB_SEARCH_REGION",
+            help="Optional default region/language code (e.g. fi-fi) for web_search.",
+        ),
+    ] = None,
     web_search_searxng_url: Annotated[
         str | None,
         typer.Option(
@@ -823,6 +837,13 @@ def serve(
         typer.Option(
             envvar="RKLLM_BOOKMARKS_DIR",
             help="Directory for shared server-side web service bookmarks SQLite store (defaults to ~/.local/share/rkllm/bookmarks).",
+        ),
+    ] = None,
+    shortcuts_dir: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_SHORTCUTS_DIR",
+            help="Directory for shared server-side prompt shortcuts catalog SQLite store (defaults to ~/.local/share/rkllm/shortcuts).",
         ),
     ] = None,
     batches_max_gb: Annotated[
@@ -1063,9 +1084,11 @@ def serve(
                 record.msg = self._SECRET_QS_RE.sub(r"\1<redacted>", record.msg)
             if isinstance(record.args, tuple) and record.args:
                 record.args = tuple(
-                    self._SECRET_QS_RE.sub(r"\1<redacted>", a)
-                    if isinstance(a, str)
-                    else a
+                    (
+                        self._SECRET_QS_RE.sub(r"\1<redacted>", a)
+                        if isinstance(a, str)
+                        else a
+                    )
                     for a in record.args
                 )
             elif isinstance(record.args, dict) and record.args:
@@ -1238,6 +1261,8 @@ def serve(
         )
         from rkllm.web_fetch import normalize_web_fetch_backend
         from rkllm.web_fetch import normalize_web_search_backend
+        from rkllm.web_fetch import normalize_web_search_browser_engines
+        from rkllm.web_fetch import normalize_web_search_region
         from rkllm.web_fetch import WebFetchError
 
         try:
@@ -1245,6 +1270,22 @@ def serve(
             eff_web_search_backend = normalize_web_search_backend(
                 eff_web_search_backend
             )
+            eff_web_search_browser_engines = (
+                normalize_web_search_browser_engines(web_search_browser_engines)
+                if (
+                    _from_cli("web_search_browser_engines")
+                    or file_cfg.web_search_browser_engines is None
+                )
+                else file_cfg.web_search_browser_engines
+            )
+            raw_region = (
+                web_search_region
+                if (
+                    _from_cli("web_search_region") or file_cfg.web_search_region is None
+                )
+                else file_cfg.web_search_region
+            )
+            eff_web_search_region = normalize_web_search_region(raw_region)
         except WebFetchError as exc:
             raise typer.BadParameter(exc.message) from exc
         eff_pdf_extract = (
@@ -1356,6 +1397,11 @@ def serve(
             if (_from_cli("bookmarks_dir") or file_cfg.bookmarks_dir is None)
             else file_cfg.bookmarks_dir
         )
+        eff_shortcuts_dir = (
+            shortcuts_dir
+            if (_from_cli("shortcuts_dir") or file_cfg.shortcuts_dir is None)
+            else file_cfg.shortcuts_dir
+        )
         eff_asr_backend = (
             asr_backend
             if (_from_cli("asr_backend") or file_cfg.asr_backend is None)
@@ -1445,10 +1491,7 @@ def serve(
         )
         eff_tts_max_concurrent = (
             tts_max_concurrent
-            if (
-                _from_cli("tts_max_concurrent")
-                or file_cfg.tts_max_concurrent is None
-            )
+            if (_from_cli("tts_max_concurrent") or file_cfg.tts_max_concurrent is None)
             else file_cfg.tts_max_concurrent
         )
         eff_tts_max_chars = (
@@ -1491,7 +1534,9 @@ def serve(
         )
         eff_vision_batch_max_mb = (
             vision_batch_max_mb
-            if (_from_cli("vision_batch_max_mb") or file_cfg.vision_batch_max_mb is None)
+            if (
+                _from_cli("vision_batch_max_mb") or file_cfg.vision_batch_max_mb is None
+            )
             else file_cfg.vision_batch_max_mb
         )
         cli_vision_models: list[str] = []
@@ -1600,13 +1645,16 @@ def serve(
             tts_max_chars=eff_tts_max_chars,
             api_key=eff_api_key,
             trusted_proxies=eff_trusted_proxies,
-            trust_remote_code=eff_trust_remote_code or selected_profile.trust_remote_code,
+            trust_remote_code=eff_trust_remote_code
+            or selected_profile.trust_remote_code,
             webui_dir=eff_webui_dir if eff_webui else None,
             webui_title=eff_webui_title,
             enable_web_fetch=eff_web_fetch,
             web_fetch_backend=eff_web_fetch_backend,
             enable_web_search=eff_web_search,
             web_search_backend=eff_web_search_backend,
+            web_search_browser_engines=eff_web_search_browser_engines,
+            web_search_region=eff_web_search_region,
             web_search_searxng_url=eff_web_search_searxng_url,
             web_search_brave_api_key=eff_web_search_brave_api_key,
             enable_pdf_extract=eff_pdf_extract,
@@ -1624,6 +1672,7 @@ def serve(
             batches_ttl_hours=eff_batches_ttl_hours,
             batches_upload_ttl_hours=eff_batches_upload_ttl_hours,
             bookmarks_dir=eff_bookmarks_dir,
+            shortcuts_dir=eff_shortcuts_dir,
             offline=eff_offline,
             show_perf=eff_perf,
             trace_file=eff_trace_file,
@@ -1647,11 +1696,17 @@ def serve(
 
     from rkllm.web_fetch import normalize_web_fetch_backend
     from rkllm.web_fetch import normalize_web_search_backend
+    from rkllm.web_fetch import normalize_web_search_browser_engines
+    from rkllm.web_fetch import normalize_web_search_region
     from rkllm.web_fetch import WebFetchError
 
     try:
         eff_cli_web_fetch_backend = normalize_web_fetch_backend(web_fetch_backend)
         eff_cli_web_search_backend = normalize_web_search_backend(web_search_backend)
+        eff_cli_web_search_browser_engines = normalize_web_search_browser_engines(
+            web_search_browser_engines
+        )
+        eff_cli_web_search_region = normalize_web_search_region(web_search_region)
     except WebFetchError as exc:
         raise typer.BadParameter(exc.message) from exc
 
@@ -1771,6 +1826,8 @@ def serve(
             web_fetch_backend=eff_cli_web_fetch_backend,
             enable_web_search=False if offline else web_search,
             web_search_backend=eff_cli_web_search_backend,
+            web_search_browser_engines=eff_cli_web_search_browser_engines,
+            web_search_region=eff_cli_web_search_region,
             web_search_searxng_url=web_search_searxng_url,
             web_search_brave_api_key=web_search_brave_api_key,
             enable_pdf_extract=pdf_extract,
@@ -1788,6 +1845,7 @@ def serve(
             batches_ttl_hours=batches_ttl_hours,
             batches_upload_ttl_hours=batches_upload_ttl_hours,
             bookmarks_dir=bookmarks_dir,
+            shortcuts_dir=shortcuts_dir,
             offline=offline,
             show_perf=perf,
             trace_file=trace_file,
@@ -1900,6 +1958,8 @@ def serve(
         web_fetch_backend=eff_cli_web_fetch_backend,
         enable_web_search=False if offline else web_search,
         web_search_backend=eff_cli_web_search_backend,
+        web_search_browser_engines=eff_cli_web_search_browser_engines,
+        web_search_region=eff_cli_web_search_region,
         web_search_searxng_url=web_search_searxng_url,
         web_search_brave_api_key=web_search_brave_api_key,
         enable_pdf_extract=pdf_extract,
@@ -1917,6 +1977,7 @@ def serve(
         batches_ttl_hours=batches_ttl_hours,
         batches_upload_ttl_hours=batches_upload_ttl_hours,
         bookmarks_dir=bookmarks_dir,
+        shortcuts_dir=shortcuts_dir,
         offline=offline,
         show_perf=perf,
         trace_file=trace_file,
@@ -3456,7 +3517,11 @@ def radio(
     if api_key and api_key.strip():
         headers["Authorization"] = f"Bearer {api_key.strip()}"
         host = (parsed_url.hostname or "").lower()
-        if parsed_url.scheme == "http" and host not in ("127.0.0.1", "localhost", "::1"):
+        if parsed_url.scheme == "http" and host not in (
+            "127.0.0.1",
+            "localhost",
+            "::1",
+        ):
             print(
                 f"[warn] Sending API credentials over unencrypted HTTP to '{parsed_url.netloc}'.",
                 file=sys.stderr,
@@ -3568,7 +3633,10 @@ def radio(
                 )
                 raise typer.Exit(code=1)
             if time.monotonic() >= deadline:
-                print(f"[error] Timed out waiting for radio job {job_id}.", file=sys.stderr)
+                print(
+                    f"[error] Timed out waiting for radio job {job_id}.",
+                    file=sys.stderr,
+                )
                 raise typer.Exit(code=1)
             time.sleep(1.5)
 

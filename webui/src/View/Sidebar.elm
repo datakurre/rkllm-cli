@@ -9,7 +9,7 @@ import Icons
 import Markdown exposing (isSafeMarkdownLinkUrl)
 import Msg exposing (Msg(..))
 import Set
-import State exposing (activeConversation, activeLang, activeTranslations, allModelCapabilities, canSwitchChat, conversationTitle, interactiveModelEntries, isAllowAllTools, isAnyConvPending, isApiKeyRequired, isBatchesEnabled, isBusy, serverCaps, sidebarBrandTitle)
+import State exposing (activeConversation, activeLang, activeTranslations, allModelCapabilities, canSwitchChat, conversationTitle, effectiveSearchServices, interactiveModelEntries, isAllowAllTools, isAnyConvPending, isApiKeyRequired, isBatchesEnabled, isBusy, serverCaps, sidebarBrandTitle)
 import Types exposing (..)
 import View.Batch exposing (viewDrawerBatches)
 
@@ -436,7 +436,7 @@ viewDrawerSettings model caps =
             activeTranslations model
 
         hasAnyTool =
-            caps.webFetch || caps.pyodide
+            caps.webFetch || caps.webSearch || caps.pyodide
     in
     div
         [ Attr.id "drawer-tabpanel-settings"
@@ -585,21 +585,101 @@ viewDrawerSettings model caps =
 
                       else
                         text ""
-                    , if caps.webFetch || caps.webSearch then
+                    , if caps.webSearch && not (List.isEmpty caps.webSearchServices) then
+                        let
+                            servicesList =
+                                effectiveSearchServices model
+
+                            totalSvcs =
+                                List.length servicesList
+
+                            anyEnabled =
+                                List.any .enabled servicesList
+
+                            hasCustomPrefs =
+                                not (List.isEmpty model.settings.webSearchServices)
+
+                            kindLabel kind =
+                                case kind of
+                                    "api" ->
+                                        t.webSearchServiceKindApi
+
+                                    "http" ->
+                                        t.webSearchServiceKindHttp
+
+                                    _ ->
+                                        t.webSearchServiceKindBrowser
+
+                            viewServiceRow idx svc =
+                                div
+                                    [ Attr.classList
+                                        [ ( "search-service-row", True )
+                                        , ( "is-disabled", not svc.enabled )
+                                        ]
+                                    ]
+                                    [ label [ Attr.class "search-service-toggle" ]
+                                        [ input
+                                            [ Attr.type_ "checkbox"
+                                            , Attr.checked svc.enabled
+                                            , Events.onClick (ToggleSearchService svc.id)
+                                            ]
+                                            []
+                                        , span [ Attr.class "search-service-name" ]
+                                            [ text
+                                                (if String.isEmpty svc.label then
+                                                    svc.id
+
+                                                 else
+                                                    svc.label
+                                                )
+                                            ]
+                                        , span [ Attr.class "search-service-badge" ] [ text (kindLabel svc.kind) ]
+                                        ]
+                                    , div [ Attr.class "search-service-actions" ]
+                                        [ button
+                                            [ Attr.type_ "button"
+                                            , Attr.class "search-service-move-btn"
+                                            , Attr.disabled (idx <= 0)
+                                            , Attr.attribute "aria-label" t.webSearchServiceMoveUp
+                                            , Attr.title t.webSearchServiceMoveUp
+                                            , Events.onClick (MoveSearchService svc.id -1)
+                                            ]
+                                            [ Icons.arrowUp 13 ]
+                                        , button
+                                            [ Attr.type_ "button"
+                                            , Attr.class "search-service-move-btn"
+                                            , Attr.disabled (idx >= totalSvcs - 1)
+                                            , Attr.attribute "aria-label" t.webSearchServiceMoveDown
+                                            , Attr.title t.webSearchServiceMoveDown
+                                            , Events.onClick (MoveSearchService svc.id 1)
+                                            ]
+                                            [ Icons.arrowDown 13 ]
+                                        ]
+                                    ]
+                        in
                         div [ Attr.class "field" ]
                             [ div [ Attr.class "field-header" ]
-                                [ label [ Attr.class "toggle-pill" ]
-                                    [ input
-                                        [ Attr.type_ "checkbox"
-                                        , Attr.checked model.settings.confirmWebFetch
-                                        , Events.onClick ToggleConfirmWebFetch
+                                [ span [ Attr.class "field-label" ] [ text t.webSearchServicesLabel ]
+                                , if hasCustomPrefs then
+                                    button
+                                        [ Attr.type_ "button"
+                                        , Attr.class "search-services-reset-btn"
+                                        , Events.onClick ResetSearchServices
                                         ]
-                                        []
-                                    , span [] [ text t.confirmWebFetch ]
-                                    ]
-                                , viewSettingHelpButton model "confirmWebFetch" t.confirmWebFetch
+                                        [ text t.webSearchServicesReset ]
+
+                                  else
+                                    text ""
+                                , viewSettingHelpButton model "webSearchServices" t.webSearchServicesLabel
                                 ]
-                            , viewSettingHelpBox model "confirmWebFetch" t.helpConfirmWebFetch
+                            , viewSettingHelpBox model "webSearchServices" t.helpWebSearchServices
+                            , div [ Attr.class "search-services-list" ]
+                                (List.indexedMap viewServiceRow servicesList)
+                            , if not anyEnabled then
+                                div [ Attr.class "search-services-note" ] [ text t.webSearchServicesAllDisabled ]
+
+                              else
+                                text ""
                             ]
 
                       else
@@ -675,40 +755,51 @@ viewDrawerSettings model caps =
                                     ]
                                     []
                                 ]
-                            , div [ Attr.class "field" ]
-                                [ div [ Attr.class "field-header" ]
-                                    [ label [ Attr.for "setting-thinking-budget" ] [ text t.thinkingBudget ]
-                                    , viewSettingHelpButton model "thinkingBudget" t.thinkingBudget
-                                    ]
-                                , input
-                                    [ Attr.id "setting-thinking-budget"
-                                    , Attr.type_ "number"
-                                    , Attr.min "32"
-                                    , Attr.max "8192"
-                                    , Attr.placeholder t.autoPlaceholder
-                                    , Attr.value model.settings.thinkingBudget
-                                    , Events.onInput UpdateThinkingBudget
-                                    ]
-                                    []
-                                , div [ Attr.class "think-budget-presets" ]
-                                    (List.map
-                                        (\( val, lbl ) ->
-                                            button
-                                                [ Attr.type_ "button"
-                                                , Attr.classList
-                                                    [ ( "think-budget-pill", True )
-                                                    , ( "active", String.trim model.settings.thinkingBudget == val )
-                                                    ]
-                                                , Events.onClick (UpdateThinkingBudget val)
-                                                ]
-                                                [ text lbl ]
-                                        )
-                                        [ ( "", t.thinkingBudgetAuto ), ( "256", "256" ), ( "512", "512" ), ( "1024", "1024" ) ]
-                                    )
-                                ]
                             ]
                         , viewSettingHelpBox model "temperature" t.helpTemperature
                         , viewSettingHelpBox model "maxTokens" t.helpMaxTokens
+                        ]
+                    , let
+                        trimmedBudget =
+                            String.trim model.settings.thinkingBudget
+
+                        presetOptions =
+                            [ ( "", t.thinkingBudgetAuto )
+                            , ( "128", "128" )
+                            , ( "256", "256" )
+                            , ( "512", "512" )
+                            , ( "1024", "1024" )
+                            , ( "2048", "2048" )
+                            , ( "4096", "4096" )
+                            ]
+
+                        budgetOptions =
+                            if not (String.isEmpty trimmedBudget) && not (List.any (\( v, _ ) -> v == trimmedBudget) presetOptions) then
+                                presetOptions ++ [ ( trimmedBudget, trimmedBudget ) ]
+
+                            else
+                                presetOptions
+                      in
+                      div [ Attr.class "field" ]
+                        [ div [ Attr.class "field-header" ]
+                            [ label [ Attr.for "setting-thinking-budget" ] [ text t.thinkingBudget ]
+                            , viewSettingHelpButton model "thinkingBudget" t.thinkingBudget
+                            ]
+                        , select
+                            [ Attr.id "setting-thinking-budget"
+                            , Attr.value trimmedBudget
+                            , Events.onInput UpdateThinkingBudget
+                            ]
+                            (List.map
+                                (\( val, lbl ) ->
+                                    option
+                                        [ Attr.value val
+                                        , Attr.selected (trimmedBudget == val)
+                                        ]
+                                        [ text lbl ]
+                                )
+                                budgetOptions
+                            )
                         , viewSettingHelpBox model "thinkingBudget" t.helpThinkingBudget
                         ]
                     , if isApiKeyRequired model then
@@ -777,7 +868,6 @@ viewBookmarksSettingsGroup model =
     div [ Attr.class "settings-group" ]
         [ div [ Attr.class "field-header" ]
             [ span [ Attr.class "settings-group-title" ] [ text t.bookmarksSectionTitle ]
-            , span [ Attr.class "muted-hint" ] [ text (t.bookmarkCountBadge (List.length model.bookmarks)) ]
             ]
         , div [ Attr.class "shortcut-modal-hint" ] [ text t.bookmarksSectionHint ]
         , div [ Attr.class "bookmarks-toolbar" ]

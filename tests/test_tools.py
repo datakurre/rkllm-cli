@@ -2627,9 +2627,32 @@ def test_playwright_interactive_elements_and_webui_tool_guards(tmp_path):
     assert "create_pdf" in main_elm
     assert "markdown_to_pdf" in main_elm
     assert "cancelled : Bool" in main_elm
-    assert 'thinkingBudget = "512"' in main_elm
+    assert 'thinkingBudget = ""' in main_elm
+    assert 'Attr.id "setting-thinking-budget"' in main_elm
+    assert "think-budget-presets" not in main_elm
+    assert "think-budget-presets" not in all_css
+    assert "ToggleConfirmWebFetch" not in main_elm
+    assert "bookmarkCountBadge" not in main_elm
+    assert "webSearchServices" in main_elm
+    assert "ToggleSearchService" in main_elm
+    assert "MoveSearchService" in main_elm
+    assert '"time_range"' in main_elm
+    assert "webSearchServices" in app_js
+    assert "keep_raw_html" in pw_src
+    assert "fetchSharedShortcutsCmd" in main_elm
+    assert "PinCatalogShortcut" in main_elm
+    assert "UnpinShortcut" in main_elm
+    assert "shortcut-catalog-search" in main_elm
+    assert "empty-hero-head" in main_elm
     sandbox_html = (repo_root / "webui" / "sandbox.html").read_text(encoding="utf-8")
     assert "markdown_to_pdf" in sandbox_html
+
+    # Mobile swipe-to-delete on chat rows uses unified touch pipeline and is never stolen by drawer swipe-to-close
+    assert 'if (ev.pointerType === "touch") return;' in app_js
+    assert "findChatSwipeWrap" in app_js
+    assert 'inputKind: "touch"' in app_js
+    assert 'target.closest(".chat-panel, .chat-list, .chat-item-swipe")' in app_js
+    assert "if (ev && ev.cancelable) ev.preventDefault();" in app_js
 
 
 def test_sandbox_markdown_to_pdf_helper(tmp_path, monkeypatch):
@@ -2898,3 +2921,321 @@ def test_readable_html_preserves_links_strips_soft_hyphens_and_focuses_query(tmp
         browser_fetcher=fake_browser_fetcher,
     )
     assert seen_allow_post == [True]
+
+
+def test_browser_web_search_parsers_failover_cooldown_and_cache():
+    from rkllm.web_fetch import clear_web_search_state
+    from rkllm.web_fetch import list_available_web_search_services
+    from rkllm.web_fetch import merge_bookmark_search_results
+    from rkllm.web_fetch import resolve_web_search_backend
+    from rkllm.web_fetch import safe_web_search
+    from rkllm.web_fetch import WebSearchItem
+    from rkllm.web_fetch import WebSearchResult
+    import base64
+
+    clear_web_search_state()
+    try:
+        assert resolve_web_search_backend("auto", browser_available=True) == "browser"
+        svcs = list_available_web_search_services(
+            backend="auto",
+            searxng_url="http://127.0.0.1:8888",
+            brave_api_key="bsa-key",
+            browser_available=True,
+            browser_engines=("bing_web", "ddg_web"),
+        )
+        assert [s["id"] for s in svcs] == [
+            "searxng",
+            "brave_api",
+            "bing_web",
+            "ddg_web",
+            "brave_web",
+            "google_web",
+            "ddg",
+        ]
+        assert next(s for s in svcs if s["id"] == "bing_web")["enabled"] is True
+        assert next(s for s in svcs if s["id"] == "google_web")["enabled"] is False
+
+        vr_b64 = (
+            base64.urlsafe_b64encode(b"https://www.vr.fi/en?utm_source=bing")
+            .decode("ascii")
+            .rstrip("=")
+        )
+        bing_html = (
+            "<html><body><div id='b_results'>"
+            "<div class='b_ans'>VR operates passenger rail services in Finland.</div>"
+            "<li class='b_ad'><h2><a href='https://www.bing.com/aclick?u=bad'>Ad</a></h2></li>"
+            f"<li class='b_algo'><h2><a href='https://www.bing.com/ck/a?!&u=a1{vr_b64}'>VR Trains</a></h2>"
+            "<div class='b_caption'><p class='b_algoSlug'>Live schedules.</p></div>"
+            "<span class='news_dt'>2 hours ago</span></li>"
+            "<li class='b_algo'><h2><a href='https://www.vr.fi/en/a'>A</a></h2></li>"
+            "<li class='b_algo'><h2><a href='https://www.vr.fi/en/b'>B</a></h2></li>"
+            "<li class='b_algo'><h2><a href='https://www.vr.fi/en/c'>C</a></h2></li>"
+            "</div></body></html>"
+        )
+        brave_html = (
+            "<html><body>"
+            "<div id='infobox'>Quick Brave Fact</div>"
+            "<div data-type='ads'><a href='https://ad.example.com'>Ad</a></div>"
+            "<div data-type='web'><a href='https://yle.fi/uutiset?fbclid=123'><span class='title'>Yle Uutiset</span></a>"
+            "<div class='snippet-description'>Finnish news.</div><time>Today</time></div>"
+            "</body></html>"
+        )
+        google_html = (
+            "<html><body><div id='search'>"
+            "<div id='tads'><a href='https://ad.example.com'><h3>Ad</h3></a></div>"
+            "<div class='g'><a href='/url?q=https://hsl.fi/en&sa=U'><h3>HSL Transit</h3></a>"
+            "<div class='VwiC3b'>Helsinki transit planner.</div><span class='LEwnzc'>1 day ago</span></div>"
+            "</div></body></html>"
+        )
+        ddg_html = (
+            "<html><body>"
+            "<div data-testid='about_module'>DDG Quick Info</div>"
+            "<article data-testid='ad'><a href='https://duckduckgo.com/y.js?ad=1'>Ad</a></article>"
+            "<article data-testid='result'><h2><a data-testid='result-title-a' href='https://tampere.fi/en'>City of Tampere</a></h2>"
+            "<div data-result='snippet'>Municipal info.</div><time>2026-12-30</time></article>"
+            "</body></html>"
+        )
+
+        # 1. Bing parser: ck/a unwrap, tracking strip, ad skip, per-host cap=2, infobox & date
+        res_bing = safe_web_search(
+            "vr trains",
+            max_results=5,
+            services=["bing_web"],
+            time_range="week",
+            region="fi-fi",
+            browser_serp_fetcher=lambda sid, url, **kw: (url, bing_html, 200),
+        )
+        assert res_bing.backend == "bing_web"
+        assert res_bing.infobox == "VR operates passenger rail services in Finland."
+        assert len(res_bing.results) == 2
+        assert res_bing.results[0].url == "https://www.vr.fi/en"
+        assert res_bing.results[0].published_date == "2 hours ago"
+        assert "Quick Summary:" in res_bing.wrapped_content
+        assert "Published: 2 hours ago" in res_bing.wrapped_content
+
+        # site: disables per-host cap
+        res_bing_site = safe_web_search(
+            "site:vr.fi trains",
+            max_results=5,
+            services=["bing_web"],
+            browser_serp_fetcher=lambda sid, url, **kw: (url, bing_html, 200),
+        )
+        assert len(res_bing_site.results) == 4
+
+        # 2. Brave, Google, DDG Web parsers & URL query args
+        seen_urls: list[tuple[str, str]] = []
+
+        def routing_fetcher(sid, url, **kw):
+            seen_urls.append((sid, url))
+            if sid == "brave_web":
+                return (url, brave_html, 200)
+            if sid == "google_web":
+                return (url, google_html, 200)
+            return (url, ddg_html, 200)
+
+        res_brave = safe_web_search(
+            "finland news",
+            services=["brave_web"],
+            time_range="day",
+            topic="news",
+            region="fi-fi",
+            browser_serp_fetcher=routing_fetcher,
+        )
+        assert res_brave.results[0].url == "https://yle.fi/uutiset"
+        assert res_brave.results[0].published_date == "Today"
+        assert res_brave.infobox == "Quick Brave Fact"
+        assert "search.brave.com/news" in seen_urls[-1][1]
+        assert "tf=pd" in seen_urls[-1][1]
+
+        res_google = safe_web_search(
+            "helsinki transit",
+            services=["google_web"],
+            time_range="month",
+            region="fi-fi",
+            browser_serp_fetcher=routing_fetcher,
+        )
+        assert res_google.results[0].url == "https://hsl.fi/en"
+        assert res_google.results[0].published_date == "1 day ago"
+        assert "udm=14" in seen_urls[-1][1]
+        assert "tbs=qdr%3Am" in seen_urls[-1][1]
+
+        res_ddg = safe_web_search(
+            "tampere",
+            services=["ddg_web"],
+            time_range="year",
+            topic="news",
+            region="fi-fi",
+            browser_serp_fetcher=routing_fetcher,
+        )
+        assert res_ddg.results[0].url == "https://tampere.fi/en"
+        assert res_ddg.infobox == "DDG Quick Info"
+        assert "df=y" in seen_urls[-1][1]
+        assert "kl=fi-fi" in seen_urls[-1][1]
+
+        # 3. Challenge triggers cooldown + immediate failover
+        attempts: list[str] = []
+
+        def failover_fetcher(sid, url, **kw):
+            attempts.append(sid)
+            if sid == "google_web":
+                return (
+                    "https://www.google.com/sorry/index",
+                    "<html>Before you continue to Google</html>",
+                    200,
+                )
+            return (url, bing_html, 200)
+
+        res_fail = safe_web_search(
+            "tampere weather",
+            backend="browser",
+            browser_engines=("google_web", "bing_web"),
+            browser_serp_fetcher=failover_fetcher,
+        )
+        assert res_fail.backend == "bing_web"
+        assert attempts == ["google_web", "bing_web"]
+
+        # Subsequent call skips cooled-down google_web
+        attempts.clear()
+        res_fail2 = safe_web_search(
+            "oulu weather",
+            backend="browser",
+            browser_engines=("google_web", "bing_web"),
+            browser_serp_fetcher=failover_fetcher,
+        )
+        assert res_fail2.backend == "bing_web"
+        assert attempts == ["bing_web"]
+
+        # 4. Short-TTL cache returns cached result without calling fetcher again
+        attempts.clear()
+        res_cached1 = safe_web_search(
+            "cached query",
+            services=["bing_web"],
+            browser_serp_fetcher=failover_fetcher,
+            use_cache=True,
+        )
+        res_cached2 = safe_web_search(
+            "cached query",
+            services=["bing_web"],
+            browser_serp_fetcher=failover_fetcher,
+            use_cache=True,
+        )
+        assert len(attempts) == 1
+        assert res_cached1.results[0].url == res_cached2.results[0].url
+
+        # 5. Disabled all live services -> empty backend="none"
+        res_none = safe_web_search("anything", services=[])
+        assert res_none.backend == "none"
+        assert res_none.results == []
+
+        # 6. Bookmark host boosting + infobox preservation in merge_bookmark_search_results
+        merged = merge_bookmark_search_results(
+            "vr",
+            bookmark_items=[
+                WebSearchItem(
+                    title="VR Timetables",
+                    url="https://www.vr.fi/en",
+                    source="bookmark",
+                )
+            ],
+            live_result=WebSearchResult(
+                query="vr",
+                backend="bing_web",
+                infobox="Finnish railways",
+                results=[
+                    WebSearchItem(title="Other", url="https://other.example/a"),
+                    WebSearchItem(title="VR Prices", url="https://vr.fi/prices"),
+                ],
+            ),
+            max_results=5,
+        )
+        assert merged.infobox == "Finnish railways"
+        assert [r.url for r in merged.results] == [
+            "https://www.vr.fi/en",
+            "https://vr.fi/prices",
+            "https://other.example/a",
+        ]
+    finally:
+        clear_web_search_state()
+
+
+def test_server_web_search_services_ordering_and_params(tmp_path):
+    from rkllm.web_fetch import WebSearchItem
+    from rkllm.web_fetch import WebSearchResult
+
+    mfile = tmp_path / "m.rkllm"
+    mfile.write_bytes(b"rkllm")
+
+    captured_calls: list[dict] = []
+
+    def stub_searcher(query: str, **kwargs):
+        captured_calls.append({"query": query, **kwargs})
+        return WebSearchResult(
+            query=query,
+            backend="bing_web",
+            results=[
+                WebSearchItem(
+                    title="Tampere News",
+                    url="https://tampere.fi/news",
+                    published_date="Today",
+                )
+            ],
+            infobox="Tampere city portal",
+        )
+
+    lib = MockStreamingRKLLMLib()
+    cfg = ServerConfig(
+        model_path=str(mfile),
+        model_name="m",
+        api_key="tok",
+        enable_web_search=True,
+        web_search_backend="auto",
+        web_search_region="fi-fi",
+        web_search_browser_engines=("bing_web", "ddg_web"),
+    )
+    engine = RKLLMServerEngine(cfg, rkllm_lib=lib)
+    app = create_app(engine, web_searcher=stub_searcher)
+    hdr = {"Authorization": "Bearer tok"}
+
+    async def scenario(_unused):
+        s_h, _, b_h = await asgi_request(app, "GET", "/health", headers=hdr)
+        assert s_h == 200
+        h = json.loads(b_h)
+        assert h["web_search_region"] == "fi-fi"
+        assert isinstance(h["web_search_services"], list)
+        assert any(s["id"] == "ddg" for s in h["web_search_services"])
+
+        s_ok, _, b_ok = await asgi_request(
+            app,
+            "POST",
+            "/v1/tools/search",
+            headers=hdr,
+            json_body={
+                "query": "Tampere news",
+                "time_range": "week",
+                "topic": "news",
+                "services": ["bing_web", "ddg"],
+            },
+        )
+        assert s_ok == 200
+        data = json.loads(b_ok)
+        assert data["infobox"] == "Tampere city portal"
+
+        # Empty services skips live web_searcher cleanly
+        s_empty, _, b_empty = await asgi_request(
+            app,
+            "POST",
+            "/v1/tools/search",
+            headers=hdr,
+            json_body={"query": "Tampere", "services": []},
+        )
+        assert s_empty == 200
+        empty_data = json.loads(b_empty)
+        assert empty_data["backend"] == "none"
+        assert empty_data["count"] == 0
+
+    run_with_engine(engine, scenario)
+    assert len(captured_calls) == 1
+    assert captured_calls[0]["time_range"] == "week"
+    assert captured_calls[0]["topic"] == "news"
+    assert captured_calls[0]["region"] == "fi-fi"
+    assert captured_calls[0]["services"] == ["bing_web", "ddg"]

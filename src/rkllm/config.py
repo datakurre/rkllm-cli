@@ -6,6 +6,9 @@ from rkllm.chat import resolve_chat_template
 from rkllm.vision import RKNNVisionModelSpec
 from rkllm.web_fetch import ALLOWED_WEB_FETCH_BACKENDS
 from rkllm.web_fetch import ALLOWED_WEB_SEARCH_BACKENDS
+from rkllm.web_fetch import normalize_web_search_browser_engines
+from rkllm.web_fetch import normalize_web_search_region
+from rkllm.web_fetch import WebFetchError
 from typing import Any
 import json
 import os
@@ -214,6 +217,8 @@ class ServeFileConfig:
     web_fetch_backend: str | None = None
     web_search: bool | None = None
     web_search_backend: str | None = None
+    web_search_browser_engines: tuple[str, ...] | None = None
+    web_search_region: str | None = None
     web_search_searxng_url: str | None = None
     web_search_brave_api_key: str | None = None
     pdf_extract: bool | None = None
@@ -235,6 +240,7 @@ class ServeFileConfig:
     batches_ttl_hours: float | None = None
     batches_upload_ttl_hours: float | None = None
     bookmarks_dir: str | None = None
+    shortcuts_dir: str | None = None
     asr_backend: str | None = None
     asr_model_dir: str | None = None
     asr_vad_model: str | None = None
@@ -626,7 +632,13 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
     )
 
     raw_shared_vision = None
-    for key in ("models", "vision_models", "model", "vision_model", "vision_model_path"):
+    for key in (
+        "models",
+        "vision_models",
+        "model",
+        "vision_model",
+        "vision_model_path",
+    ):
         if key in vision_sec and vision_sec[key] is not None:
             raw_shared_vision = vision_sec[key]
             break
@@ -737,6 +749,27 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
         if raw_brave_key is not None and str(raw_brave_key).strip()
         else None
     )
+    raw_browser_engines = server_sec.get("web_search_browser_engines")
+    eff_browser_engines: tuple[str, ...] | None = None
+    if raw_browser_engines is not None:
+        if isinstance(raw_browser_engines, str) and not raw_browser_engines.strip():
+            eff_browser_engines = None
+        elif isinstance(raw_browser_engines, list) and not raw_browser_engines:
+            eff_browser_engines = None
+        else:
+            try:
+                eff_browser_engines = normalize_web_search_browser_engines(
+                    raw_browser_engines
+                )
+            except WebFetchError as exc:
+                raise ConfigError(exc.message) from exc
+    raw_search_region = server_sec.get("web_search_region")
+    eff_search_region: str | None = None
+    if raw_search_region is not None and str(raw_search_region).strip():
+        try:
+            eff_search_region = normalize_web_search_region(str(raw_search_region))
+        except WebFetchError as exc:
+            raise ConfigError(exc.message) from exc
 
     raw_trusted_proxies = server_sec.get("trusted_proxies")
     eff_trusted_proxies: list[str] = []
@@ -790,24 +823,32 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
     raw_tts_models = server_sec.get("tts_models")
     if raw_tts_models is not None:
         if not isinstance(raw_tts_models, dict):
-            raise ConfigError("server.tts_models must be a mapping of language -> URI/path.")
+            raise ConfigError(
+                "server.tts_models must be a mapping of language -> URI/path."
+            )
         for k, v in raw_tts_models.items():
             lang_key = str(k).strip().lower()
             resolved_src = _resolve_model_or_hf(v)
             if not lang_key or not resolved_src:
-                raise ConfigError("server.tts_models entries must have non-empty language and model source.")
+                raise ConfigError(
+                    "server.tts_models entries must have non-empty language and model source."
+                )
             eff_tts_models[lang_key] = resolved_src
 
     eff_tts_voices: dict[str, str] = {}
     raw_tts_voices = server_sec.get("tts_voices")
     if raw_tts_voices is not None:
         if not isinstance(raw_tts_voices, dict):
-            raise ConfigError("server.tts_voices must be a mapping of voice_name -> path.")
+            raise ConfigError(
+                "server.tts_voices must be a mapping of voice_name -> path."
+            )
         for k, v in raw_tts_voices.items():
             v_key = str(k).strip()
             resolved_voice = _resolve_path_value(v, base_dir)
             if not v_key or not resolved_voice:
-                raise ConfigError("server.tts_voices entries must have non-empty voice name and path.")
+                raise ConfigError(
+                    "server.tts_voices entries must have non-empty voice name and path."
+                )
             eff_tts_voices[v_key] = resolved_voice
 
     eff_tts_max_concurrent: int | None = None
@@ -845,6 +886,8 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
             bool(server_sec["web_search"]) if "web_search" in server_sec else None
         ),
         web_search_backend=eff_web_search_backend,
+        web_search_browser_engines=eff_browser_engines,
+        web_search_region=eff_search_region,
         web_search_searxng_url=eff_searxng_url,
         web_search_brave_api_key=eff_brave_key,
         pdf_extract=(
@@ -926,6 +969,7 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
             else None
         ),
         bookmarks_dir=_resolve_path_value(server_sec.get("bookmarks_dir"), base_dir),
+        shortcuts_dir=_resolve_path_value(server_sec.get("shortcuts_dir"), base_dir),
         asr_backend=(
             str(server_sec["asr_backend"]).strip().lower()
             if server_sec.get("asr_backend") is not None

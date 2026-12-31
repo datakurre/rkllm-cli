@@ -105,6 +105,7 @@ from rkllm.radio import RadioConfig
 from rkllm.radio import RadioError
 from rkllm.radio import stitch_clean_program
 from rkllm.RKLLM import RKLLM
+from rkllm.shortcuts import ShortcutStore
 from rkllm.tts import DEFAULT_TTS_MAX_CHARS
 from rkllm.tts import DEFAULT_TTS_MAX_CONCURRENT
 from rkllm.tts import DEFAULT_TTS_SAMPLE_RATE
@@ -126,10 +127,16 @@ from rkllm.vision import VisionError
 from rkllm.web_fetch import configure_warm_web_browser
 from rkllm.web_fetch import DEFAULT_MAX_CHARS
 from rkllm.web_fetch import DEFAULT_SEARCH_MAX_RESULTS
+from rkllm.web_fetch import DEFAULT_WEB_SEARCH_BROWSER_ENGINES
 from rkllm.web_fetch import find_playwright_fetch_binary
+from rkllm.web_fetch import list_available_web_search_services
 from rkllm.web_fetch import merge_bookmark_search_results
 from rkllm.web_fetch import normalize_web_fetch_actions
 from rkllm.web_fetch import normalize_web_fetch_backend
+from rkllm.web_fetch import normalize_web_search_region
+from rkllm.web_fetch import normalize_web_search_services
+from rkllm.web_fetch import normalize_web_search_time_range
+from rkllm.web_fetch import normalize_web_search_topic
 from rkllm.web_fetch import resolve_web_search_backend
 from rkllm.web_fetch import safe_web_fetch
 from rkllm.web_fetch import safe_web_search
@@ -248,6 +255,8 @@ class ServerConfig:
     web_fetch_backend: str = "auto"
     enable_web_search: bool = True
     web_search_backend: str = "auto"
+    web_search_browser_engines: tuple[str, ...] = DEFAULT_WEB_SEARCH_BROWSER_ENGINES
+    web_search_region: str | None = None
     web_search_searxng_url: str | None = None
     web_search_brave_api_key: str | None = None
     enable_pdf_extract: bool = True
@@ -268,6 +277,8 @@ class ServerConfig:
     batches_upload_ttl_hours: float = DEFAULT_BATCHES_UPLOAD_TTL_HOURS
     bookmarks_dir: str | None = None
     persist_bookmarks: bool = True
+    shortcuts_dir: str | None = None
+    persist_shortcuts: bool = True
     offline: bool = False
     show_perf: bool = False
     trace_file: str | None = None
@@ -373,6 +384,7 @@ class ChatCompletionRequest(BaseModel):
     max_tool_rounds: int = 5
     tool_max_chars: int = 12000
     prompt_language: str = ""
+    web_search_services: list[str] | None = None
     attachments: list[dict[str, Any]] | None = None
     client_failover_grace_s: float = 5.0
 
@@ -446,6 +458,64 @@ class WebSearchRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=400)
     max_results: int = Field(default=DEFAULT_SEARCH_MAX_RESULTS, ge=1, le=10)
     language: str | None = None
+    time_range: str | None = None
+    topic: str | None = None
+    region: str | None = None
+    services: list[str] | None = None
+
+
+class ShortcutCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    title: str = Field(..., min_length=1, max_length=200)
+    prompt: str = Field(..., min_length=1, max_length=8000)
+    requirement: str = Field(default="none", max_length=32)
+    capability: str | None = Field(default=None, max_length=32)
+    tags: list[str] | str = Field(default_factory=list)
+
+    @field_validator("tags")
+    @classmethod
+    def _validate_tags(cls, v: list[str] | str) -> list[str] | str:
+        if isinstance(v, str):
+            if len(v) > 2000:
+                raise ValueError("tags string exceeds 2000 characters.")
+            return v
+        if isinstance(v, list):
+            if len(v) > 50:
+                raise ValueError("tags list exceeds 50 items.")
+            for item in v:
+                if len(str(item)) > 128:
+                    raise ValueError("tag item exceeds 128 characters.")
+            return v
+        return v
+
+
+class ShortcutUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    prompt: str | None = Field(default=None, min_length=1, max_length=8000)
+    requirement: str | None = Field(default=None, max_length=32)
+    capability: str | None = Field(default=None, max_length=32)
+    tags: list[str] | str | None = None
+
+    @field_validator("tags")
+    @classmethod
+    def _validate_tags(cls, v: list[str] | str | None) -> list[str] | str | None:
+        if v is None:
+            return None
+        if isinstance(v, str):
+            if len(v) > 2000:
+                raise ValueError("tags string exceeds 2000 characters.")
+            return v
+        if isinstance(v, list):
+            if len(v) > 50:
+                raise ValueError("tags list exceeds 50 items.")
+            for item in v:
+                if len(str(item)) > 128:
+                    raise ValueError("tag item exceeds 128 characters.")
+            return v
+        return v
 
 
 class BookmarkCreateRequest(BaseModel):
@@ -796,6 +866,7 @@ class RKLLMServerEngine:
         job_manager: ChatJobManager | None = None,
         batch_manager: BatchQueueManager | None = None,
         bookmark_store: BookmarkStore | None = None,
+        shortcut_store: ShortcutStore | None = None,
         chromium_sandbox: ChromiumSandboxManager | None = None,
     ):
         self.config = config
@@ -896,6 +967,10 @@ class RKLLMServerEngine:
         self.bookmark_store: BookmarkStore = bookmark_store or BookmarkStore(
             bookmarks_dir=config.bookmarks_dir,
             persist_to_disk=config.persist_bookmarks,
+        )
+        self.shortcut_store: ShortcutStore = shortcut_store or ShortcutStore(
+            shortcuts_dir=config.shortcuts_dir,
+            persist_to_disk=config.persist_shortcuts,
         )
         self.chromium_sandbox: ChromiumSandboxManager = (
             chromium_sandbox
@@ -1850,6 +1925,7 @@ class RKLLMServerEngine:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self.bookmark_store.close()
+        self.shortcut_store.close()
 
     async def _run_batch_chat_turn(
         self,
@@ -4630,6 +4706,8 @@ def create_app(
         if (
             path == "/v1/bookmarks"
             or path.startswith("/v1/bookmarks/")
+            or path == "/v1/shortcuts"
+            or path.startswith("/v1/shortcuts/")
             or path.startswith("/v1/audio/radio")
             or path
             in (
@@ -4975,9 +5053,28 @@ def create_app(
                 engine.config.web_search_backend,
                 searxng_url=engine.config.web_search_searxng_url,
                 brave_api_key=engine.config.web_search_brave_api_key,
+                browser_available=bool(
+                    engine.config.enable_web_fetch
+                    and engine.config.web_fetch_backend != "http"
+                    and find_playwright_fetch_binary() is not None
+                ),
             ),
+            "web_search_services": list_available_web_search_services(
+                backend=engine.config.web_search_backend,
+                searxng_url=engine.config.web_search_searxng_url,
+                brave_api_key=engine.config.web_search_brave_api_key,
+                browser_available=bool(
+                    engine.config.enable_web_fetch
+                    and engine.config.web_fetch_backend != "http"
+                    and find_playwright_fetch_binary() is not None
+                ),
+                browser_engines=engine.config.web_search_browser_engines,
+            ),
+            "web_search_region": engine.config.web_search_region or "",
             "bookmarks": True,
             "bookmarks_count": engine.bookmark_store.count(),
+            "shortcuts": True,
+            "shortcuts_count": engine.shortcut_store.count(),
             "pdf_extract": engine.config.enable_pdf_extract,
             "pyodide": resolved_pyodide_cache is not None,
             "pyodide_cache_mode": (
@@ -6254,8 +6351,19 @@ def create_app(
         *,
         max_results: int = DEFAULT_SEARCH_MAX_RESULTS,
         language: str | None = None,
+        time_range: str | None = None,
+        topic: str | None = None,
+        region: str | None = None,
+        services: list[str] | None = None,
     ) -> dict[str, Any]:
         clamped_max = max(1, min(10, int(max_results)))
+        norm_time_range = normalize_web_search_time_range(time_range)
+        norm_topic = normalize_web_search_topic(topic)
+        eff_region = normalize_web_search_region(
+            region if (region and region.strip()) else engine.config.web_search_region
+        )
+        norm_services = normalize_web_search_services(services)
+
         bm_matches = engine.bookmark_store.search(query, limit=min(clamped_max, 5))
         bookmark_items: list[WebSearchItem] = []
         if bm_matches:
@@ -6275,10 +6383,31 @@ def create_app(
                     )
                 )
 
+        if norm_services is not None and len(norm_services) == 0:
+            if bookmark_items:
+                return merge_bookmark_search_results(
+                    query,
+                    bookmark_items=bookmark_items,
+                    live_result=None,
+                    max_results=clamped_max,
+                ).to_dict()
+            return WebSearchResult(query=query, backend="none", results=[]).to_dict()
+
+        browser_available = bool(
+            engine.config.enable_web_fetch
+            and engine.config.web_fetch_backend != "http"
+            and find_playwright_fetch_binary() is not None
+        )
         search_kwargs: dict[str, Any] = {
             "max_results": clamped_max,
             "backend": engine.config.web_search_backend,
             "language": language,
+            "time_range": norm_time_range,
+            "topic": norm_topic,
+            "region": eff_region,
+            "services": norm_services,
+            "browser_engines": engine.config.web_search_browser_engines,
+            "browser_available": browser_available,
             "searxng_url": engine.config.web_search_searxng_url,
             "brave_api_key": engine.config.web_search_brave_api_key,
         }
@@ -6324,10 +6453,12 @@ def create_app(
                         url=str(it.get("url") or ""),
                         snippet=str(it.get("snippet") or ""),
                         source=str(it.get("source") or ""),
+                        published_date=str(it.get("published_date") or ""),
                     )
                     for it in raw_items
                     if isinstance(it, dict)
                 ],
+                infobox=str(raw_dict.get("infobox") or ""),
             )
         return merge_bookmark_search_results(
             query,
@@ -6412,6 +6543,91 @@ def create_app(
             return _openai_error(404, f"Bookmark '{bookmark_id}' not found.")
         return {"deleted": True, "id": bookmark_id}
 
+    @app.get(
+        "/v1/shortcuts",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def list_or_search_shortcuts(
+        q: str = Query(default="", max_length=400),
+        limit: int = Query(default=200, ge=1, le=2000),
+    ):
+        clean_q = (q or "").strip()
+        if clean_q:
+            matches = await asyncio.to_thread(
+                engine.shortcut_store.search, clean_q, limit=limit
+            )
+            return {
+                "shortcuts": [m.to_dict() for m in matches],
+                "total": engine.shortcut_store.count(),
+                "query": clean_q,
+            }
+        items = engine.shortcut_store.list_all(limit=limit)
+        return {
+            "shortcuts": [sc.to_dict() for sc in items],
+            "total": engine.shortcut_store.count(),
+        }
+
+    @app.post(
+        "/v1/shortcuts",
+        dependencies=[Depends(verify_harness_auth)],
+    )
+    async def create_shortcut(body: ShortcutCreateRequest):
+        try:
+            sc = engine.shortcut_store.create(
+                title=body.title,
+                prompt=body.prompt,
+                requirement=body.requirement,
+                capability=body.capability,
+                tags=body.tags,
+            )
+        except ValueError as exc:
+            return _openai_error(400, str(exc))
+        except OverflowError as exc:
+            return _openai_error(409, str(exc))
+        return JSONResponse(status_code=201, content={"shortcut": sc.to_dict()})
+
+    @app.put(
+        "/v1/shortcuts/{shortcut_id}",
+        dependencies=[Depends(verify_harness_auth)],
+    )
+    async def update_shortcut(shortcut_id: str, body: ShortcutUpdateRequest):
+        fields_set = body.model_fields_set
+        try:
+            kwargs: dict[str, Any] = {
+                "title": body.title,
+                "prompt": body.prompt,
+                "requirement": body.requirement,
+                "tags": body.tags,
+            }
+            if "capability" in fields_set:
+                kwargs["capability"] = body.capability
+            sc = engine.shortcut_store.update(shortcut_id, **kwargs)
+        except ValueError as exc:
+            return _openai_error(400, str(exc))
+        if sc is None:
+            return _openai_error(404, f"Shortcut '{shortcut_id}' not found.")
+        return {"shortcut": sc.to_dict()}
+
+    @app.delete(
+        "/v1/shortcuts/{shortcut_id}",
+        dependencies=[Depends(verify_harness_auth)],
+    )
+    async def delete_shortcut(shortcut_id: str):
+        deleted = engine.shortcut_store.delete(shortcut_id)
+        if not deleted:
+            return _openai_error(404, f"Shortcut '{shortcut_id}' not found.")
+        return {"deleted": True, "id": shortcut_id}
+
+    @app.post(
+        "/v1/shortcuts/{shortcut_id}/use",
+        dependencies=[Depends(verify_harness_auth)],
+    )
+    async def record_shortcut_use(shortcut_id: str):
+        sc = engine.shortcut_store.record_use(shortcut_id)
+        if sc is None:
+            return _openai_error(404, f"Shortcut '{shortcut_id}' not found.")
+        return {"shortcut": sc.to_dict()}
+
     @app.post(
         "/v1/tools/search",
         dependencies=[Depends(verify_harness_auth)],
@@ -6424,6 +6640,10 @@ def create_app(
                 req.query,
                 max_results=req.max_results,
                 language=req.language,
+                time_range=req.time_range,
+                topic=req.topic,
+                region=req.region,
+                services=req.services,
             )
         except WebFetchError as exc:
             return _openai_error(exc.status_code, exc.message)
@@ -6829,7 +7049,12 @@ def create_app(
             )
             return f"web_browse:{u}::{act_str}"
         if norm == "web_search":
-            return f"web_search:{str(args.get('query') or '').strip().lower()}"
+            q = str(args.get("query") or "").strip().lower()
+            tr = str(args.get("time_range") or "").strip().lower()
+            tp = str(args.get("topic") or "").strip().lower()
+            if tr or tp:
+                return f"web_search:{q}:{tr}:{tp}"
+            return f"web_search:{q}"
         if norm == "run_python":
             code = str(args.get("code") or "")
             pkgs = json.dumps(args.get("packages") or [], sort_keys=True)
@@ -6840,7 +7065,11 @@ def create_app(
             sec = str(
                 args.get("section")
                 if args.get("section") is not None
-                else (args.get("page") if args.get("page") is not None else args.get("sheet") or "")
+                else (
+                    args.get("page")
+                    if args.get("page") is not None
+                    else args.get("sheet") or ""
+                )
             ).strip()
             sl = str(args.get("start_line") or 1)
             ml = str(args.get("max_lines") or 160)
@@ -6981,11 +7210,18 @@ def create_app(
             req_lang = str(args.get("language") or "").strip()
             if not req_lang and req.prompt_language.strip() not in ("", "auto"):
                 req_lang = req.prompt_language.strip()
+            req_time_range = str(args.get("time_range") or "").strip() or None
+            req_topic = str(args.get("topic") or "").strip() or None
+            req_region = str(args.get("region") or "").strip() or None
             try:
                 data = await _run_web_search_with_bookmarks(
                     query,
                     max_results=max_results,
                     language=req_lang or None,
+                    time_range=req_time_range,
+                    topic=req_topic,
+                    region=req_region,
+                    services=req.web_search_services,
                 )
                 return (
                     True,
@@ -7081,9 +7317,7 @@ def create_app(
                         if ps and ps not in pkgs:
                             pkgs.append(ps)
             text_files, binary_files = (
-                engine.job_manager.load_job_attachments(job_id)
-                if job_id
-                else ({}, {})
+                engine.job_manager.load_job_attachments(job_id) if job_id else ({}, {})
             )
             try:
                 res = await asyncio.to_thread(
@@ -7120,12 +7354,12 @@ def create_app(
 
         if name in ("read_document", "search_document"):
             text_files, binary_files = (
-                engine.job_manager.load_job_attachments(job_id)
-                if job_id
-                else ({}, {})
+                engine.job_manager.load_job_attachments(job_id) if job_id else ({}, {})
             )
             sb = engine.chromium_sandbox if engine.server_pyodide_available else None
-            rendered = "chromium-sandbox" if (sb is not None and binary_files) else "native"
+            rendered = (
+                "chromium-sandbox" if (sb is not None and binary_files) else "native"
+            )
             try:
                 fn_exec = (
                     execute_read_document
@@ -7190,10 +7424,9 @@ def create_app(
                     content,
                     title=title,
                 )
-                data_url = (
-                    "data:application/pdf;base64,"
-                    + base64.b64encode(pdf_bytes).decode("ascii")
-                )
+                data_url = "data:application/pdf;base64," + base64.b64encode(
+                    pdf_bytes
+                ).decode("ascii")
                 return (
                     True,
                     f"Rendered PDF: {safe_fname} ({len(pdf_bytes)} bytes, engine=chromium-sandbox)",
@@ -7853,9 +8086,7 @@ def create_app(
         if created_new:
             if req.attachments:
                 try:
-                    engine.job_manager.save_job_attachments(
-                        job.job_id, req.attachments
-                    )
+                    engine.job_manager.save_job_attachments(job.job_id, req.attachments)
                 except ValueError as exc:
                     engine.job_manager.finish_failed(
                         job,
@@ -7959,7 +8190,10 @@ def create_app(
                 try:
                     grace = max(
                         0.0,
-                        min(float(payload_snap.get("client_failover_grace_s", 5.0)), 30.0),
+                        min(
+                            float(payload_snap.get("client_failover_grace_s", 5.0)),
+                            30.0,
+                        ),
                     )
                 except (TypeError, ValueError):
                     grace = 5.0
@@ -8020,7 +8254,9 @@ def create_app(
                         "ok": ok,
                         "output": output,
                         "rendered_with": rendered_with,
-                        "elapsed_ms": max(0, int(round((time.monotonic() - t0) * 1000.0))),
+                        "elapsed_ms": max(
+                            0, int(round((time.monotonic() - t0) * 1000.0))
+                        ),
                     }
                     if tc_images:
                         res_entry["images"] = tc_images

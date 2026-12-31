@@ -10,7 +10,7 @@ import Json.Encode as Encode
 import Msg exposing (Msg(..))
 import Ports exposing (abortStream, abortTool, cancelJob, removeBinaryFile, resetPythonSandbox, scrollBottom, smoothScrollBottom, stagedFileAction, startStream, submitAsyncJob)
 import Shortcuts exposing (armedShortcutBlockedReason, isShortcutSatisfied, renderShortcutPrompt)
-import State exposing (activeConversation, activePendingJob, activeTranslations, allModelCapabilities, appendToLastAssistant, canSwitchChat, conversationById, conversationTitle, countTurnsAfterLastUser, defaultPhotoPromptFor, detectBareUrls, effectiveApiKey, emptyAssistantMessage, hasPendingToolCalls, hydrateBatchMessageForPrompt, isAllowAllTools, isBatchModeActive, isBusy, isEmptyAbortedAssistant, lastAssistantId, lastAssistantToolCalls, lastAssistantToolCallsFor, localizePortError, moveQueuedPromptToFront, newConversation, preferredVisionModel, resolveJobMessageId, serverCaps, setConvPendingJob, touchConvUpdatedAt, truncateTitle, updateActiveQueuedPrompts, updateConvMessage, updateConvPendingJob)
+import State exposing (activeConversation, activePendingJob, activeTranslations, allModelCapabilities, appendToLastAssistant, canSwitchChat, conversationById, conversationTitle, countTurnsAfterLastUser, defaultPhotoPromptFor, detectBareUrls, effectiveApiKey, emptyAssistantMessage, enabledSearchServiceIds, hasPendingToolCalls, hydrateBatchMessageForPrompt, isAllowAllTools, isBatchModeActive, isBusy, isEmptyAbortedAssistant, lastAssistantId, lastAssistantToolCalls, lastAssistantToolCallsFor, localizePortError, moveQueuedPromptToFront, newConversation, preferredVisionModel, resolveJobMessageId, serverCaps, setConvPendingJob, touchConvUpdatedAt, truncateTitle, updateActiveQueuedPrompts, updateConvMessage, updateConvPendingJob)
 import Tools exposing (buildEnabledToolNames, buildEnabledTools, dispatchToolCall, extractActionsSummary, extractQueryArg, extractUrlArg, hasDuplicateToolCallInTurn, isSafeDataFileUrl, isSafeDataImageUrl, isSafePngDataUrl, maxToolOutputChars, promptContainsExactUrl, sanitizeDownloadFilename, toolCallSignature)
 import Types exposing (..)
 import Update.Batch exposing (attachActiveConversationBatchesCmd, submitStagedBatch, submitUrlDigestBatch)
@@ -387,6 +387,7 @@ launchAssistantStream forceScroll placeholderId model =
                 , maxOutputChars = maxToolOutputChars model
                 , currentDateLabel = model.currentDateLabel
                 , forceSynthesis = forceSynthesis
+                , webSearchServices = enabledSearchServiceIds model
                 }
     in
     if useAsyncJobs then
@@ -2386,29 +2387,15 @@ handleChatMsg msg model =
 
         ToggleAllowAllTools ->
             let
-                enableAll =
+                allowAll =
                     not (isAllowAllTools model)
 
                 ( updated, saveCmd ) =
                     updateSettings
-                        (\s ->
-                            if enableAll then
-                                { s
-                                    | enableWebFetch = True
-                                    , enablePySandbox = True
-                                    , confirmWebFetch = False
-                                }
-
-                            else
-                                { s
-                                    | enableWebFetch = False
-                                    , enablePySandbox = False
-                                    , confirmWebFetch = True
-                                }
-                        )
+                        (\s -> { s | confirmWebFetch = not allowAll })
                         model
             in
-            if enableAll then
+            if allowAll then
                 case updated.pendingApproval of
                     Just pending ->
                         let

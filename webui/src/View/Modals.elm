@@ -240,6 +240,7 @@ viewShortcutModal model =
 
                 canSave =
                     not modal.compressing
+                        && not modal.saving
                         && not (String.isEmpty (String.trim modal.title))
                         && not (String.isEmpty (String.trim modal.prompt))
 
@@ -281,6 +282,15 @@ viewShortcutModal model =
                       else
                         text ""
                     , case modal.compressError of
+                        Just err ->
+                            div [ Attr.class "shortcut-compress-error" ]
+                                [ Icons.alertCircle 14
+                                , span [] [ text err ]
+                                ]
+
+                        Nothing ->
+                            text ""
+                    , case modal.error of
                         Just err ->
                             div [ Attr.class "shortcut-compress-error" ]
                                 [ Icons.alertCircle 14
@@ -336,6 +346,37 @@ viewShortcutModal model =
                                 , reqBtn RequireImage t.shortcutReqImage
                                 ]
                             ]
+                        , if modal.mode == ShortcutCreateMode || modal.mode == ShortcutCompressMode || modal.editingShared then
+                            div [ Attr.class "field" ]
+                                [ label [ Attr.for "shortcut-tags-input" ] [ text t.shortcutTagsField ]
+                                , input
+                                    [ Attr.id "shortcut-tags-input"
+                                    , Attr.type_ "text"
+                                    , Attr.placeholder t.shortcutTagsPlaceholder
+                                    , Attr.value modal.tagsText
+                                    , Attr.disabled (modal.compressing || modal.saving)
+                                    , Events.onInput UpdateShortcutModalTags
+                                    ]
+                                    []
+                                ]
+
+                          else
+                            text ""
+                        , if modal.mode == ShortcutCreateMode || modal.mode == ShortcutCompressMode || modal.editingShared then
+                            label [ Attr.class "shortcut-bookmark-toggle" ]
+                                [ input
+                                    [ Attr.type_ "checkbox"
+                                    , Attr.checked modal.pinToSpringboard
+                                    , Attr.disabled (modal.compressing || modal.saving)
+                                    , Events.onClick ToggleShortcutModalPin
+                                    ]
+                                    []
+                                , Icons.pin 13
+                                , span [] [ text t.shortcutPinOnSaveLabel ]
+                                ]
+
+                          else
+                            text ""
                         , div [ Attr.class "shortcut-bookmark-box" ]
                             [ label [ Attr.class "shortcut-bookmark-toggle" ]
                                 [ input

@@ -1,13 +1,13 @@
 module Update.Shortcuts exposing (handleShortcutMsg)
 
-import Api exposing (deleteBookmarkCmd, fetchBookmarksCmd, fetchHealth, persist, postBookmarkCmd, putBookmarkCmd, showToast)
+import Api exposing (deleteBookmarkCmd, deleteShortcutCmd, fetchBookmarksCmd, fetchHealth, fetchSharedShortcutsCmd, persist, postBookmarkCmd, postShortcutCmd, postShortcutUseCmd, putBookmarkCmd, putShortcutCmd, showToast)
 import Dict
 import I18n
 import Json.Decode as Decode
 import Json.Encode as Encode
 import Msg exposing (Msg(..))
 import Ports exposing (abortCompressShortcut, abortExtractBookmark, audioAction, compressShortcut, extractBookmark, pickFiles, pickPhotos, stagedFileAction)
-import Shortcuts exposing (bookmarkExtractResultDecoder, canBookmarkConversation, canCompressConversation, dedupeStrings, encodeBookmarkExtractRequest, encodeShortcutCompressRequest, extractConversationServiceUrls, extractUrlsFromText, inferConversationShortcutRequirement, isShortcutSatisfied, moveShortcutById, renderShortcutPrompt, shortcutCompressResultDecoder, shortcutFromDefaultSpec, shortcutInputFields, splitCommaTags, updateBookmarkModal, updateShortcutModal, visibleOrCustomShortcutsForMutation)
+import Shortcuts exposing (bookmarkExtractResultDecoder, canBookmarkConversation, canCompressConversation, dedupeStrings, encodeBookmarkExtractRequest, encodeShortcutCompressRequest, extractConversationServiceUrls, extractUrlsFromText, inferConversationShortcutRequirement, isShortcutPinned, isShortcutSatisfied, moveShortcutById, renderShortcutPrompt, serverShortcutToShortcut, shortcutCompressResultDecoder, shortcutInputFields, splitCommaTags, updateBookmarkModal, updateShortcutModal)
 import State exposing (activeConversation, activeTranslations, conversationById, conversationTitle, effectiveApiKey, isBatchesEnabled, isBusy, localizePortError, serverCaps, truncateTitle)
 import Types exposing (..)
 import Update.Chat exposing (submitComposerPrompt)
@@ -33,17 +33,28 @@ handleShortcutMsg msg model =
 
                 freshModel =
                     { model | armedShortcutInputs = Dict.empty }
+
+                useCmd =
+                    if List.any (\ss -> ss.id == sc.id) model.sharedShortcuts then
+                        postShortcutUseCmd (effectiveApiKey model) model.harnessToken sc.id
+
+                    else
+                        Cmd.none
             in
             if visionBlocked then
                 ( { model | errorBanner = Just t.shortcutNeedsVisionHint }, Cmd.none )
 
             else if isShortcutSatisfied t sc freshModel then
-                submitComposerPrompt
-                    { freshModel
-                        | draft = sc.prompt
-                        , armedShortcut = Nothing
-                        , errorBanner = Nothing
-                    }
+                let
+                    ( nextM, sendCmd ) =
+                        submitComposerPrompt
+                            { freshModel
+                                | draft = sc.prompt
+                                , armedShortcut = Nothing
+                                , errorBanner = Nothing
+                            }
+                in
+                ( nextM, Cmd.batch [ sendCmd, useCmd ] )
 
             else
                 let
@@ -79,6 +90,7 @@ handleShortcutMsg msg model =
                 , Cmd.batch
                     [ actionCmd
                     , stagedFileAction (Encode.object [ ( "action", Encode.string "reset_composer_height" ) ])
+                    , useCmd
                     ]
                 )
 
@@ -151,6 +163,11 @@ handleShortcutMsg msg model =
                         , title = ""
                         , prompt = ""
                         , requirement = RequireNone
+                        , tagsText = ""
+                        , pinToSpringboard = True
+                        , editingShared = False
+                        , saving = False
+                        , error = Nothing
                         , compressing = False
                         , compressError = Nothing
                         , refineInstruction = ""
@@ -167,6 +184,11 @@ handleShortcutMsg msg model =
 
         OpenEditShortcutModal sc ->
             let
+                sharedMatch =
+                    model.sharedShortcuts
+                        |> List.filter (\ss -> ss.id == sc.id)
+                        |> List.head
+
                 detectedUrl =
                     extractUrlsFromText sc.prompt
                         |> List.head
@@ -179,6 +201,14 @@ handleShortcutMsg msg model =
                         , title = sc.title
                         , prompt = sc.prompt
                         , requirement = sc.requirement
+                        , tagsText =
+                            sharedMatch
+                                |> Maybe.map (.tags >> String.join ", ")
+                                |> Maybe.withDefault ""
+                        , pinToSpringboard = isShortcutPinned sc.id model
+                        , editingShared = sharedMatch /= Nothing
+                        , saving = False
+                        , error = Nothing
                         , compressing = False
                         , compressError = Nothing
                         , refineInstruction = ""
@@ -193,11 +223,57 @@ handleShortcutMsg msg model =
             , Cmd.none
             )
 
-        DeleteShortcut targetId ->
+        OpenEditSharedShortcutModal ss ->
+            let
+                detectedUrl =
+                    extractUrlsFromText ss.prompt
+                        |> List.head
+                        |> Maybe.withDefault ""
+            in
+            ( { model
+                | shortcutModal =
+                    Just
+                        { mode = ShortcutEditMode ss.id
+                        , title = ss.title
+                        , prompt = ss.prompt
+                        , requirement = ss.requirement
+                        , tagsText = String.join ", " ss.tags
+                        , pinToSpringboard = isShortcutPinned ss.id model
+                        , editingShared = True
+                        , saving = False
+                        , error = Nothing
+                        , compressing = False
+                        , compressError = Nothing
+                        , refineInstruction = ""
+                        , sourceConvId = Nothing
+                        , bookmarkEnabled = False
+                        , bookmarkUrl = detectedUrl
+                        , bookmarkTitle = ss.title
+                        , bookmarkDescription = ""
+                        , bookmarkTagsText = ""
+                        }
+              }
+            , Cmd.none
+            )
+
+        PinCatalogShortcut ss ->
+            if isShortcutPinned ss.id model then
+                ( model, Cmd.none )
+
+            else
+                let
+                    updated =
+                        { model | pinnedShortcuts = model.pinnedShortcuts ++ [ serverShortcutToShortcut ss ] }
+
+                    ( toastModel, toastCmd ) =
+                        showToast (t.shortcutPinnedNotice ss.title) updated
+                in
+                ( toastModel, Cmd.batch [ persist toastModel, toastCmd ] )
+
+        UnpinShortcut targetId ->
             let
                 nextList =
-                    visibleOrCustomShortcutsForMutation model
-                        |> List.filter (\s -> s.id /= targetId)
+                    List.filter (\s -> s.id /= targetId) model.pinnedShortcuts
 
                 ( nextArmed, nextInputs ) =
                     case model.armedShortcut of
@@ -213,46 +289,176 @@ handleShortcutMsg msg model =
 
                 updated =
                     { model
-                        | customShortcuts = Just nextList
+                        | pinnedShortcuts = nextList
+                        , shortcutsEditMode =
+                            if List.isEmpty nextList then
+                                False
+
+                            else
+                                model.shortcutsEditMode
                         , armedShortcut = nextArmed
                         , armedShortcutInputs = nextInputs
                     }
+
+                ( toastModel, toastCmd ) =
+                    showToast t.shortcutUnpinnedNotice updated
             in
-            ( updated, persist updated )
+            ( toastModel, Cmd.batch [ persist toastModel, toastCmd ] )
 
         MoveShortcut targetId delta ->
             let
-                currentList =
-                    visibleOrCustomShortcutsForMutation model
-
                 nextList =
-                    moveShortcutById targetId delta currentList
+                    moveShortcutById targetId delta model.pinnedShortcuts
 
                 updated =
-                    { model | customShortcuts = Just nextList }
+                    { model | pinnedShortcuts = nextList }
             in
             ( updated, persist updated )
 
-        ResetDefaultShortcuts ->
+        DeleteSharedShortcut ss ->
+            ( model
+            , deleteShortcutCmd (effectiveApiKey model) model.harnessToken ss.id ss.title
+            )
+
+        RefreshSharedShortcuts ->
+            ( { model | sharedShortcutsLoading = True }
+            , fetchSharedShortcutsCmd (effectiveApiKey model)
+            )
+
+        GotSharedShortcuts (Ok items) ->
+            ( { model | sharedShortcuts = items, sharedShortcutsLoading = False }, Cmd.none )
+
+        GotSharedShortcuts (Err _) ->
+            ( { model | sharedShortcutsLoading = False }, Cmd.none )
+
+        GotSavedShortcut pinOnSave (Ok saved) ->
             let
+                existingWithout =
+                    List.filter (\s -> s.id /= saved.id) model.sharedShortcuts
+
+                nextShared =
+                    saved :: existingWithout
+
+                alreadyPinned =
+                    isShortcutPinned saved.id model
+
+                savedAsShortcut =
+                    serverShortcutToShortcut saved
+
+                nextPinned =
+                    if alreadyPinned then
+                        if pinOnSave then
+                            List.map
+                                (\s ->
+                                    if s.id == saved.id then
+                                        savedAsShortcut
+
+                                    else
+                                        s
+                                )
+                                model.pinnedShortcuts
+
+                        else
+                            List.filter (\s -> s.id /= saved.id) model.pinnedShortcuts
+
+                    else if pinOnSave then
+                        model.pinnedShortcuts ++ [ savedAsShortcut ]
+
+                    else
+                        model.pinnedShortcuts
+
                 updated =
                     { model
-                        | customShortcuts = Nothing
-                        , shortcutsEditMode = False
-                        , armedShortcut = Nothing
-                        , armedShortcutInputs = Dict.empty
+                        | sharedShortcuts = nextShared
+                        , pinnedShortcuts = nextPinned
+                        , shortcutModal = Nothing
+                        , statusNotice = Just (t.shortcutSavedNotice saved.title)
                     }
             in
-            ( updated, persist updated )
+            ( updated, Cmd.batch [ persist updated, fetchHealth (effectiveApiKey updated) ] )
+
+        GotSavedShortcut _ (Err _) ->
+            ( updateShortcutModal (\m -> { m | saving = False, error = Just t.shortcutSaveFailed }) model
+            , Cmd.none
+            )
+
+        GotDeletedShortcut deletedId scTitle (Ok ()) ->
+            let
+                nextPinned =
+                    List.filter (\s -> s.id /= deletedId) model.pinnedShortcuts
+
+                ( nextArmed, nextInputs ) =
+                    case model.armedShortcut of
+                        Just sc ->
+                            if sc.id == deletedId then
+                                ( Nothing, Dict.empty )
+
+                            else
+                                ( Just sc, model.armedShortcutInputs )
+
+                        Nothing ->
+                            ( Nothing, Dict.empty )
+
+                updated =
+                    { model
+                        | sharedShortcuts = List.filter (\s -> s.id /= deletedId) model.sharedShortcuts
+                        , pinnedShortcuts = nextPinned
+                        , shortcutsEditMode =
+                            if List.isEmpty nextPinned then
+                                False
+
+                            else
+                                model.shortcutsEditMode
+                        , armedShortcut = nextArmed
+                        , armedShortcutInputs = nextInputs
+                    }
+
+                ( toastModel, toastCmd ) =
+                    showToast (t.shortcutDeletedNotice scTitle) updated
+            in
+            ( toastModel, Cmd.batch [ persist toastModel, fetchHealth (effectiveApiKey toastModel), toastCmd ] )
+
+        GotDeletedShortcut _ _ (Err _) ->
+            let
+                ( toastModel, toastCmd ) =
+                    showToast t.shortcutDeleteFailed model
+            in
+            ( toastModel, Cmd.batch [ fetchSharedShortcutsCmd (effectiveApiKey toastModel), toastCmd ] )
+
+        GotShortcutUseRecorded _ ->
+            ( model, Cmd.none )
+
+        UpdateShortcutCatalogQuery q ->
+            ( { model | shortcutCatalogQuery = q }, Cmd.none )
+
+        ToggleShortcutCatalog ->
+            let
+                opening =
+                    not model.shortcutCatalogOpen
+
+                fetchCmd =
+                    if opening && List.isEmpty model.sharedShortcuts && not model.sharedShortcutsLoading then
+                        fetchSharedShortcutsCmd (effectiveApiKey model)
+
+                    else
+                        Cmd.none
+            in
+            ( { model | shortcutCatalogOpen = opening }, fetchCmd )
 
         UpdateShortcutModalTitle val ->
-            ( updateShortcutModal (\m -> { m | title = val }) model, Cmd.none )
+            ( updateShortcutModal (\m -> { m | title = val, error = Nothing }) model, Cmd.none )
 
         UpdateShortcutModalPrompt val ->
-            ( updateShortcutModal (\m -> { m | prompt = val }) model, Cmd.none )
+            ( updateShortcutModal (\m -> { m | prompt = val, error = Nothing }) model, Cmd.none )
 
         UpdateShortcutModalReq req ->
             ( updateShortcutModal (\m -> { m | requirement = req }) model, Cmd.none )
+
+        UpdateShortcutModalTags val ->
+            ( updateShortcutModal (\m -> { m | tagsText = val }) model, Cmd.none )
+
+        ToggleShortcutModalPin ->
+            ( updateShortcutModal (\m -> { m | pinToSpringboard = not m.pinToSpringboard }) model, Cmd.none )
 
         UpdateShortcutRefineText val ->
             ( updateShortcutModal (\m -> { m | refineInstruction = val }) model, Cmd.none )
@@ -282,62 +488,19 @@ handleShortcutMsg msg model =
                         cleanPrompt =
                             String.trim modal.prompt
                     in
-                    if String.isEmpty cleanTitle || String.isEmpty cleanPrompt || modal.compressing then
+                    if String.isEmpty cleanTitle || String.isEmpty cleanPrompt || modal.compressing || modal.saving then
                         ( model, Cmd.none )
 
                     else
                         let
-                            baseList =
-                                visibleOrCustomShortcutsForMutation model
-
-                            ( nextList, nextSeq ) =
-                                case modal.mode of
-                                    ShortcutEditMode targetId ->
-                                        ( List.map
-                                            (\sc ->
-                                                if sc.id == targetId then
-                                                    { sc
-                                                        | title = cleanTitle
-                                                        , prompt = cleanPrompt
-                                                        , requirement = modal.requirement
-                                                        , capability = Nothing
-                                                    }
-
-                                                else
-                                                    sc
-                                            )
-                                            baseList
-                                        , model.nextConvSeq
-                                        )
-
-                                    _ ->
-                                        let
-                                            newShortcut =
-                                                { id = "sc-" ++ String.fromInt model.nextConvSeq
-                                                , title = cleanTitle
-                                                , prompt = cleanPrompt
-                                                , requirement = modal.requirement
-                                                , capability = Nothing
-                                                }
-                                        in
-                                        ( baseList ++ [ newShortcut ], model.nextConvSeq + 1 )
-
-                            updated =
-                                { model
-                                    | customShortcuts = Just nextList
-                                    , nextConvSeq = nextSeq
-                                    , shortcutModal = Nothing
-                                    , statusNotice = Just (t.shortcutSavedNotice cleanTitle)
-                                }
-
                             bmUrl =
                                 String.trim modal.bookmarkUrl
 
                             bmCmd =
                                 if modal.bookmarkEnabled && not (String.isEmpty bmUrl) then
                                     postBookmarkCmd
-                                        (effectiveApiKey updated)
-                                        updated.harnessToken
+                                        (effectiveApiKey model)
+                                        model.harnessToken
                                         False
                                         { url = bmUrl
                                         , title =
@@ -352,8 +515,52 @@ handleShortcutMsg msg model =
 
                                 else
                                     Cmd.none
+
+                            payload =
+                                { title = cleanTitle
+                                , prompt = cleanPrompt
+                                , requirement = modal.requirement
+                                , tags = splitCommaTags modal.tagsText
+                                }
                         in
-                        ( updated, Cmd.batch [ persist updated, bmCmd ] )
+                        case modal.mode of
+                            ShortcutEditMode targetId ->
+                                if modal.editingShared then
+                                    ( updateShortcutModal (\m -> { m | saving = True, error = Nothing }) model
+                                    , Cmd.batch [ putShortcutCmd (effectiveApiKey model) model.harnessToken targetId modal.pinToSpringboard payload, bmCmd ]
+                                    )
+
+                                else
+                                    let
+                                        nextPinned =
+                                            List.map
+                                                (\sc ->
+                                                    if sc.id == targetId then
+                                                        { sc
+                                                            | title = cleanTitle
+                                                            , prompt = cleanPrompt
+                                                            , requirement = modal.requirement
+                                                            , capability = Nothing
+                                                        }
+
+                                                    else
+                                                        sc
+                                                )
+                                                model.pinnedShortcuts
+
+                                        updated =
+                                            { model
+                                                | pinnedShortcuts = nextPinned
+                                                , shortcutModal = Nothing
+                                                , statusNotice = Just (t.shortcutSavedNotice cleanTitle)
+                                            }
+                                    in
+                                    ( updated, Cmd.batch [ persist updated, bmCmd ] )
+
+                            _ ->
+                                ( updateShortcutModal (\m -> { m | saving = True, error = Nothing }) model
+                                , Cmd.batch [ postShortcutCmd (effectiveApiKey model) model.harnessToken modal.pinToSpringboard payload, bmCmd ]
+                                )
 
                 Nothing ->
                     ( model, Cmd.none )
@@ -384,6 +591,11 @@ handleShortcutMsg msg model =
                         , title = fallbackTitle
                         , prompt = ""
                         , requirement = detectedReq
+                        , tagsText = ""
+                        , pinToSpringboard = True
+                        , editingShared = False
+                        , saving = False
+                        , error = Nothing
                         , compressing = True
                         , compressError = Nothing
                         , refineInstruction = ""

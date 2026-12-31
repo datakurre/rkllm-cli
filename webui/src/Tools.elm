@@ -3,7 +3,7 @@ module Tools exposing (..)
 import Json.Decode as Decode exposing (Decoder)
 import Json.Encode as Encode
 import Ports exposing (executeTool)
-import State exposing (optionalField)
+import State exposing (enabledSearchServiceIds, optionalField)
 import Types exposing (..)
 
 
@@ -27,7 +27,21 @@ toolCallSignature tc =
         "web_browse:" ++ u ++ "::" ++ acts
 
     else if normName == "web_search" then
-        "web_search:" ++ String.toLower (String.trim (extractQueryArg tc.arguments))
+        let
+            q =
+                String.toLower (String.trim (extractQueryArg tc.arguments))
+
+            tr =
+                String.toLower (String.trim (extractStringFieldArg "time_range" tc.arguments))
+
+            tp =
+                String.toLower (String.trim (extractStringFieldArg "topic" tc.arguments))
+        in
+        if String.isEmpty tr && String.isEmpty tp then
+            "web_search:" ++ q
+
+        else
+            "web_search:" ++ q ++ ":" ++ tr ++ ":" ++ tp
 
     else
         normName ++ ":" ++ String.trim tc.arguments
@@ -92,6 +106,11 @@ dispatchToolCall model call =
             , ( "maxOutputChars", Encode.int (maxToolOutputChars model) )
             , ( "availableTools", Encode.list Encode.string (buildEnabledToolNames model) )
             , ( "promptLanguage", Encode.string model.settings.promptLanguage )
+            , ( "webSearchServices"
+              , enabledSearchServiceIds model
+                    |> Maybe.map (Encode.list Encode.string)
+                    |> Maybe.withDefault Encode.null
+              )
             , ( "files"
               , Encode.object
                     (List.map (\f -> ( f.name, Encode.string f.content )) model.attachedFiles)
@@ -169,6 +188,12 @@ extractQueryArg : String -> String
 extractQueryArg rawArgs =
     Decode.decodeString (Decode.field "query" Decode.string) rawArgs
         |> Result.withDefault rawArgs
+
+
+extractStringFieldArg : String -> String -> String
+extractStringFieldArg fieldName rawArgs =
+    Decode.decodeString (Decode.field fieldName Decode.string) rawArgs
+        |> Result.withDefault ""
 
 
 extractActionsSummary : String -> List String
@@ -407,6 +432,20 @@ buildEnabledTools model =
                                               , Encode.object
                                                     [ ( "type", Encode.string "integer" )
                                                     , ( "description", Encode.string "Number of results to return (1-10, default 5)." )
+                                                    ]
+                                              )
+                                            , ( "time_range"
+                                              , Encode.object
+                                                    [ ( "type", Encode.string "string" )
+                                                    , ( "enum", Encode.list Encode.string [ "day", "week", "month", "year" ] )
+                                                    , ( "description", Encode.string "Optional recency filter (day, week, month, year)." )
+                                                    ]
+                                              )
+                                            , ( "topic"
+                                              , Encode.object
+                                                    [ ( "type", Encode.string "string" )
+                                                    , ( "enum", Encode.list Encode.string [ "general", "news" ] )
+                                                    , ( "description", Encode.string "Optional search vertical (general or news)." )
                                                     ]
                                               )
                                             ]

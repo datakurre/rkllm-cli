@@ -51,83 +51,87 @@ shortcutRequirementToString req =
             "image"
 
 
-shortcutFromDefaultSpec : I18n.DefaultShortcutSpec -> Shortcut
-shortcutFromDefaultSpec spec =
-    { id = spec.id
-    , title = spec.title
-    , prompt = spec.prompt
-    , requirement = shortcutRequirementFromString spec.requirement
-    , capability = spec.capability
+serverShortcutToShortcut : ServerShortcut -> Shortcut
+serverShortcutToShortcut ss =
+    { id = ss.id
+    , title = ss.title
+    , prompt = ss.prompt
+    , requirement = ss.requirement
+    , capability = ss.capability
     }
 
 
-shortcutCapabilitySupported : ServerCaps -> Maybe String -> Bool
-shortcutCapabilitySupported caps maybeCap =
-    case maybeCap of
-        Nothing ->
-            True
-
-        Just "pyodide" ->
-            caps.pyodide
-
-        Just "docs" ->
-            caps.docs
-
-        Just "vision" ->
-            caps.anyVision
-
-        Just "web_fetch" ->
-            caps.webFetch
-
-        _ ->
-            True
+isShortcutPinned : String -> Model -> Bool
+isShortcutPinned targetId model =
+    List.any (\sc -> sc.id == targetId) model.pinnedShortcuts
 
 
 visibleEmptyStateShortcuts : Model -> List Shortcut
 visibleEmptyStateShortcuts model =
-    case model.customShortcuts of
-        Just customList ->
-            customList
+    let
+        hydrate sc =
+            case List.filter (\ss -> ss.id == sc.id) model.sharedShortcuts of
+                ss :: _ ->
+                    serverShortcutToShortcut ss
 
-        Nothing ->
-            let
-                defaults =
-                    (activeTranslations model).defaultShortcuts
-                        |> List.map shortcutFromDefaultSpec
-            in
-            case model.health of
-                HealthOk _ ->
+                [] ->
+                    sc
+    in
+    List.map hydrate model.pinnedShortcuts
+
+
+filterSharedShortcuts : String -> List ServerShortcut -> List ServerShortcut
+filterSharedShortcuts rawQuery list =
+    let
+        tokens =
+            rawQuery
+                |> String.trim
+                |> String.toLower
+                |> String.words
+                |> List.filter (not << String.isEmpty)
+    in
+    if List.isEmpty tokens then
+        list
+
+    else
+        let
+            scoreItem ss =
+                let
+                    titleLower =
+                        String.toLower ss.title
+
+                    tagsLower =
+                        String.toLower (String.join " " ss.tags)
+
+                    promptLower =
+                        String.toLower ss.prompt
+
+                    blob =
+                        titleLower ++ " " ++ tagsLower ++ " " ++ promptLower
+
+                    allMatch =
+                        List.all (\tok -> String.contains tok blob) tokens
+                in
+                if not allMatch then
+                    Nothing
+
+                else
                     let
-                        caps =
-                            serverCaps model
+                        titleHits =
+                            List.length (List.filter (\tok -> String.contains tok titleLower) tokens)
 
-                        supported =
-                            List.filter (\sc -> shortcutCapabilitySupported caps sc.capability) defaults
+                        tagHits =
+                            List.length (List.filter (\tok -> String.contains tok tagsLower) tokens)
 
-                        nonWebFetch =
-                            List.filter (\sc -> sc.capability /= Just "web_fetch") supported
-
-                        webFetchOnly =
-                            List.filter (\sc -> sc.capability == Just "web_fetch") supported
+                        rank =
+                            titleHits * 3 + tagHits * 2
                     in
-                    if List.length nonWebFetch >= 4 then
-                        List.take 4 nonWebFetch
-
-                    else
-                        List.take 4 (nonWebFetch ++ webFetchOnly)
-
-                _ ->
-                    List.take 4 defaults
-
-
-visibleOrCustomShortcutsForMutation : Model -> List Shortcut
-visibleOrCustomShortcutsForMutation model =
-    case model.customShortcuts of
-        Just customList ->
-            customList
-
-        Nothing ->
-            visibleEmptyStateShortcuts model
+                    Just ( rank, ss )
+        in
+        list
+            |> List.filterMap scoreItem
+            |> List.sortBy (\( r, _ ) -> -r)
+            |> List.map Tuple.second
 
 
 moveShortcutById : String -> Int -> List Shortcut -> List Shortcut
@@ -727,6 +731,18 @@ shortcutDecoder =
         (Decode.field "prompt" Decode.string)
         (optionalField "requirement" (Decode.map shortcutRequirementFromString Decode.string) RequireNone)
         (optionalField "capability" (Decode.nullable Decode.string) Nothing)
+
+
+serverShortcutDecoder : Decoder ServerShortcut
+serverShortcutDecoder =
+    Decode.map7 ServerShortcut
+        (Decode.field "id" Decode.string)
+        (Decode.field "title" Decode.string)
+        (Decode.field "prompt" Decode.string)
+        (optionalField "requirement" (Decode.map shortcutRequirementFromString Decode.string) RequireNone)
+        (optionalField "capability" (Decode.nullable Decode.string) Nothing)
+        (optionalField "tags" (Decode.list Decode.string) [])
+        (optionalField "use_count" Decode.int 0)
 
 
 serverBookmarkDecoder : Decoder ServerBookmark

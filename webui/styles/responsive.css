@@ -53,23 +53,26 @@
     display: block;
   }
   .empty-state {
-    margin: 2vh auto 0;
-    padding: 10px 6px;
+    margin: 2px auto 0;
+    padding: 4px;
+  }
+  .empty-hero {
+    gap: 4px;
+    margin-bottom: 8px;
   }
   .empty-logo {
-    width: 38px;
-    height: 38px;
+    width: 22px;
+    height: 22px;
   }
   .empty-state h1 {
-    font-size: 17px;
-    margin: 8px 0 3px;
+    font-size: 15px;
+    margin: 0;
   }
-  .empty-state p {
-    font-size: 12.5px;
-    margin-bottom: 10px;
+  .empty-subtitle {
+    font-size: 12px;
   }
   .meta-chips {
-    margin-bottom: 12px;
+    margin-bottom: 0;
   }
   .starter {
     padding: 10px 12px;
@@ -165,6 +168,7 @@
   .composer textarea,
   .user-edit-textarea,
   .chat-search-input,
+  .shortcuts-search-input,
   .sheet-rename-input,
   .model-select,
   .settings-model-select,
@@ -174,6 +178,7 @@
   .batch-lang-select,
   .batch-lang-custom,
   .field input:not([type="checkbox"]),
+  .field select,
   .field textarea {
     font-size: 16px;
   }

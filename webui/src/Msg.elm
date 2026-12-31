@@ -26,12 +26,23 @@ type Msg
     | ToggleShortcutsEditMode
     | OpenCreateShortcutModal
     | OpenEditShortcutModal Shortcut
-    | DeleteShortcut String
+    | OpenEditSharedShortcutModal ServerShortcut
+    | PinCatalogShortcut ServerShortcut
+    | UnpinShortcut String
     | MoveShortcut String Int
-    | ResetDefaultShortcuts
+    | DeleteSharedShortcut ServerShortcut
+    | RefreshSharedShortcuts
+    | GotSharedShortcuts (Result Http.Error (List ServerShortcut))
+    | GotSavedShortcut Bool (Result Http.Error ServerShortcut)
+    | GotDeletedShortcut String String (Result Http.Error ())
+    | GotShortcutUseRecorded (Result Http.Error ())
+    | UpdateShortcutCatalogQuery String
+    | ToggleShortcutCatalog
     | UpdateShortcutModalTitle String
     | UpdateShortcutModalPrompt String
     | UpdateShortcutModalReq ShortcutRequirement
+    | UpdateShortcutModalTags String
+    | ToggleShortcutModalPin
     | UpdateShortcutRefineText String
     | SaveShortcutModal
     | CloseShortcutModal
@@ -121,9 +132,11 @@ type Msg
     | ToggleThinking
     | ToggleWebFetch
     | TogglePySandbox
-    | ToggleConfirmWebFetch
     | ToggleAutoTrimContext
     | ToggleAllowAllTools
+    | ToggleSearchService String
+    | MoveSearchService String Int
+    | ResetSearchServices
     | TrimConversationContext
     | UpdateSystemPrompt String
     | UpdateTemperature String

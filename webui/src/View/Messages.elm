@@ -1,7 +1,7 @@
 module View.Messages exposing (viewApprovalCard, viewEmptyState, viewMessage, viewMessages, viewShortcutCard, viewStats, viewToolCallCard)
 
 import Dict
-import Html exposing (Html, a, audio, button, details, div, h1, img, li, ol, p, span, summary, text, textarea)
+import Html exposing (Html, a, audio, button, details, div, h1, img, input, li, ol, p, span, summary, text, textarea)
 import Html.Attributes as Attr
 import Html.Events as Events
 import Html.Keyed
@@ -9,7 +9,7 @@ import I18n
 import Icons
 import Markdown exposing (renderMarkdown)
 import Msg exposing (Msg(..))
-import Shortcuts exposing (extractShortcutPlaceholders, visibleEmptyStateShortcuts)
+import Shortcuts exposing (extractShortcutPlaceholders, filterSharedShortcuts, isShortcutPinned, serverShortcutToShortcut, visibleEmptyStateShortcuts)
 import State exposing (activeLang, activeTranslations, conversationTitle, isBatchesEnabled, isBusy, isEmptyAbortedAssistant, serverCaps)
 import Tools exposing (extractActionsSummary, extractQueryArg, extractUrlArg, imageExtFromDataUrl, isSafeDataFileUrl, isSafeDataImageUrl, isSafePngDataUrl, sanitizeDownloadFilename)
 import Types exposing (..)
@@ -366,33 +366,203 @@ viewEmptyState model =
         caps =
             serverCaps model
 
-        hasCustomized =
-            model.customShortcuts /= Nothing
-
         shortcutCount =
             List.length shortcuts
+
+        catalogQueryTrimmed =
+            String.trim model.shortcutCatalogQuery
+
+        showCatalog =
+            model.shortcutCatalogOpen || not (String.isEmpty catalogQueryTrimmed)
+
+        filteredCatalog =
+            filterSharedShortcuts model.shortcutCatalogQuery model.sharedShortcuts
+
+        hasChips =
+            case model.health of
+                HealthOk _ ->
+                    True
+
+                _ ->
+                    False
+
+        shortcutBadgesFor sc =
+            let
+                visionMissing =
+                    sc.requirement == RequireImage && not caps.anyVision && not (isBatchesEnabled model)
+
+                placeholders =
+                    extractShortcutPlaceholders sc.prompt
+
+                textBadge =
+                    if not (List.isEmpty placeholders) then
+                        let
+                            labelText =
+                                case placeholders of
+                                    [ single ] ->
+                                        single
+
+                                    many ->
+                                        t.shortcutInputsCount (List.length many)
+                        in
+                        [ span [ Attr.class "shortcut-req-badge" ]
+                            [ Icons.pencil 11
+                            , span [] [ text labelText ]
+                            ]
+                        ]
+
+                    else if sc.requirement == RequireText then
+                        [ span [ Attr.class "shortcut-req-badge" ]
+                            [ Icons.pencil 11
+                            , span [] [ text t.shortcutReqText ]
+                            ]
+                        ]
+
+                    else
+                        []
+
+                attachBadge =
+                    case sc.requirement of
+                        RequireAttachment ->
+                            [ span [ Attr.class "shortcut-req-badge" ]
+                                [ Icons.paperclip 11
+                                , span [] [ text t.shortcutReqAttachment ]
+                                ]
+                            ]
+
+                        RequireImage ->
+                            [ span [ Attr.classList [ ( "shortcut-req-badge", True ), ( "is-warn", visionMissing ) ] ]
+                                [ Icons.camera 11
+                                , span []
+                                    [ text
+                                        (if visionMissing then
+                                            t.shortcutNeedsVisionHint
+
+                                         else
+                                            t.shortcutReqImage
+                                        )
+                                    ]
+                                ]
+                            ]
+
+                        _ ->
+                            []
+            in
+            textBadge ++ attachBadge
+
+        viewCatalogItem ss =
+            let
+                sc =
+                    serverShortcutToShortcut ss
+
+                visionMissing =
+                    sc.requirement == RequireImage && not caps.anyVision && not (isBatchesEnabled model)
+
+                pinned =
+                    isShortcutPinned ss.id model
+
+                badges =
+                    shortcutBadgesFor sc
+            in
+            div [ Attr.class "shortcut-catalog-item" ]
+                [ button
+                    [ Attr.type_ "button"
+                    , Attr.classList [ ( "shortcut-catalog-run", True ), ( "is-disabled", visionMissing ) ]
+                    , Attr.disabled visionMissing
+                    , Attr.title
+                        (if visionMissing then
+                            t.shortcutNeedsVisionHint
+
+                         else
+                            ss.prompt
+                        )
+                    , Events.onClick (ClickShortcut sc)
+                    ]
+                    [ div [ Attr.class "starter-head" ]
+                        [ span [ Attr.class "starter-title" ] [ text ss.title ]
+                        , if List.isEmpty badges then
+                            text ""
+
+                          else
+                            span [ Attr.class "shortcut-req-badges" ] badges
+                        ]
+                    , div [ Attr.class "shortcut-catalog-preview" ] [ text ss.prompt ]
+                    , if List.isEmpty ss.tags then
+                        text ""
+
+                      else
+                        div [ Attr.class "shortcut-catalog-tags" ]
+                            (List.map (\tag -> span [ Attr.class "shortcut-catalog-tag" ] [ text tag ]) ss.tags)
+                    ]
+                , div [ Attr.class "shortcut-catalog-actions" ]
+                    [ button
+                        [ Attr.type_ "button"
+                        , Attr.classList [ ( "btn-icon btn-icon-xs shortcut-pin-btn", True ), ( "is-pinned", pinned ) ]
+                        , Attr.title
+                            (if pinned then
+                                t.shortcutCatalogUnpinAria ss.title
+
+                             else
+                                t.shortcutCatalogPinAria ss.title
+                            )
+                        , Attr.attribute "aria-label"
+                            (if pinned then
+                                t.shortcutCatalogUnpinAria ss.title
+
+                             else
+                                t.shortcutCatalogPinAria ss.title
+                            )
+                        , Attr.attribute "aria-pressed"
+                            (if pinned then
+                                "true"
+
+                             else
+                                "false"
+                            )
+                        , Events.onClick
+                            (if pinned then
+                                UnpinShortcut ss.id
+
+                             else
+                                PinCatalogShortcut ss
+                            )
+                        ]
+                        [ Icons.pin 13 ]
+                    , button
+                        [ Attr.type_ "button"
+                        , Attr.class "btn-icon btn-icon-xs"
+                        , Attr.title (t.shortcutEditAria ss.title)
+                        , Attr.attribute "aria-label" (t.shortcutEditAria ss.title)
+                        , Events.onClick (OpenEditSharedShortcutModal ss)
+                        ]
+                        [ Icons.pencil 12 ]
+                    , button
+                        [ Attr.type_ "button"
+                        , Attr.class "btn-icon btn-icon-xs starter-del-btn"
+                        , Attr.title (t.shortcutDeleteAria ss.title)
+                        , Attr.attribute "aria-label" (t.shortcutDeleteAria ss.title)
+                        , Events.onClick (DeleteSharedShortcut ss)
+                        ]
+                        [ Icons.trash 12 ]
+                    ]
+                ]
     in
     div [ Attr.class "empty-state" ]
-        [ img [ Attr.src "/icon.svg", Attr.alt "RKLLM", Attr.class "empty-logo" ] []
-        , h1 [] [ text modelTitle ]
-        , p [] [ text t.emptySubtitle ]
-        , div [ Attr.class "meta-chips" ] chips
+        [ div [ Attr.class "empty-hero" ]
+            [ div [ Attr.class "empty-hero-head" ]
+                [ img [ Attr.src "/icon.svg", Attr.alt "RKLLM", Attr.class "empty-logo" ] []
+                , h1 [] [ text modelTitle ]
+                ]
+            , if hasChips then
+                div [ Attr.class "meta-chips" ] chips
+
+              else
+                p [ Attr.class "empty-subtitle" ] [ text t.emptySubtitle ]
+            ]
         , div [ Attr.class "shortcuts-bar" ]
             [ span [ Attr.class "shortcuts-heading" ] [ text t.shortcutsHeading ]
             , div [ Attr.class "shortcuts-bar-actions" ]
-                [ if hasCustomized && model.shortcutsEditMode then
-                    button
-                        [ Attr.type_ "button"
-                        , Attr.class "btn btn-sm"
-                        , Events.onClick ResetDefaultShortcuts
-                        ]
-                        [ Icons.rotateCcw 12
-                        , span [] [ text t.shortcutResetDefaultsBtn ]
-                        ]
-
-                  else
-                    text ""
-                , button
+                [ button
                     [ Attr.type_ "button"
                     , Attr.class "btn btn-sm"
                     , Events.onClick OpenCreateShortcutModal
@@ -400,30 +570,121 @@ viewEmptyState model =
                     [ Icons.plus 13
                     , span [] [ text t.shortcutNewBtn ]
                     ]
-                , button
-                    [ Attr.type_ "button"
-                    , Attr.classList [ ( "btn btn-sm", True ), ( "btn-primary", model.shortcutsEditMode ) ]
-                    , Events.onClick ToggleShortcutsEditMode
-                    ]
-                    [ if model.shortcutsEditMode then
-                        Icons.check 13
-
-                      else
-                        Icons.pencil 12
-                    , span []
-                        [ text
-                            (if model.shortcutsEditMode then
-                                t.shortcutDoneEditingBtn
-
-                             else
-                                t.shortcutEditModeBtn
-                            )
+                , if not (List.isEmpty shortcuts) then
+                    button
+                        [ Attr.type_ "button"
+                        , Attr.classList [ ( "btn btn-sm", True ), ( "btn-primary", model.shortcutsEditMode ) ]
+                        , Events.onClick ToggleShortcutsEditMode
                         ]
-                    ]
+                        [ if model.shortcutsEditMode then
+                            Icons.check 13
+
+                          else
+                            Icons.pencil 12
+                        , span []
+                            [ text
+                                (if model.shortcutsEditMode then
+                                    t.shortcutDoneEditingBtn
+
+                                 else
+                                    t.shortcutEditModeBtn
+                                )
+                            ]
+                        ]
+
+                  else
+                    text ""
                 ]
             ]
+        , div [ Attr.class "shortcuts-search-row" ]
+            [ div [ Attr.class "shortcuts-search-wrap" ]
+                [ span [ Attr.class "shortcuts-search-icon", Attr.attribute "aria-hidden" "true" ] [ Icons.search 13 ]
+                , input
+                    [ Attr.id "shortcut-catalog-search"
+                    , Attr.type_ "search"
+                    , Attr.class "shortcuts-search-input"
+                    , Attr.placeholder t.shortcutCatalogSearchPlaceholder
+                    , Attr.attribute "aria-label" t.shortcutCatalogSearchPlaceholder
+                    , Attr.value model.shortcutCatalogQuery
+                    , Events.onInput UpdateShortcutCatalogQuery
+                    ]
+                    []
+                , if not (String.isEmpty model.shortcutCatalogQuery) then
+                    button
+                        [ Attr.type_ "button"
+                        , Attr.class "btn-icon btn-icon-xs shortcuts-search-clear"
+                        , Attr.title t.clearSearchAria
+                        , Attr.attribute "aria-label" t.clearSearchAria
+                        , Events.onClick (UpdateShortcutCatalogQuery "")
+                        ]
+                        [ Icons.close 12 ]
+
+                  else
+                    text ""
+                ]
+            , button
+                [ Attr.type_ "button"
+                , Attr.classList [ ( "btn btn-sm", True ), ( "btn-primary", model.shortcutCatalogOpen ) ]
+                , Attr.attribute "aria-expanded"
+                    (if showCatalog then
+                        "true"
+
+                     else
+                        "false"
+                    )
+                , Events.onClick ToggleShortcutCatalog
+                ]
+                [ Icons.search 12
+                , span [] [ text t.shortcutBrowseCatalogBtn ]
+                ]
+            ]
+        , if showCatalog then
+            div [ Attr.class "shortcut-catalog-panel" ]
+                [ div [ Attr.class "shortcut-catalog-header" ]
+                    [ span [ Attr.class "shortcuts-heading" ] [ text t.shortcutCatalogHeading ]
+                    , button
+                        [ Attr.type_ "button"
+                        , Attr.class "btn-icon btn-icon-xs"
+                        , Attr.title t.refresh
+                        , Attr.attribute "aria-label" t.refresh
+                        , Attr.disabled model.sharedShortcutsLoading
+                        , Events.onClick RefreshSharedShortcuts
+                        ]
+                        [ Icons.refresh 12 ]
+                    ]
+                , if List.isEmpty model.sharedShortcuts then
+                    p [ Attr.class "shortcuts-empty-hint" ] [ text t.shortcutCatalogEmpty ]
+
+                  else if List.isEmpty filteredCatalog then
+                    p [ Attr.class "shortcuts-empty-hint" ] [ text t.shortcutCatalogNoMatches ]
+
+                  else
+                    div [ Attr.class "shortcut-catalog-list" ]
+                        (List.map viewCatalogItem filteredCatalog)
+                ]
+
+          else
+            text ""
         , if List.isEmpty shortcuts then
-            p [ Attr.class "shortcuts-empty-hint" ] [ text t.shortcutEmptyListHint ]
+            if showCatalog then
+                text ""
+
+            else
+                div [ Attr.class "shortcuts-empty-wrap" ]
+                    [ p [ Attr.class "shortcuts-empty-hint" ] [ text t.shortcutEmptyListHint ]
+                    , if not (List.isEmpty model.sharedShortcuts) then
+                        button
+                            [ Attr.type_ "button"
+                            , Attr.class "btn btn-sm"
+                            , Events.onClick ToggleShortcutCatalog
+                            ]
+                            [ Icons.search 12
+                            , span [] [ text t.shortcutBrowseEmptyBtn ]
+                            ]
+
+                      else
+                        text ""
+                    ]
 
           else
             div [ Attr.class "starters" ]
@@ -546,11 +807,11 @@ viewShortcutCard t caps batchesEnabled editMode idx total sc =
                 , button
                     [ Attr.type_ "button"
                     , Attr.class "btn-icon btn-icon-xs starter-del-btn"
-                    , Attr.title (t.shortcutDeleteAria sc.title)
-                    , Attr.attribute "aria-label" (t.shortcutDeleteAria sc.title)
-                    , Events.onClick (DeleteShortcut sc.id)
+                    , Attr.title (t.shortcutUnpinAria sc.title)
+                    , Attr.attribute "aria-label" (t.shortcutUnpinAria sc.title)
+                    , Events.onClick (UnpinShortcut sc.id)
                     ]
-                    [ Icons.trash 12 ]
+                    [ Icons.close 12 ]
                 ]
             ]
 

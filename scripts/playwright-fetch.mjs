@@ -466,6 +466,27 @@ async function performFetch(req, sharedBrowser = null) {
       typeof req.user_agent === "string" && req.user_agent.trim()
         ? req.user_agent.trim()
         : undefined;
+    const waitSelector =
+      typeof req.wait_selector === "string" && req.wait_selector.trim()
+        ? req.wait_selector.trim().slice(0, 200)
+        : "";
+    const rawWaitSelMs = Number(req.wait_selector_timeout_ms);
+    const waitSelectorTimeoutMs = Number.isFinite(rawWaitSelMs)
+      ? Math.max(500, Math.min(15000, Math.floor(rawWaitSelMs)))
+      : 4500;
+    const keepRawHtml = Boolean(req.keep_raw_html);
+    const extraHTTPHeaders = {};
+    if (req.extra_headers && typeof req.extra_headers === "object" && !Array.isArray(req.extra_headers)) {
+      for (const [k, v] of Object.entries(req.extra_headers)) {
+        const lowerK = String(k || "").trim().toLowerCase();
+        if (lowerK === "accept-language" && typeof v === "string") {
+          const cleanV = v.replace(/[\r\n]/g, "").trim().slice(0, 120);
+          if (cleanV) {
+            extraHTTPHeaders["Accept-Language"] = cleanV;
+          }
+        }
+      }
+    }
 
     const deadline = Date.now() + totalTimeoutMs;
     const remainingMs = () => Math.max(250, deadline - Date.now());
@@ -500,6 +521,7 @@ async function performFetch(req, sharedBrowser = null) {
           }
         : {}),
       ...(userAgent ? { userAgent } : {}),
+      ...(Object.keys(extraHTTPHeaders).length > 0 ? { extraHTTPHeaders } : {}),
     });
 
     const page = await context.newPage();
@@ -689,7 +711,17 @@ async function performFetch(req, sharedBrowser = null) {
     let preActionUrl = "";
     let preActionBodySample = "";
     if (mime === "text/html" || mime === "application/xhtml+xml") {
-      await settleAfterAction(page, deadline, 2500);
+      if (waitSelector) {
+        await page
+          .waitForSelector(waitSelector, {
+            state: "attached",
+            timeout: Math.min(waitSelectorTimeoutMs, remainingMs()),
+          })
+          .catch(() => {});
+        await settleAfterAction(page, deadline, 600);
+      } else {
+        await settleAfterAction(page, deadline, 2500);
+      }
       if (actions.length > 0) {
         preActionUrl = page.url() || url;
         const preSnap = await page
@@ -741,6 +773,59 @@ async function performFetch(req, sharedBrowser = null) {
         html: "",
         inner_text: bodyText,
         interactive_elements: [],
+      };
+    }
+
+    if (keepRawHtml) {
+      const rawExtracted = await page.evaluate(
+        ({ maxBytes }) => {
+          const title = (document.title || "").replace(/\s+/g, " ").trim();
+          const body = document.body;
+          if (!body) {
+            return {
+              title,
+              html: "",
+              innerText: "",
+              interactiveElements: [],
+              postBodySample: "",
+            };
+          }
+          const clone = body.cloneNode(true);
+          if (clone.querySelectorAll) {
+            for (const node of clone.querySelectorAll(
+              "script,style,noscript,svg,iframe,template,canvas"
+            )) {
+              node.remove();
+            }
+          }
+          let html = clone.innerHTML || "";
+          if (html.length > maxBytes) {
+            html = html.slice(0, maxBytes);
+          }
+          let innerText = (body.innerText || "").trim();
+          if (innerText.length > maxBytes) {
+            innerText = innerText.slice(0, maxBytes);
+          }
+          return {
+            title,
+            html,
+            innerText,
+            interactiveElements: [],
+            postBodySample: "",
+          };
+        },
+        { maxBytes: maxHtmlBytes }
+      );
+      return {
+        ok: true,
+        final_url: finalUrl,
+        status,
+        content_type: contentType,
+        title: rawExtracted.title || "",
+        html: rawExtracted.html || "",
+        inner_text: rawExtracted.innerText || "",
+        interactive_elements: [],
+        blocked_requests: Array.from(blockedRequestsMap.values()),
       };
     }
 

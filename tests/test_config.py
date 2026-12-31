@@ -413,7 +413,9 @@ def test_serve_config_web_search_options(tmp_path):
         """
 [server]
 web_search = true
-web_search_backend = "searxng"
+web_search_backend = "browser"
+web_search_browser_engines = ["google_web", "bing_web"]
+web_search_region = "fi-fi"
 web_search_searxng_url = "http://127.0.0.1:8888"
 web_search_brave_api_key = "brave-tok"
 
@@ -424,7 +426,9 @@ model = "./demo.rkllm"
     )
     cfg = load_serve_config(cfg_file)
     assert cfg.web_search is True
-    assert cfg.web_search_backend == "searxng"
+    assert cfg.web_search_backend == "browser"
+    assert cfg.web_search_browser_engines == ("google_web", "bing_web")
+    assert cfg.web_search_region == "fi-fi"
     assert cfg.web_search_searxng_url == "http://127.0.0.1:8888"
     assert cfg.web_search_brave_api_key == "brave-tok"
 
@@ -441,6 +445,20 @@ model = "./demo.rkllm"
     )
     with pytest.raises(ConfigError):
         load_serve_config(bad_cfg)
+
+    bad_eng_cfg = tmp_path / "bad-search-engines.toml"
+    bad_eng_cfg.write_text(
+        """
+[server]
+web_search_browser_engines = ["unknown_engine"]
+
+[models.demo]
+model = "./demo.rkllm"
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError):
+        load_serve_config(bad_eng_cfg)
 
 
 def test_serve_config_webui_title(tmp_path):

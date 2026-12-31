@@ -250,13 +250,48 @@
       }
       window.addEventListener("resize", scheduleAutoResizeComposer);
 
-      // --- Swipe-left-to-delete for sidebar chat rows (touch + pointer) ---
+      // --- Swipe-left-to-delete for sidebar chat rows (unified touch + non-touch pointer) ---
       const SWIPE_REVEAL_WIDTH = 84;
       const SWIPE_SLOP = 8;
       let activeSwipe = null;
       let openSwipeWrap = null;
       let suppressSwipeClickUntil = 0;
       const swipeCloseTimers = new WeakMap();
+      let activeDrawerSwipe = null;
+      let suppressDrawerClickUntil = 0;
+
+      function closestElement(node) {
+        if (node instanceof Element) return node;
+        return node && node.parentElement ? node.parentElement : null;
+      }
+
+      function findChatSwipeWrap(target, clientY) {
+        if (!target || !target.closest) return null;
+        const direct = target.closest(".chat-item-swipe");
+        if (direct) return direct;
+        const chatList = target.closest(".chat-list");
+        if (!chatList || typeof clientY !== "number") return null;
+        const wraps = chatList.querySelectorAll(".chat-item-swipe");
+        for (let i = 0; i < wraps.length; i++) {
+          const rect = wraps[i].getBoundingClientRect();
+          if (clientY >= rect.top - 4 && clientY <= rect.bottom + 4) {
+            return wraps[i];
+          }
+        }
+        return null;
+      }
+
+      function clearDrawerDragStyles(s) {
+        if (!s) return;
+        if (s.sidebar) {
+          delete s.sidebar.dataset.drawerDragging;
+          s.sidebar.style.removeProperty("--drawer-x");
+        }
+        if (s.backdrop) {
+          delete s.backdrop.dataset.drawerDragging;
+          s.backdrop.style.removeProperty("--drawer-backdrop-opacity");
+        }
+      }
 
       function closeSwipeItem(wrap) {
         if (!wrap) return;
@@ -284,41 +319,27 @@
         swipeCloseTimers.set(wrap, timer);
       }
 
-      document.addEventListener("pointerdown", (ev) => {
-        if (ev.isPrimary === false) return;
-        if (ev.pointerType === "mouse" && ev.button !== 0) return;
-
-        if (openSwipeWrap && !openSwipeWrap.isConnected) {
-          openSwipeWrap = null;
+      function beginChatSwipe(wrap, info) {
+        if (activeDrawerSwipe) {
+          clearDrawerDragStyles(activeDrawerSwipe);
+          activeDrawerSwipe = null;
         }
-        const wrap = ev.target && ev.target.closest ? ev.target.closest(".chat-item-swipe") : null;
-        if (openSwipeWrap && openSwipeWrap !== wrap) {
-          closeSwipeItem(openSwipeWrap);
-        }
-        if (!wrap) return;
-        if (wrap.dataset.swipeDisabled === "true" || wrap.dataset.swipeState === "deleting") {
-          return;
-        }
-        if (ev.target.closest(".chat-item-swipe-action")) {
-          if (openSwipeWrap === wrap) openSwipeWrap = null;
-          return;
-        }
-
         const prevTimer = swipeCloseTimers.get(wrap);
         if (prevTimer) {
           clearTimeout(prevTimer);
           swipeCloseTimers.delete(wrap);
         }
-
         const wasOpen = wrap.dataset.swipeState === "open";
         const width = wrap.getBoundingClientRect().width || 280;
         const baseOffset = wasOpen ? -SWIPE_REVEAL_WIDTH : 0;
         activeSwipe = {
           wrap,
           chatId: wrap.dataset.chatId || "",
-          pointerId: ev.pointerId,
-          startX: ev.clientX,
-          startY: ev.clientY,
+          inputKind: info.inputKind,
+          pointerId: info.pointerId !== undefined ? info.pointerId : null,
+          touchId: info.touchId !== undefined ? info.touchId : null,
+          startX: info.clientX,
+          startY: info.clientY,
           startTime: performance.now(),
           wasOpen,
           baseOffset,
@@ -327,12 +348,12 @@
           locked: null,
           wasArmed: false
         };
-      });
+      }
 
-      document.addEventListener("pointermove", (ev) => {
-        if (!activeSwipe || ev.pointerId !== activeSwipe.pointerId) return;
-        const dx = ev.clientX - activeSwipe.startX;
-        const dy = ev.clientY - activeSwipe.startY;
+      function updateChatSwipe(clientX, clientY, ev, pointerCaptureId) {
+        if (!activeSwipe) return;
+        const dx = clientX - activeSwipe.startX;
+        const dy = clientY - activeSwipe.startY;
 
         if (activeSwipe.locked === null) {
           if (Math.hypot(dx, dy) < SWIPE_SLOP) return;
@@ -341,13 +362,15 @@
             return;
           }
           activeSwipe.locked = "horizontal";
-          try {
-            activeSwipe.wrap.setPointerCapture(ev.pointerId);
-          } catch (_) {}
+          if (pointerCaptureId !== null && pointerCaptureId !== undefined) {
+            try {
+              activeSwipe.wrap.setPointerCapture(pointerCaptureId);
+            } catch (_) {}
+          }
         }
 
         if (activeSwipe.locked !== "horizontal") return;
-        ev.preventDefault();
+        if (ev && ev.cancelable) ev.preventDefault();
 
         const offset = Math.max(-activeSwipe.width, Math.min(0, activeSwipe.baseOffset + dx));
         activeSwipe.currentOffset = offset;
@@ -362,17 +385,19 @@
         } else if (!armed) {
           activeSwipe.wasArmed = false;
         }
-      });
+      }
 
-      function finishChatSwipe(ev, cancelled) {
-        if (!activeSwipe || ev.pointerId !== activeSwipe.pointerId) return;
+      function finishChatSwipe(finalX, cancelled, pointerIdToRelease) {
+        if (!activeSwipe) return;
         const s = activeSwipe;
         activeSwipe = null;
-        try {
-          if (s.wrap.hasPointerCapture && s.wrap.hasPointerCapture(ev.pointerId)) {
-            s.wrap.releasePointerCapture(ev.pointerId);
-          }
-        } catch (_) {}
+        if (pointerIdToRelease !== null && pointerIdToRelease !== undefined) {
+          try {
+            if (s.wrap.hasPointerCapture && s.wrap.hasPointerCapture(pointerIdToRelease)) {
+              s.wrap.releasePointerCapture(pointerIdToRelease);
+            }
+          } catch (_) {}
+        }
 
         if (cancelled) {
           if (s.locked === "horizontal" || s.wasOpen) {
@@ -384,7 +409,7 @@
         if (s.locked === "horizontal") {
           suppressSwipeClickUntil = performance.now() + 350;
           const dt = Math.max(1, performance.now() - s.startTime);
-          const vx = (ev.clientX - s.startX) / dt;
+          const vx = (finalX - s.startX) / dt;
           const deleteThreshold = Math.max(132, s.width * 0.48);
           const fastDelete =
             (!s.wasOpen && s.currentOffset <= -80 && vx <= -0.65) ||
@@ -421,16 +446,60 @@
         }
       }
 
-      document.addEventListener("pointerup", (ev) => finishChatSwipe(ev, false));
-      document.addEventListener("pointercancel", (ev) => finishChatSwipe(ev, true));
+      document.addEventListener("pointerdown", (ev) => {
+        if (ev.pointerType === "touch") return;
+        if (ev.isPrimary === false) return;
+        if (ev.pointerType === "mouse" && ev.button !== 0) return;
+
+        if (openSwipeWrap && !openSwipeWrap.isConnected) {
+          openSwipeWrap = null;
+        }
+        const target = closestElement(ev.target);
+        const wrap = findChatSwipeWrap(target, ev.clientY);
+        if (openSwipeWrap && openSwipeWrap !== wrap) {
+          closeSwipeItem(openSwipeWrap);
+        }
+        if (!wrap) return;
+        if (wrap.dataset.swipeDisabled === "true" || wrap.dataset.swipeState === "deleting") {
+          return;
+        }
+        if (target && target.closest(".chat-item-swipe-action")) {
+          if (openSwipeWrap === wrap) openSwipeWrap = null;
+          return;
+        }
+        beginChatSwipe(wrap, {
+          inputKind: "pointer",
+          pointerId: ev.pointerId,
+          clientX: ev.clientX,
+          clientY: ev.clientY
+        });
+      });
+
+      document.addEventListener("pointermove", (ev) => {
+        if (ev.pointerType === "touch") return;
+        if (!activeSwipe || activeSwipe.inputKind !== "pointer" || ev.pointerId !== activeSwipe.pointerId) return;
+        updateChatSwipe(ev.clientX, ev.clientY, ev, ev.pointerId);
+      });
+
+      document.addEventListener("pointerup", (ev) => {
+        if (ev.pointerType === "touch") return;
+        if (!activeSwipe || activeSwipe.inputKind !== "pointer" || ev.pointerId !== activeSwipe.pointerId) return;
+        finishChatSwipe(ev.clientX, false, ev.pointerId);
+      });
+
+      document.addEventListener("pointercancel", (ev) => {
+        if (ev.pointerType === "touch") return;
+        if (!activeSwipe || activeSwipe.inputKind !== "pointer" || ev.pointerId !== activeSwipe.pointerId) return;
+        finishChatSwipe(ev.clientX, true, ev.pointerId);
+      });
 
       document.addEventListener("click", (ev) => {
+        const target = closestElement(ev.target);
         if (
           performance.now() < suppressSwipeClickUntil &&
-          ev.target &&
-          ev.target.closest &&
-          ev.target.closest(".chat-item-swipe") &&
-          !ev.target.closest(".chat-item-swipe-action")
+          target &&
+          target.closest(".chat-item-swipe") &&
+          !target.closest(".chat-item-swipe-action")
         ) {
           ev.preventDefault();
           ev.stopPropagation();
@@ -445,11 +514,8 @@
       }, true);
 
       // --- Interactive swipe-to-open & swipe-to-close for sidebar drawer ---
-      let activeDrawerSwipe = null;
-      let suppressDrawerClickUntil = 0;
-
       function hasHorizontallyScrollableAncestor(target, stopEl) {
-        let node = target instanceof Element ? target : null;
+        let node = closestElement(target);
         while (node && node !== stopEl) {
           const ox = window.getComputedStyle(node).overflowX;
           if (
@@ -464,27 +530,56 @@
         return false;
       }
 
-      function clearDrawerDragStyles(s) {
-        if (!s) return;
-        if (s.sidebar) {
-          delete s.sidebar.dataset.drawerDragging;
-          s.sidebar.style.removeProperty("--drawer-x");
+      function findTouchById(touchList, id) {
+        if (!touchList) return null;
+        for (let i = 0; i < touchList.length; i++) {
+          if (touchList[i].identifier === id) return touchList[i];
         }
-        if (s.backdrop) {
-          delete s.backdrop.dataset.drawerDragging;
-          s.backdrop.style.removeProperty("--drawer-backdrop-opacity");
-        }
+        return null;
       }
 
       document.addEventListener("touchstart", (ev) => {
         if (!ev.touches || ev.touches.length !== 1) {
+          if (activeSwipe && activeSwipe.inputKind === "touch") {
+            finishChatSwipe(activeSwipe.startX, true, null);
+          }
           if (activeDrawerSwipe) {
             clearDrawerDragStyles(activeDrawerSwipe);
             activeDrawerSwipe = null;
           }
           return;
         }
-        if (activeSwipe) return;
+
+        const touch = ev.touches[0];
+        const target = closestElement(ev.target);
+        if (!target) return;
+
+        if (openSwipeWrap && !openSwipeWrap.isConnected) {
+          openSwipeWrap = null;
+        }
+        const chatWrap = findChatSwipeWrap(target, touch.clientY);
+        let dismissedOpenSwipe = false;
+        if (openSwipeWrap && openSwipeWrap !== chatWrap) {
+          closeSwipeItem(openSwipeWrap);
+          dismissedOpenSwipe = true;
+        }
+        if (chatWrap) {
+          if (chatWrap.dataset.swipeDisabled !== "true" && chatWrap.dataset.swipeState !== "deleting") {
+            if (target.closest(".chat-item-swipe-action")) {
+              if (openSwipeWrap === chatWrap) openSwipeWrap = null;
+              return;
+            }
+            beginChatSwipe(chatWrap, {
+              inputKind: "touch",
+              touchId: touch.identifier,
+              clientX: touch.clientX,
+              clientY: touch.clientY
+            });
+          }
+          return;
+        }
+        if (dismissedOpenSwipe || activeSwipe) return;
+
         if (document.querySelector(".shortcut-modal-backdrop, .sheet-backdrop, .lightbox-backdrop")) return;
         const sel = window.getSelection ? window.getSelection() : null;
         if (sel && !sel.isCollapsed && String(sel).length > 0) return;
@@ -492,13 +587,15 @@
         const sidebar = document.getElementById("sidebar-drawer");
         const backdrop = document.getElementById("sidebar-backdrop");
         const mainEl = document.getElementById("main-content");
-        const target = ev.target instanceof Element ? ev.target : null;
-        if (!sidebar || !backdrop || !target) return;
+        if (!sidebar || !backdrop) return;
 
         const wasOpen = sidebar.classList.contains("open");
         if (wasOpen) {
           if (openSwipeWrap) return;
-          if (target.closest('.chat-item-swipe[data-swipe-disabled="false"]')) return;
+          if (target.closest(".chat-panel, .chat-list, .chat-item-swipe")) return;
+          if (target.closest("input, textarea, select, [contenteditable='true'], [contenteditable='']")) {
+            return;
+          }
           if (!sidebar.contains(target) && !backdrop.contains(target)) return;
         } else {
           if (!mainEl || !mainEl.contains(target)) return;
@@ -509,7 +606,6 @@
         }
 
         const drawerWidth = sidebar.getBoundingClientRect().width || 300;
-        const touch = ev.touches[0];
         activeDrawerSwipe = {
           sidebar,
           backdrop,
@@ -527,6 +623,17 @@
       }, { passive: true });
 
       document.addEventListener("touchmove", (ev) => {
+        if (activeSwipe && activeSwipe.inputKind === "touch") {
+          if (!ev.touches || ev.touches.length !== 1) {
+            finishChatSwipe(activeSwipe.startX, true, null);
+            return;
+          }
+          const touch = findTouchById(ev.touches, activeSwipe.touchId) || ev.touches[0];
+          updateChatSwipe(touch.clientX, touch.clientY, ev, null);
+          return;
+        }
+        if (activeSwipe) return;
+
         const s = activeDrawerSwipe;
         if (!s) return;
         if (!ev.touches || ev.touches.length !== 1) {
@@ -596,8 +703,18 @@
         }
       }
 
-      document.addEventListener("touchend", () => finishDrawerSwipe(false), { passive: true });
-      document.addEventListener("touchcancel", () => finishDrawerSwipe(true), { passive: true });
+      function handleTouchEndOrCancel(ev, cancelled) {
+        if (activeSwipe && activeSwipe.inputKind === "touch") {
+          const touch = findTouchById(ev.changedTouches, activeSwipe.touchId);
+          if (touch || cancelled) {
+            finishChatSwipe(touch ? touch.clientX : activeSwipe.startX, cancelled, null);
+          }
+        }
+        finishDrawerSwipe(cancelled);
+      }
+
+      document.addEventListener("touchend", (ev) => handleTouchEndOrCancel(ev, false), { passive: true });
+      document.addEventListener("touchcancel", (ev) => handleTouchEndOrCancel(ev, true), { passive: true });
 
       document.addEventListener("click", (ev) => {
         if (performance.now() < suppressDrawerClickUntil) {
@@ -2680,7 +2797,8 @@
             files,
             availableTools,
             maxOutputChars,
-            promptLanguage
+            promptLanguage,
+            webSearchServices
           } = req;
           const outLimit = (typeof maxOutputChars === "number" && maxOutputChars >= 500) ? Math.floor(maxOutputChars) : 12000;
           const sandboxMaxChars = outLimit >= 12000 ? 24 * 1024 : outLimit;
@@ -2753,6 +2871,18 @@
                 ? parsedArgs.language.trim()
                 : (typeof promptLanguage === "string" && promptLanguage !== "auto" ? promptLanguage : "");
               if (reqLang) searchBody.language = reqLang;
+              if (typeof parsedArgs.time_range === "string" && parsedArgs.time_range.trim()) {
+                searchBody.time_range = parsedArgs.time_range.trim();
+              }
+              if (typeof parsedArgs.topic === "string" && parsedArgs.topic.trim()) {
+                searchBody.topic = parsedArgs.topic.trim();
+              }
+              if (typeof parsedArgs.region === "string" && parsedArgs.region.trim()) {
+                searchBody.region = parsedArgs.region.trim();
+              }
+              if (Array.isArray(webSearchServices)) {
+                searchBody.services = webSearchServices;
+              }
               const fetchCtrl = new AbortController();
               activeToolFetchController = fetchCtrl;
               let resp;
@@ -3597,6 +3727,9 @@
           }
           if (req && typeof req.promptLanguage === "string" && req.promptLanguage && req.promptLanguage !== "auto") {
             body.prompt_language = req.promptLanguage;
+          }
+          if (req && Array.isArray(req.webSearchServices)) {
+            body.web_search_services = req.webSearchServices;
           }
           if (req && typeof req.temperature === "number" && Number.isFinite(req.temperature)) {
             body.temperature = req.temperature;

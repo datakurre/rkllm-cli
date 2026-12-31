@@ -74,47 +74,63 @@
 }
 
 .empty-state {
-  margin: 4vh auto 0;
-  max-width: 560px;
+  margin: 8px auto 0;
+  max-width: 620px;
   text-align: center;
-  padding: 16px 12px;
+  padding: 6px 8px;
+}
+
+.empty-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 10px;
+}
+
+.empty-hero-head {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
 }
 
 .empty-logo {
-  width: 44px;
-  height: 44px;
-  border-radius: 10px;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  flex-shrink: 0;
 }
 
 .empty-state h1 {
-  font-size: 19px;
-  margin: 10px 0 4px;
+  font-size: 16px;
+  margin: 0;
   letter-spacing: -0.02em;
 }
 
-.empty-state p {
+.empty-subtitle {
   color: var(--text-muted);
-  margin: 0 0 12px;
-  font-size: 13px;
+  margin: 0;
+  font-size: 12.5px;
 }
 
 .meta-chips {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 6px;
-  margin-bottom: 16px;
+  gap: 5px;
+  margin: 0;
 }
 
 .chip {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--text-muted);
   background: var(--bg-card);
   border: 1px solid transparent;
-  padding: 3px 9px;
+  padding: 2px 8px;
   border-radius: 999px;
 }
 
@@ -123,7 +139,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin: 4px 0 10px;
+  margin: 2px 0 8px;
   text-align: left;
 }
 
@@ -142,10 +158,163 @@
   flex-wrap: wrap;
 }
 
+.shortcuts-search-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.shortcuts-search-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
+.shortcuts-search-icon {
+  position: absolute;
+  left: 10px;
+  color: var(--text-muted);
+  display: inline-flex;
+  pointer-events: none;
+}
+
+.shortcuts-search-input {
+  width: 100%;
+  background: var(--bg-elev);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 6px 28px 6px 30px;
+  font: inherit;
+  font-size: 13px;
+  outline: none;
+}
+
+.shortcuts-search-input:focus {
+  border-color: var(--accent);
+}
+
+.shortcuts-search-clear {
+  position: absolute;
+  right: 5px;
+}
+
+.shortcut-catalog-panel {
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  border-radius: 12px;
+  padding: 10px;
+  margin-bottom: 12px;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.shortcut-catalog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.shortcut-catalog-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 290px;
+  overflow-y: auto;
+}
+
+.shortcut-catalog-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 8px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  transition: border-color 0.15s ease;
+}
+
+.shortcut-catalog-item:hover {
+  border-color: var(--accent);
+}
+
+.shortcut-catalog-run {
+  flex: 1 1 auto;
+  min-width: 0;
+  background: transparent;
+  border: none;
+  padding: 0;
+  margin: 0;
+  text-align: left;
+  font: inherit;
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  cursor: pointer;
+}
+
+.shortcut-catalog-run.is-disabled,
+.shortcut-catalog-run:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.shortcut-catalog-preview {
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.shortcut-catalog-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.shortcut-catalog-tag {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+
+.shortcut-catalog-actions {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.shortcut-pin-btn.is-pinned {
+  color: var(--accent);
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.12);
+}
+
+.shortcuts-empty-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
 .shortcuts-empty-hint {
   font-size: 13px;
   color: var(--text-muted);
-  margin: 12px 0 4px;
+  margin: 8px 0 4px;
 }
 
 .starters {

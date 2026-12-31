@@ -6,7 +6,7 @@ import Json.Decode as Decode
 import Json.Encode as Encode
 import Msg exposing (Msg(..))
 import Ports exposing (attachJob, audioAction, saveState, scheduleToastDismiss, setThinkingTimer)
-import Shortcuts exposing (encodeShortcut, serverBookmarkDecoder)
+import Shortcuts exposing (encodeShortcut, serverBookmarkDecoder, serverShortcutDecoder, shortcutRequirementToString)
 import State exposing (activeConversation, effectiveApiKey, optionalField, serverCaps, updateConvMessage)
 import Types exposing (..)
 
@@ -215,6 +215,87 @@ deleteBookmarkCmd apiKey harnessToken bookmarkId bmTitle =
         }
 
 
+fetchSharedShortcutsCmd : String -> Cmd Msg
+fetchSharedShortcutsCmd apiKey =
+    Http.request
+        { method = "GET"
+        , headers = authHttpHeaders apiKey
+        , url = "/v1/shortcuts?limit=200"
+        , body = Http.emptyBody
+        , expect = Http.expectJson GotSharedShortcuts (optionalField "shortcuts" (Decode.list serverShortcutDecoder) [])
+        , timeout = Just 15000
+        , tracker = Nothing
+        }
+
+
+postShortcutCmd : String -> String -> Bool -> { title : String, prompt : String, requirement : ShortcutRequirement, tags : List String } -> Cmd Msg
+postShortcutCmd apiKey harnessToken pinOnSave payload =
+    Http.request
+        { method = "POST"
+        , headers = harnessHttpHeaders harnessToken apiKey
+        , url = "/v1/shortcuts"
+        , body =
+            Http.jsonBody
+                (Encode.object
+                    [ ( "title", Encode.string payload.title )
+                    , ( "prompt", Encode.string payload.prompt )
+                    , ( "requirement", Encode.string (shortcutRequirementToString payload.requirement) )
+                    , ( "tags", Encode.list Encode.string payload.tags )
+                    ]
+                )
+        , expect = Http.expectJson (GotSavedShortcut pinOnSave) (Decode.field "shortcut" serverShortcutDecoder)
+        , timeout = Just 15000
+        , tracker = Nothing
+        }
+
+
+putShortcutCmd : String -> String -> String -> Bool -> { title : String, prompt : String, requirement : ShortcutRequirement, tags : List String } -> Cmd Msg
+putShortcutCmd apiKey harnessToken shortcutId pinOnSave payload =
+    Http.request
+        { method = "PUT"
+        , headers = harnessHttpHeaders harnessToken apiKey
+        , url = "/v1/shortcuts/" ++ shortcutId
+        , body =
+            Http.jsonBody
+                (Encode.object
+                    [ ( "title", Encode.string payload.title )
+                    , ( "prompt", Encode.string payload.prompt )
+                    , ( "requirement", Encode.string (shortcutRequirementToString payload.requirement) )
+                    , ( "tags", Encode.list Encode.string payload.tags )
+                    ]
+                )
+        , expect = Http.expectJson (GotSavedShortcut pinOnSave) (Decode.field "shortcut" serverShortcutDecoder)
+        , timeout = Just 15000
+        , tracker = Nothing
+        }
+
+
+deleteShortcutCmd : String -> String -> String -> String -> Cmd Msg
+deleteShortcutCmd apiKey harnessToken shortcutId scTitle =
+    Http.request
+        { method = "DELETE"
+        , headers = harnessHttpHeaders harnessToken apiKey
+        , url = "/v1/shortcuts/" ++ shortcutId
+        , body = Http.emptyBody
+        , expect = Http.expectWhatever (GotDeletedShortcut shortcutId scTitle)
+        , timeout = Just 15000
+        , tracker = Nothing
+        }
+
+
+postShortcutUseCmd : String -> String -> String -> Cmd Msg
+postShortcutUseCmd apiKey harnessToken shortcutId =
+    Http.request
+        { method = "POST"
+        , headers = harnessHttpHeaders harnessToken apiKey
+        , url = "/v1/shortcuts/" ++ shortcutId ++ "/use"
+        , body = Http.emptyBody
+        , expect = Http.expectWhatever GotShortcutUseRecorded
+        , timeout = Just 15000
+        , tracker = Nothing
+        }
+
+
 postSelectModel : String -> String -> Cmd Msg
 postSelectModel apiKey targetModel =
     let
@@ -261,19 +342,12 @@ persist : Model -> Cmd Msg
 persist model =
     saveState
         (Encode.object
-            ([ ( "conversations", Encode.list encodeConversation model.conversations )
-             , ( "activeId", Encode.string model.activeId )
-             , ( "settings", encodeSettings model.settings )
-             , ( "openTabIds", Encode.list Encode.string model.openTabIds )
-             ]
-                ++ (case model.customShortcuts of
-                        Just list ->
-                            [ ( "shortcuts", Encode.list encodeShortcut list ) ]
-
-                        Nothing ->
-                            [ ( "shortcuts", Encode.null ) ]
-                   )
-            )
+            [ ( "conversations", Encode.list encodeConversation model.conversations )
+            , ( "activeId", Encode.string model.activeId )
+            , ( "settings", encodeSettings model.settings )
+            , ( "openTabIds", Encode.list Encode.string model.openTabIds )
+            , ( "shortcuts", Encode.list encodeShortcut model.pinnedShortcuts )
+            ]
         )
 
 

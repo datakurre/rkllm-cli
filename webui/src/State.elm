@@ -425,6 +425,7 @@ serverCaps model =
             , webFetchBrowser = h.webFetchBrowser
             , webSearch = h.webSearch
             , webSearchBackend = h.webSearchBackend
+            , webSearchServices = h.webSearchServices
             , pyodide = h.pyodide
             , pyodideCacheMode = h.pyodideCacheMode
             , serverPyodide = h.serverPyodide
@@ -442,6 +443,7 @@ serverCaps model =
             , webFetchBrowser = False
             , webSearch = True
             , webSearchBackend = "ddg"
+            , webSearchServices = []
             , pyodide = True
             , pyodideCacheMode = "disabled"
             , serverPyodide = False
@@ -467,22 +469,57 @@ hasActiveCapabilities model =
 
 isAllowAllTools : Model -> Bool
 isAllowAllTools model =
+    not model.settings.confirmWebFetch
+
+
+effectiveSearchServices : Model -> List SearchServiceInfo
+effectiveSearchServices model =
     let
-        caps =
-            serverCaps model
+        serverList =
+            (serverCaps model).webSearchServices
 
-        s =
-            model.settings
-
-        hasWeb =
-            caps.webFetch || caps.webSearch
-
-        hasAnyTool =
-            hasWeb || caps.pyodide
+        prefs =
+            model.settings.webSearchServices
     in
-    hasAnyTool
-        && (not hasWeb || (s.enableWebFetch && not s.confirmWebFetch))
-        && (not caps.pyodide || s.enablePySandbox)
+    if List.isEmpty serverList then
+        []
+
+    else if List.isEmpty prefs then
+        serverList
+
+    else
+        let
+            findServer sid =
+                List.filter (\s -> s.id == sid) serverList |> List.head
+
+            orderedSaved =
+                List.filterMap
+                    (\pref ->
+                        findServer pref.id
+                            |> Maybe.map (\srv -> { srv | enabled = pref.enabled })
+                    )
+                    prefs
+
+            savedIds =
+                List.map .id orderedSaved
+
+            remaining =
+                List.filter (\srv -> not (List.member srv.id savedIds)) serverList
+        in
+        orderedSaved ++ remaining
+
+
+enabledSearchServiceIds : Model -> Maybe (List String)
+enabledSearchServiceIds model =
+    if List.isEmpty model.settings.webSearchServices then
+        Nothing
+
+    else
+        Just
+            (effectiveSearchServices model
+                |> List.filter .enabled
+                |> List.map .id
+            )
 
 
 sidebarBrandTitle : Model -> String

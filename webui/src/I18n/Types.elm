@@ -1,13 +1,4 @@
-module I18n.Types exposing (DefaultShortcutSpec, SkippedFileReason(..), Translations)
-
-
-type alias DefaultShortcutSpec =
-    { id : String
-    , title : String
-    , prompt : String
-    , requirement : String
-    , capability : Maybe String
-    }
+module I18n.Types exposing (SkippedFileReason(..), Translations)
 
 
 type SkippedFileReason
@@ -116,7 +107,6 @@ type alias Translations =
     , hiddenBatchOnlyHint : Int -> String
     , allowAllTools : String
     , allowAllToolsTooltip : String
-    , confirmWebFetch : String
     , autoTrimContext : String
     , autoTrimContextTooltip : String
     , systemPrompt : String
@@ -131,7 +121,15 @@ type alias Translations =
     , helpLanguage : String
     , helpTheme : String
     , helpAllowAllTools : String
-    , helpConfirmWebFetch : String
+    , webSearchServicesLabel : String
+    , helpWebSearchServices : String
+    , webSearchServicesReset : String
+    , webSearchServiceMoveUp : String
+    , webSearchServiceMoveDown : String
+    , webSearchServicesAllDisabled : String
+    , webSearchServiceKindBrowser : String
+    , webSearchServiceKindApi : String
+    , webSearchServiceKindHttp : String
     , helpAutoTrimContext : String
     , helpTemperature : String
     , helpMaxTokens : String
@@ -168,12 +166,26 @@ type alias Translations =
     -- Empty state & shortcuts
     , emptySubtitle : String
     , ctxChip : Int -> String
-    , defaultShortcuts : List DefaultShortcutSpec
     , shortcutsHeading : String
     , shortcutNewBtn : String
     , shortcutEditModeBtn : String
     , shortcutDoneEditingBtn : String
-    , shortcutResetDefaultsBtn : String
+    , shortcutBrowseCatalogBtn : String
+    , shortcutCatalogHeading : String
+    , shortcutCatalogSearchPlaceholder : String
+    , shortcutCatalogEmpty : String
+    , shortcutCatalogNoMatches : String
+    , shortcutCatalogPinAria : String -> String
+    , shortcutCatalogUnpinAria : String -> String
+    , shortcutUnpinAria : String -> String
+    , shortcutPinnedNotice : String -> String
+    , shortcutUnpinnedNotice : String
+    , shortcutDeletedNotice : String -> String
+    , shortcutSaveFailed : String
+    , shortcutDeleteFailed : String
+    , shortcutTagsField : String
+    , shortcutTagsPlaceholder : String
+    , shortcutPinOnSaveLabel : String
     , shortcutReqNone : String
     , shortcutReqText : String
     , shortcutReqAttachment : String
@@ -220,6 +232,7 @@ type alias Translations =
     , shortcutCompressFailed : String
     , shortcutSavedNotice : String -> String
     , shortcutEmptyListHint : String
+    , shortcutBrowseEmptyBtn : String
 
     -- Message view
     , attachedPhotoAlt : String
@@ -475,7 +488,6 @@ type alias Translations =
     , bookmarkSaveFailed : String
     , shortcutAlsoBookmarkLabel : String
     , shortcutAlsoBookmarkHint : String
-    , bookmarkCountBadge : Int -> String
     , downloadRaw : String
     , downloadImage : String
     , downloadOriginal : String

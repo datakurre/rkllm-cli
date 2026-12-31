@@ -38,6 +38,30 @@ persistedStateDecoder =
         (optionalField "shortcuts" (Decode.nullable (Decode.list shortcutDecoder)) Nothing)
 
 
+searchServicePrefDecoder : Decoder SearchServicePref
+searchServicePrefDecoder =
+    Decode.map2 SearchServicePref
+        (Decode.field "id" Decode.string)
+        (optionalField "enabled" Decode.bool True)
+
+
+searchServiceInfoDecoder : Decoder SearchServiceInfo
+searchServiceInfoDecoder =
+    Decode.map4 SearchServiceInfo
+        (Decode.field "id" Decode.string)
+        (optionalField "label" Decode.string "")
+        (optionalField "kind" Decode.string "browser")
+        (optionalField "enabled" Decode.bool True)
+
+
+encodeSearchServicePref : SearchServicePref -> Encode.Value
+encodeSearchServicePref pref =
+    Encode.object
+        [ ( "id", Encode.string pref.id )
+        , ( "enabled", Encode.bool pref.enabled )
+        ]
+
+
 settingsDecoder : Decoder Settings
 settingsDecoder =
     Decode.succeed Settings
@@ -56,6 +80,7 @@ settingsDecoder =
         |> andMap (optionalField "language" Decode.string defaultSettings.language)
         |> andMap (optionalField "promptLanguage" Decode.string defaultSettings.promptLanguage)
         |> andMap (optionalField "autoReadback" Decode.bool defaultSettings.autoReadback)
+        |> andMap (optionalField "webSearchServices" (Decode.list searchServicePrefDecoder) defaultSettings.webSearchServices)
 
 
 skippedFileDecoder : Decoder ( String, SkippedFileReason )
@@ -277,8 +302,12 @@ healthDecoder =
         |> andMap (optionalField "web_fetch_browser" Decode.bool False)
         |> andMap (optionalField "web_search" Decode.bool False)
         |> andMap (optionalField "web_search_backend" Decode.string "ddg")
+        |> andMap (optionalField "web_search_services" (Decode.list searchServiceInfoDecoder) [])
+        |> andMap (optionalField "web_search_region" Decode.string "")
         |> andMap (optionalField "bookmarks" Decode.bool False)
         |> andMap (optionalField "bookmarks_count" Decode.int 0)
+        |> andMap (optionalField "shortcuts" Decode.bool False)
+        |> andMap (optionalField "shortcuts_count" Decode.int 0)
         |> andMap (optionalField "pyodide" Decode.bool False)
         |> andMap (optionalField "pyodide_cache_mode" Decode.string "disabled")
         |> andMap (optionalField "server_pyodide" Decode.bool False)
@@ -625,6 +654,7 @@ encodeSettings s =
         , ( "language", Encode.string s.language )
         , ( "promptLanguage", Encode.string s.promptLanguage )
         , ( "autoReadback", Encode.bool s.autoReadback )
+        , ( "webSearchServices", Encode.list encodeSearchServicePref s.webSearchServices )
         ]
 
 
@@ -795,6 +825,7 @@ encodeTranscriptExport fmt model =
                 , ( "enableWebFetch", Encode.bool s.enableWebFetch )
                 , ( "enablePySandbox", Encode.bool s.enablePySandbox )
                 , ( "confirmWebFetch", Encode.bool s.confirmWebFetch )
+                , ( "webSearchServices", Encode.list encodeSearchServicePref s.webSearchServices )
                 ]
           )
         , ( "health", encodeHealthVal )
@@ -1012,6 +1043,7 @@ encodeStreamRequest :
     , maxOutputChars : Int
     , currentDateLabel : String
     , forceSynthesis : Bool
+    , webSearchServices : Maybe (List String)
     }
     -> Encode.Value
 encodeStreamRequest req =
@@ -1200,6 +1232,11 @@ encodeStreamRequest req =
         , ( "confirmWebTools", Encode.bool req.settings.confirmWebFetch )
         , ( "maxOutputChars", Encode.int req.maxOutputChars )
         , ( "promptLanguage", Encode.string req.settings.promptLanguage )
+        , ( "webSearchServices"
+          , req.webSearchServices
+                |> Maybe.map (Encode.list Encode.string)
+                |> Maybe.withDefault Encode.null
+          )
         , ( "messages", Encode.list identity (systemMessages ++ historyMessages) )
         , ( "tools", Encode.list identity req.tools )
         , ( "attachedTextFiles"

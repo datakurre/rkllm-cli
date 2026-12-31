@@ -38,6 +38,17 @@ type alias Shortcut =
     }
 
 
+type alias ServerShortcut =
+    { id : String
+    , title : String
+    , prompt : String
+    , requirement : ShortcutRequirement
+    , capability : Maybe String
+    , tags : List String
+    , useCount : Int
+    }
+
+
 type alias ServerBookmark =
     { id : String
     , url : String
@@ -77,6 +88,11 @@ type alias ShortcutModalState =
     , title : String
     , prompt : String
     , requirement : ShortcutRequirement
+    , tagsText : String
+    , pinToSpringboard : Bool
+    , editingShared : Bool
+    , saving : Bool
+    , error : Maybe String
     , compressing : Bool
     , compressError : Maybe String
     , refineInstruction : String
@@ -98,6 +114,20 @@ type alias PersistedState =
     }
 
 
+type alias SearchServiceInfo =
+    { id : String
+    , label : String
+    , kind : String
+    , enabled : Bool
+    }
+
+
+type alias SearchServicePref =
+    { id : String
+    , enabled : Bool
+    }
+
+
 type alias Settings =
     { systemPrompt : String
     , enableThinking : Bool
@@ -114,6 +144,7 @@ type alias Settings =
     , language : String
     , promptLanguage : String
     , autoReadback : Bool
+    , webSearchServices : List SearchServicePref
     }
 
 
@@ -432,8 +463,12 @@ type alias HealthInfo =
     , webFetchBrowser : Bool
     , webSearch : Bool
     , webSearchBackend : String
+    , webSearchServices : List SearchServiceInfo
+    , webSearchRegion : String
     , bookmarks : Bool
     , bookmarksCount : Int
+    , shortcuts : Bool
+    , shortcutsCount : Int
     , pyodide : Bool
     , pyodideCacheMode : String
     , serverPyodide : Bool
@@ -560,7 +595,11 @@ type alias Model =
     , speakingMessageId : Maybe Int
     , radioLoadingMessageId : Maybe Int
     , radioAudios : Dict Int RadioAudioClip
-    , customShortcuts : Maybe (List Shortcut)
+    , pinnedShortcuts : List Shortcut
+    , sharedShortcuts : List ServerShortcut
+    , sharedShortcutsLoading : Bool
+    , shortcutCatalogQuery : String
+    , shortcutCatalogOpen : Bool
     , shortcutsEditMode : Bool
     , armedShortcut : Maybe Shortcut
     , armedShortcutInputs : Dict String String
@@ -581,17 +620,18 @@ defaultSettings =
     , enableThinking = True
     , temperature = ""
     , maxTokens = ""
-    , thinkingBudget = "512"
+    , thinkingBudget = ""
     , apiKey = ""
     , rememberApiKey = False
     , enableWebFetch = True
     , enablePySandbox = True
-    , confirmWebFetch = True
+    , confirmWebFetch = False
     , autoTrimContext = True
     , theme = "auto"
     , language = "auto"
     , promptLanguage = "auto"
     , autoReadback = False
+    , webSearchServices = []
     }
 
 type alias ServerCaps =
@@ -600,6 +640,7 @@ type alias ServerCaps =
     , webFetchBrowser : Bool
     , webSearch : Bool
     , webSearchBackend : String
+    , webSearchServices : List SearchServiceInfo
     , pyodide : Bool
     , pyodideCacheMode : String
     , serverPyodide : Bool

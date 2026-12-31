@@ -1,6 +1,6 @@
 module Update exposing (update)
 
-import Api exposing (attachPendingJobsCmd, clearThinkingTimer, fetchBookmarksCmd, fetchHealth, persist, postClearKvCache, postSelectModel, showToast, updateSettings)
+import Api exposing (attachPendingJobsCmd, clearThinkingTimer, fetchBookmarksCmd, fetchHealth, fetchSharedShortcutsCmd, persist, postClearKvCache, postSelectModel, showToast, updateSettings)
 import Codec exposing (attachedFileDecoder, attachedPhotoDecoder, encodeTranscriptExport, healthPollDecoder, persistedStateDecoder, preparedChatFilesDecoder, pyodideAvailableDecoder, skippedFileDecoder, stagedFileDecoder)
 import Dict
 import I18n
@@ -9,7 +9,7 @@ import Json.Encode as Encode
 import Msg exposing (Msg(..))
 import Ports exposing (attachJob, audioAction, batchAction, copyText, downloadContent, downloadTranscript, fetchPyodideAvailable, pickFiles, pickPhotos, removeBinaryFile, resetPythonSandbox, scrollBottom, smoothScrollBottom, stagedFileAction)
 import Set
-import State exposing (activeConversation, activeLang, activeTranslations, allModelCapabilities, canSwitchChat, conversationById, conversationTitle, defaultBatchLanguageFor, effectiveApiKey, inferPresetForStaged, isAnyConvPending, isBusy, lastAssistantToolCalls, newConversation, preferredVisionModel, serverCaps, touchConvUpdatedAt)
+import State exposing (activeConversation, activeLang, activeTranslations, allModelCapabilities, canSwitchChat, conversationById, conversationTitle, defaultBatchLanguageFor, effectiveApiKey, effectiveSearchServices, inferPresetForStaged, isAnyConvPending, isBusy, lastAssistantToolCalls, newConversation, preferredVisionModel, serverCaps, touchConvUpdatedAt)
 import Tools exposing (isSafeDataImageUrl, sanitizeDownloadFilename)
 import Types exposing (..)
 import Update.Audio
@@ -43,8 +43,15 @@ update msg model =
 
                     else
                         Cmd.none
+
+                scCmd =
+                    if info.shortcuts && not model.sharedShortcutsLoading && (List.isEmpty model.sharedShortcuts || info.shortcutsCount /= List.length model.sharedShortcuts) then
+                        fetchSharedShortcutsCmd (effectiveApiKey nextModel)
+
+                    else
+                        Cmd.none
             in
-            ( nextModel, Cmd.batch [ pyCmd, bmCmd ] )
+            ( nextModel, Cmd.batch [ pyCmd, bmCmd, scCmd ] )
 
         GotHealth (Err _) ->
             ( { model | health = HealthError HealthDisconnected }, Cmd.none )
@@ -77,8 +84,15 @@ update msg model =
 
                             else
                                 Cmd.none
+
+                        scCmd =
+                            if info.shortcuts && not model.sharedShortcutsLoading && info.shortcutsCount /= List.length model.sharedShortcuts then
+                                fetchSharedShortcutsCmd (effectiveApiKey nextModel)
+
+                            else
+                                Cmd.none
                     in
-                    ( nextModel, Cmd.batch [ pyCmd, bmCmd ] )
+                    ( nextModel, Cmd.batch [ pyCmd, bmCmd, scCmd ] )
 
                 Ok Nothing ->
                     ( { model | health = HealthError HealthOffline }, Cmd.none )
@@ -188,13 +202,40 @@ update msg model =
         OpenEditShortcutModal _ ->
             Update.Shortcuts.handleShortcutMsg msg model
 
-        DeleteShortcut _ ->
+        OpenEditSharedShortcutModal _ ->
+            Update.Shortcuts.handleShortcutMsg msg model
+
+        PinCatalogShortcut _ ->
+            Update.Shortcuts.handleShortcutMsg msg model
+
+        UnpinShortcut _ ->
             Update.Shortcuts.handleShortcutMsg msg model
 
         MoveShortcut _ _ ->
             Update.Shortcuts.handleShortcutMsg msg model
 
-        ResetDefaultShortcuts ->
+        DeleteSharedShortcut _ ->
+            Update.Shortcuts.handleShortcutMsg msg model
+
+        RefreshSharedShortcuts ->
+            Update.Shortcuts.handleShortcutMsg msg model
+
+        GotSharedShortcuts _ ->
+            Update.Shortcuts.handleShortcutMsg msg model
+
+        GotSavedShortcut _ _ ->
+            Update.Shortcuts.handleShortcutMsg msg model
+
+        GotDeletedShortcut _ _ _ ->
+            Update.Shortcuts.handleShortcutMsg msg model
+
+        GotShortcutUseRecorded _ ->
+            Update.Shortcuts.handleShortcutMsg msg model
+
+        UpdateShortcutCatalogQuery _ ->
+            Update.Shortcuts.handleShortcutMsg msg model
+
+        ToggleShortcutCatalog ->
             Update.Shortcuts.handleShortcutMsg msg model
 
         UpdateShortcutModalTitle _ ->
@@ -204,6 +245,12 @@ update msg model =
             Update.Shortcuts.handleShortcutMsg msg model
 
         UpdateShortcutModalReq _ ->
+            Update.Shortcuts.handleShortcutMsg msg model
+
+        UpdateShortcutModalTags _ ->
+            Update.Shortcuts.handleShortcutMsg msg model
+
+        ToggleShortcutModalPin ->
             Update.Shortcuts.handleShortcutMsg msg model
 
         UpdateShortcutRefineText _ ->
@@ -1091,9 +1138,6 @@ update msg model =
         TogglePySandbox ->
             updateSettings (\s -> { s | enablePySandbox = not s.enablePySandbox }) model
 
-        ToggleConfirmWebFetch ->
-            updateSettings (\s -> { s | confirmWebFetch = not s.confirmWebFetch }) model
-
         ToggleAutoTrimContext ->
             updateSettings (\s -> { s | autoTrimContext = not s.autoTrimContext }) model
 
@@ -1105,6 +1149,86 @@ update msg model =
 
         ToggleAllowAllTools ->
             Update.Chat.handleChatMsg msg model
+
+        ToggleSearchService sid ->
+            let
+                updatedList =
+                    effectiveSearchServices model
+                        |> List.map
+                            (\svc ->
+                                { id = svc.id
+                                , enabled =
+                                    if svc.id == sid then
+                                        not svc.enabled
+
+                                    else
+                                        svc.enabled
+                                }
+                            )
+            in
+            updateSettings (\s -> { s | webSearchServices = updatedList }) model
+
+        MoveSearchService sid delta ->
+            let
+                currentList =
+                    effectiveSearchServices model
+                        |> List.map (\svc -> { id = svc.id, enabled = svc.enabled })
+
+                indexed =
+                    List.indexedMap Tuple.pair currentList
+
+                maybeIdx =
+                    indexed
+                        |> List.filter (\( _, item ) -> item.id == sid)
+                        |> List.head
+                        |> Maybe.map Tuple.first
+            in
+            case maybeIdx of
+                Nothing ->
+                    ( model, Cmd.none )
+
+                Just idx ->
+                    let
+                        targetIdx =
+                            idx + delta
+                    in
+                    if targetIdx < 0 || targetIdx >= List.length currentList then
+                        ( model, Cmd.none )
+
+                    else
+                        let
+                            lo =
+                                min idx targetIdx
+
+                            hi =
+                                max idx targetIdx
+
+                            atPos pos =
+                                List.drop pos currentList |> List.head
+
+                            reordered =
+                                case ( atPos lo, atPos hi ) of
+                                    ( Just itemLo, Just itemHi ) ->
+                                        List.indexedMap
+                                            (\i item ->
+                                                if i == lo then
+                                                    itemHi
+
+                                                else if i == hi then
+                                                    itemLo
+
+                                                else
+                                                    item
+                                            )
+                                            currentList
+
+                                    _ ->
+                                        currentList
+                        in
+                        updateSettings (\s -> { s | webSearchServices = reordered }) model
+
+        ResetSearchServices ->
+            updateSettings (\s -> { s | webSearchServices = [] }) model
 
         UpdateSystemPrompt val ->
             updateSettings (\s -> { s | systemPrompt = val }) model
@@ -1173,6 +1297,7 @@ update msg model =
                             , activeId = safeActive
                             , openTabIds = synced.openTabIds
                             , settings = mergedSettings
+                            , pinnedShortcuts = Maybe.withDefault model.pinnedShortcuts synced.shortcuts
                           }
                         , Cmd.none
                         )
