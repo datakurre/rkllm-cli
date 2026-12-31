@@ -643,10 +643,22 @@ def render_dashboard(
             oldest_ms = float(q_obj.get("oldest_wait_ms") or 0.0)
             if oldest_ms >= 1000.0:
                 q_detail += f" (wait {_fmt_ms(oldest_ms)})"
+        res_list = h.get("resident_models")
+        res_tag = (
+            f"  res={len(res_list)}"
+            if isinstance(res_list, list) and len(res_list) > 1
+            else ""
+        )
+        vis_mode = h.get("vision_mode")
+        vis_tag = (
+            f"  vis={vis_mode}({int(h.get('vision_loaded_count') or 0)})"
+            if vis_mode
+            else ""
+        )
         lines.append(
             f"  Server  {h.get('model', '?')}  [{state}, {q_detail}]  "
             f"ctx={h.get('max_context_len', '?')}  tpl={h.get('chat_template', '?')}  "
-            f"ckpt={'on' if h.get('checkpoint') else 'off'}{cache_tag}  "
+            f"ckpt={'on' if h.get('checkpoint') else 'off'}{cache_tag}{res_tag}{vis_tag}  "
             f"webui={'on' if h.get('webui') else 'off'}"
         )
         lines.extend(_format_server_stats_lines(h, color=color))

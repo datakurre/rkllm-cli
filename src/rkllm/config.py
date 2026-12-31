@@ -185,10 +185,13 @@ class ModelProfile:
     vision_mode: str = "auto"
     vision_core_num: int = 3
     vision_keep_loaded: bool = True
+    vision_preload: bool | None = None
     vision_separated: bool = False
     audio_model_path: str | None = None
     audio_core_num: int = 3
     audio_keep_loaded: bool = True
+    keep_loaded: bool = False
+    estimated_mem_mb: int | None = None
     interactive: bool = True
     base_domain_id: int | None = None
     image_start: str | None = None
@@ -270,10 +273,56 @@ class ServeFileConfig:
     vision_mode: str | None = None
     vision_core_num: int | None = None
     vision_keep_loaded: bool | None = None
+    vision_preload: bool | None = None
     vision_batch_max_mb: int | None = None
+    memory_reserve_mb: int | None = None
+    resident_models: str | None = None
+    preload_models: list[str] = field(default_factory=list)
+    preload_asr: bool | None = None
+    preload_tts: bool | None = None
 
 
 ALLOWED_VISION_MODES = ("auto", "coexist", "exclusive")
+
+
+def normalize_resident_models(value: Any) -> tuple[str, int]:
+    """Normalize `resident_models` into `(mode, max_count)`.
+
+    Returns `("single", 1)` for single-model mode, `("auto", 0)` for RAM-bounded
+    automatic residency, or `("auto", N)` for an explicit cap `N >= 2`.
+    """
+    if value is None:
+        return ("single", 1)
+    if isinstance(value, bool):
+        raise ConfigError(
+            "Invalid resident_models boolean value; expected 'single', 'auto', or a positive integer."
+        )
+    if isinstance(value, int):
+        if value < 0:
+            raise ConfigError("resident_models integer must be >= 0.")
+        if value == 0:
+            return ("auto", 0)
+        if value == 1:
+            return ("single", 1)
+        return ("auto", value)
+    raw = str(value).strip().lower()
+    if not raw or raw == "single":
+        return ("single", 1)
+    if raw == "auto":
+        return ("auto", 0)
+    try:
+        num = int(raw)
+    except ValueError as exc:
+        raise ConfigError(
+            f"Invalid resident_models '{value}'; expected 'single', 'auto', or a positive integer."
+        ) from exc
+    if num < 0:
+        raise ConfigError("resident_models integer must be >= 0.")
+    if num == 0:
+        return ("auto", 0)
+    if num == 1:
+        return ("single", 1)
+    return ("auto", num)
 
 
 def normalize_vision_mode(value: Any) -> str:
@@ -367,6 +416,7 @@ def _parse_model_profile(
     shared_vision_mode: str | None = None,
     shared_vision_core_num: int | None = None,
     shared_vision_keep_loaded: bool | None = None,
+    shared_vision_preload: bool | None = None,
 ) -> ModelProfile:
     raw_model = _pick(entry, defaults, "model", "model_path")
     if not isinstance(raw_model, str) or not raw_model.strip():
@@ -428,6 +478,30 @@ def _parse_model_profile(
             ),
         )
     )
+    raw_vision_preload = _pick(
+        entry,
+        defaults,
+        "vision_preload",
+        fallback=shared_vision_preload,
+    )
+    vision_preload = (
+        bool(raw_vision_preload) if raw_vision_preload is not None else None
+    )
+    keep_loaded = bool(
+        _pick(entry, defaults, "keep_loaded", "pin_in_memory", fallback=False)
+    )
+    raw_est_mem = _pick(entry, defaults, "estimated_mem_mb")
+    estimated_mem_mb: int | None = None
+    if raw_est_mem is not None:
+        if isinstance(raw_est_mem, bool):
+            raise ConfigError(
+                f"Model '{model_id}': estimated_mem_mb must be a positive integer."
+            )
+        estimated_mem_mb = int(raw_est_mem)
+        if estimated_mem_mb <= 0:
+            raise ConfigError(
+                f"Model '{model_id}': estimated_mem_mb must be > 0."
+            )
     vision_mode = normalize_vision_mode(
         _pick(
             entry,
@@ -528,12 +602,15 @@ def _parse_model_profile(
         vision_mode=vision_mode,
         vision_core_num=vision_core_num,
         vision_keep_loaded=vision_keep_loaded,
+        vision_preload=vision_preload,
         vision_separated=vision_separated,
         audio_model_path=_resolve_path_value(audio_raw, base_dir),
         audio_core_num=int(_pick(entry, defaults, "audio_core_num", fallback=3)),
         audio_keep_loaded=bool(
             _pick(entry, defaults, "audio_keep_loaded", fallback=True)
         ),
+        keep_loaded=keep_loaded,
+        estimated_mem_mb=estimated_mem_mb,
         interactive=bool(
             _pick(entry, defaults, "interactive", "interactive_chat", fallback=True)
         ),
@@ -605,6 +682,19 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
         bool(raw_vision_keep) if raw_vision_keep is not None else None
     )
 
+    raw_vision_preload = (
+        vision_sec.get("preload")
+        if "preload" in vision_sec
+        else (
+            vision_sec.get("vision_preload")
+            if "vision_preload" in vision_sec
+            else server_sec.get("vision_preload")
+        )
+    )
+    eff_vision_preload = (
+        bool(raw_vision_preload) if raw_vision_preload is not None else None
+    )
+
     raw_vision_mode = (
         vision_sec.get("mode")
         if "mode" in vision_sec
@@ -674,6 +764,7 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
                 shared_vision_mode=eff_vision_mode,
                 shared_vision_core_num=eff_vision_core_num,
                 shared_vision_keep_loaded=eff_vision_keep_loaded,
+                shared_vision_preload=eff_vision_preload,
             )
     elif isinstance(raw_models, list):
         for idx, entry in enumerate(raw_models):
@@ -697,6 +788,7 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
                 shared_vision_mode=eff_vision_mode,
                 shared_vision_core_num=eff_vision_core_num,
                 shared_vision_keep_loaded=eff_vision_keep_loaded,
+                shared_vision_preload=eff_vision_preload,
             )
     else:
         raise ConfigError(
@@ -862,6 +954,54 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
         eff_tts_max_chars = int(server_sec["tts_max_chars"])
         if eff_tts_max_chars < 1:
             raise ConfigError("server.tts_max_chars must be >= 1.")
+
+    eff_memory_reserve_mb: int | None = None
+    if "memory_reserve_mb" in server_sec and server_sec["memory_reserve_mb"] is not None:
+        raw_reserve = server_sec["memory_reserve_mb"]
+        if isinstance(raw_reserve, bool):
+            raise ConfigError("server.memory_reserve_mb must be an integer >= 0.")
+        eff_memory_reserve_mb = int(raw_reserve)
+        if eff_memory_reserve_mb < 0:
+            raise ConfigError("server.memory_reserve_mb must be >= 0.")
+
+    eff_resident_models: str | None = None
+    if "resident_models" in server_sec and server_sec["resident_models"] is not None:
+        res_mode, res_cap = normalize_resident_models(server_sec["resident_models"])
+        if res_mode == "single":
+            eff_resident_models = "single"
+        elif res_cap == 0:
+            eff_resident_models = "auto"
+        else:
+            eff_resident_models = str(res_cap)
+
+    eff_preload_models: list[str] = []
+    raw_preload_models = server_sec.get("preload_models")
+    if raw_preload_models is not None:
+        if isinstance(raw_preload_models, list):
+            eff_preload_models = [
+                str(m).strip() for m in raw_preload_models if str(m).strip()
+            ]
+        elif isinstance(raw_preload_models, str):
+            eff_preload_models = [
+                m.strip() for m in raw_preload_models.split(",") if m.strip()
+            ]
+        else:
+            raise ConfigError(
+                "server.preload_models must be a list of model IDs or a comma-separated string."
+            )
+        for mid in eff_preload_models:
+            if mid not in models:
+                raise ConfigError(
+                    f"server.preload_models entry '{mid}' is not defined in [models]. "
+                    f"Available: {', '.join(models.keys())}"
+                )
+
+    eff_preload_asr = (
+        bool(server_sec["preload_asr"]) if "preload_asr" in server_sec else None
+    )
+    eff_preload_tts = (
+        bool(server_sec["preload_tts"]) if "preload_tts" in server_sec else None
+    )
 
     return ServeFileConfig(
         config_path=cfg_path,
@@ -1043,5 +1183,11 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
         vision_mode=eff_vision_mode,
         vision_core_num=eff_vision_core_num,
         vision_keep_loaded=eff_vision_keep_loaded,
+        vision_preload=eff_vision_preload,
         vision_batch_max_mb=eff_vision_batch_max_mb,
+        memory_reserve_mb=eff_memory_reserve_mb,
+        resident_models=eff_resident_models,
+        preload_models=eff_preload_models,
+        preload_asr=eff_preload_asr,
+        preload_tts=eff_preload_tts,
     )

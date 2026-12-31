@@ -1,5 +1,7 @@
 from collections import deque
+from collections import OrderedDict
 from collections.abc import AsyncIterator
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from contextlib import AsyncExitStack
@@ -67,6 +69,7 @@ from rkllm.chromium_sandbox import execute_search_document
 from rkllm.chromium_sandbox import sanitize_sandbox_filename
 from rkllm.config import enable_hf_offline_env
 from rkllm.config import ModelProfile
+from rkllm.config import normalize_resident_models
 from rkllm.config import resolve_checkpoint_enabled
 from rkllm.describe import DescribeError
 from rkllm.describe import embed_image_metadata_bytes
@@ -82,6 +85,7 @@ from rkllm.jobs import DEFAULT_JOBS_TTL_SECONDS
 from rkllm.jobs import DEFAULT_MAX_QUEUED_JOBS
 from rkllm.jobs import JobQueueFullError
 from rkllm.jobs import JobSubscriberLimitError
+from rkllm.monitor import parse_meminfo
 from rkllm.pdf_extract import PdfExtractError
 from rkllm.pdf_extract import safe_pdf_extract
 from rkllm.prompt_cache import common_prefix_len
@@ -119,6 +123,7 @@ from rkllm.types import RKLLMSamplingParam
 from rkllm.vision import decode_data_image_url
 from rkllm.vision import default_image_tags
 from rkllm.vision import DEFAULT_MAX_IMAGES_PER_REQUEST
+from rkllm.vision import estimate_rknn_mem_mb
 from rkllm.vision import MultiModalImageBatch
 from rkllm.vision import RKNNImageEncoder
 from rkllm.vision import RKNNVisionModelSpec
@@ -129,6 +134,7 @@ from rkllm.web_fetch import configure_warm_web_browser
 from rkllm.web_fetch import DEFAULT_MAX_CHARS
 from rkllm.web_fetch import DEFAULT_SEARCH_MAX_RESULTS
 from rkllm.web_fetch import DEFAULT_WEB_SEARCH_BROWSER_ENGINES
+from rkllm.web_fetch import evict_other_chromium_roles
 from rkllm.web_fetch import find_playwright_fetch_binary
 from rkllm.web_fetch import list_available_web_search_services
 from rkllm.web_fetch import merge_bookmark_search_results
@@ -178,6 +184,18 @@ SSE_KEEPALIVE_INTERVAL_SECONDS = 10.0
 SSE_PREFILL_HEADER_WAIT_SECONDS = 5.0
 
 
+def read_system_available_memory_mb() -> int | None:
+    """Read Linux `MemAvailable` in MiB from `/proc/meminfo` (or `None` if unavailable)."""
+    try:
+        text = Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    info = parse_meminfo(text)
+    if info.total_kb <= 0:
+        return None
+    return max(0, info.available_kb // 1024)
+
+
 @dataclass
 class ServerConfig:
     model_path: str
@@ -217,11 +235,19 @@ class ServerConfig:
     vision_mode: str = "auto"
     vision_core_num: int = 3
     vision_keep_loaded: bool = True
+    vision_preload: bool | None = None
     vision_separated: bool = False
     vision_batch_max_mb: int = 256
     audio_model_path: str | None = None
     audio_core_num: int = 3
     audio_keep_loaded: bool = True
+    keep_loaded: bool = False
+    estimated_mem_mb: int | None = None
+    memory_reserve_mb: int = 1536
+    resident_models: str = "single"
+    preload_models: list[str] = field(default_factory=list)
+    preload_asr: bool = True
+    preload_tts: bool = True
     interactive: bool = True
     base_domain_id: int | None = None
     image_start: str | None = None
@@ -315,6 +341,19 @@ class _ActiveGeneration:
     phase: str = "prefill"
     first_token_at: float | None = None
     completion_tokens: int = 0
+
+
+@dataclass
+class _ResidentModel:
+    model_name: str
+    model: RKLLM
+    base_domain_id: int
+    hf_tokenizer: Any = None
+    audio_encoder: RKNNAudioEncoder | None = None
+    last_in_memory_prompt: str | None = None
+    estimated_mem_mb: int = 0
+    loaded_at: float = field(default_factory=time.time)
+    last_used_at: float = field(default_factory=time.time)
 
 
 @dataclass
@@ -834,10 +873,13 @@ def _profile_from_server_config(config: ServerConfig) -> ModelProfile:
         vision_mode=config.vision_mode,
         vision_core_num=config.vision_core_num,
         vision_keep_loaded=config.vision_keep_loaded,
+        vision_preload=config.vision_preload,
         vision_separated=config.vision_separated,
         audio_model_path=config.audio_model_path,
         audio_core_num=config.audio_core_num,
         audio_keep_loaded=config.audio_keep_loaded,
+        keep_loaded=config.keep_loaded,
+        estimated_mem_mb=config.estimated_mem_mb,
         interactive=config.interactive,
         base_domain_id=config.base_domain_id,
         image_start=config.image_start,
@@ -875,6 +917,7 @@ class RKLLMServerEngine:
         bookmark_store: BookmarkStore | None = None,
         shortcut_store: ShortcutStore | None = None,
         chromium_sandbox: ChromiumSandboxManager | None = None,
+        mem_available_mb_fn: Callable[[], int | None] | None = None,
     ):
         self.config = config
         if self.config.offline:
@@ -1008,6 +1051,15 @@ class RKLLMServerEngine:
         self.active_model_name: str = config.model_name
         self.active_model_cache_key: str = ""
         self._last_in_memory_prompt: str | None = None
+        self._mem_available_mb_fn: Callable[[], int | None] = (
+            mem_available_mb_fn or read_system_available_memory_mb
+        )
+        self._resident_models: OrderedDict[str, _ResidentModel] = OrderedDict()
+        self._measured_model_mem_mb: dict[str, int] = {}
+        self._vision_pools: dict[tuple[tuple[str, int], ...], RKNNVisionPool] = {}
+        self._vision_pool_key: tuple[tuple[str, int], ...] | None = None
+        self._active_vision_mode: str | None = None
+        self._resolved_vision_modes: dict[str, str] = {}
         self._apply_profile_metadata(self.model_profiles[self.active_model_name])
 
         self._slot_holder: _QueueWaiter | None = None
@@ -1076,10 +1128,13 @@ class RKLLMServerEngine:
         self.config.vision_mode = profile.vision_mode
         self.config.vision_core_num = profile.vision_core_num
         self.config.vision_keep_loaded = profile.vision_keep_loaded
+        self.config.vision_preload = profile.vision_preload
         self.config.vision_separated = profile.vision_separated
         self.config.audio_model_path = profile.audio_model_path
         self.config.audio_core_num = profile.audio_core_num
         self.config.audio_keep_loaded = profile.audio_keep_loaded
+        self.config.keep_loaded = profile.keep_loaded
+        self.config.estimated_mem_mb = profile.estimated_mem_mb
         self.config.interactive = profile.interactive
         self.config.trust_remote_code = bool(
             self._cli_trust_remote_code or profile.trust_remote_code
@@ -1133,6 +1188,131 @@ class RKLLMServerEngine:
             else def_a_content
         )
 
+    def _read_available_memory_mb(self) -> int | None:
+        try:
+            return self._mem_available_mb_fn()
+        except Exception:
+            return None
+
+    def _resident_mode_and_cap(self) -> tuple[str, int]:
+        try:
+            mode, cap = normalize_resident_models(self.config.resident_models)
+        except Exception:
+            return ("single", 1)
+        if mode == "single":
+            return ("single", 1)
+        return ("auto", cap if cap > 0 else 4)
+
+    def _estimate_rkllm_mem_mb(self, profile: ModelProfile) -> int:
+        if profile.estimated_mem_mb is not None and profile.estimated_mem_mb > 0:
+            return int(profile.estimated_mem_mb)
+        measured = self._measured_model_mem_mb.get(profile.model_name)
+        if measured is not None and measured > 0:
+            return measured
+        try:
+            resolved = self._resolve_profile_model_path(profile)
+            p = Path(resolved)
+            if p.is_file():
+                sz = p.stat().st_size
+                if sz > 0:
+                    return int((sz / (1024 * 1024)) * 1.15) + max(
+                        256, int(profile.max_context_len * 0.03)
+                    )
+        except Exception:
+            pass
+        return 0
+
+    def _vision_pool_key_for_profile(
+        self, profile: ModelProfile | None
+    ) -> tuple[tuple[str, int], ...] | None:
+        if profile is None:
+            return None
+        if profile.vision_model_specs:
+            return tuple(
+                (spec.model_path, int(spec.core_num or profile.vision_core_num or 3))
+                for spec in profile.vision_model_specs
+            )
+        vision_paths = (
+            list(profile.vision_model_paths)
+            if profile.vision_model_paths
+            else ([profile.vision_model_path] if profile.vision_model_path else [])
+        )
+        if not vision_paths:
+            return None
+        core_num = int(profile.vision_core_num or 3)
+        return tuple((p, core_num) for p in vision_paths)
+
+    def _estimate_min_vision_mem_mb(self, profile: ModelProfile) -> int:
+        pool_key = self._vision_pool_key_for_profile(profile)
+        if pool_key is not None and pool_key in self._vision_pools:
+            return self._vision_pools[pool_key].min_encoder_mem_mb()
+        paths = (
+            list(profile.vision_model_paths)
+            if profile.vision_model_paths
+            else ([profile.vision_model_path] if profile.vision_model_path else [])
+        )
+        if not paths:
+            return 0
+        return min(estimate_rknn_mem_mb(p) for p in paths)
+
+    def _has_memory_headroom(self, needed_mb: int) -> bool:
+        reserve = max(0, int(self.config.memory_reserve_mb or 0))
+        if reserve <= 0:
+            return True
+        avail = self._read_available_memory_mb()
+        if avail is None:
+            return True
+        return (avail - max(0, int(needed_mb))) >= reserve
+
+    def resident_model_names(self) -> list[str]:
+        names = list(self._resident_models.keys())
+        if (
+            self.model is not None
+            and self.active_model_name
+            and self.active_model_name not in names
+        ):
+            names.append(self.active_model_name)
+        return names
+
+    def _resolve_effective_vision_mode(
+        self, profile: ModelProfile, *, post_load: bool = False
+    ) -> str:
+        mode = (profile.vision_mode or "auto").strip().lower()
+        if mode in ("exclusive", "separate", "offload"):
+            return "exclusive"
+        if mode == "coexist":
+            return "coexist"
+
+        avail = self._read_available_memory_mb()
+        reserve = max(0, int(self.config.memory_reserve_mb or 0))
+        if avail is None or reserve <= 0:
+            return (
+                "exclusive"
+                if (profile.vision_separated or len(profile.vision_model_paths) > 1)
+                else "coexist"
+            )
+
+        if post_load or (
+            self.model is not None and profile.model_name == self.active_model_name
+        ):
+            pool_key = self._vision_pool_key_for_profile(profile)
+            pool = self._vision_pools.get(pool_key) if pool_key is not None else None
+            vis_need = (
+                0
+                if (pool is not None and pool.loaded_paths)
+                else self._estimate_min_vision_mem_mb(profile)
+            )
+            return "coexist" if (avail - vis_need) >= reserve else "exclusive"
+
+        cached = self._resolved_vision_modes.get(profile.model_name)
+        if cached is not None:
+            return cached
+        return (
+            "exclusive"
+            if (profile.vision_separated or len(profile.vision_model_paths) > 1)
+            else "coexist"
+        )
+
     def _vision_mode_for_profile(self, profile: ModelProfile | None) -> str:
         if profile is None:
             return "coexist"
@@ -1141,9 +1321,19 @@ class RKLLMServerEngine:
             return "exclusive"
         if mode == "coexist":
             return "coexist"
-        if profile.vision_separated or len(profile.vision_model_paths) > 1:
-            return "exclusive"
-        return "coexist"
+        if (
+            profile.model_name == self.active_model_name
+            and self._active_vision_mode is not None
+        ):
+            return self._active_vision_mode
+        return self._resolve_effective_vision_mode(profile, post_load=False)
+
+    @property
+    def active_vision_mode(self) -> str | None:
+        prof = self.model_profiles.get(self.active_model_name)
+        if prof is None or not self._profile_has_vision(self.active_model_name):
+            return None
+        return self._vision_mode_for_profile(prof)
 
     @property
     def is_exclusive_vision(self) -> bool:
@@ -1258,6 +1448,8 @@ class RKLLMServerEngine:
 
     async def start_asr(self) -> None:
         """Eagerly load Parakeet singleton recognizer at startup so first transcription is fast."""
+        if not self.config.preload_asr:
+            return
         if (
             self.effective_asr_backend_name == "parakeet"
             and self.parakeet_asr is not None
@@ -1301,6 +1493,8 @@ class RKLLMServerEngine:
 
     async def start_tts(self) -> None:
         """Optionally preload Phonon TTS weights at server startup."""
+        if not self.config.preload_tts:
+            return
         if self.effective_tts_backend_name == "phonon" and self.phonon_tts is not None:
             try:
                 await asyncio.to_thread(self.phonon_tts.load_all)
@@ -1311,6 +1505,63 @@ class RKLLMServerEngine:
                 )
             except Exception as exc:
                 logger.warning("Phonon TTS preload failed: %s", exc)
+
+    async def preload_configured_models(self) -> None:
+        """Warm `preload_models` into the resident pool while memory reserve permits."""
+        res_mode, max_models = self._resident_mode_and_cap()
+        if (
+            res_mode == "single"
+            or not self.config.preload_models
+            or self._external_model
+        ):
+            return
+        initial_active = self.active_model_name
+        async with self.acquire_slot(kind="preload"):
+            loop = asyncio.get_running_loop()
+            for mid in self.config.preload_models:
+                if mid not in self.model_profiles:
+                    continue
+                if mid in self._resident_models:
+                    continue
+                if len(self._resident_models) >= max_models:
+                    logger.info(
+                        "Stopping model preload at cap (%d resident models)",
+                        max_models,
+                    )
+                    break
+                prof = self.model_profiles[mid]
+                est_mb = self._estimate_rkllm_mem_mb(prof)
+                if not self._has_memory_headroom(est_mb):
+                    logger.info(
+                        "Skipping preload of '%s': insufficient memory headroom (est=%d MiB, avail=%s MiB, reserve=%d MiB)",
+                        mid,
+                        est_mb,
+                        self._read_available_memory_mb(),
+                        self.config.memory_reserve_mb,
+                    )
+                    continue
+                try:
+                    await loop.run_in_executor(
+                        self._executor, self._load_profile_sync, prof
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to preload model '%s': %s", mid, exc)
+            if (
+                self.active_model_name != initial_active
+                and initial_active in self.model_profiles
+            ):
+                try:
+                    await loop.run_in_executor(
+                        self._executor,
+                        self._load_profile_sync,
+                        self.model_profiles[initial_active],
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to restore default model '%s' after preload: %s",
+                        initial_active,
+                        exc,
+                    )
 
     def _require_tts(self) -> PhononTTSBackend:
         if not self.has_tts or self.phonon_tts is None:
@@ -1763,6 +2014,8 @@ class RKLLMServerEngine:
                 {
                     "id": mid,
                     "active": mid == self.active_model_name,
+                    "resident": mid in self._resident_models
+                    or (mid == self.active_model_name and self.model is not None),
                     "interactive": bool(prof.interactive),
                     "vision": has_vis,
                     "vision_mode": (
@@ -2931,17 +3184,271 @@ class RKLLMServerEngine:
             return resolved_path
         return profile.model_path
 
-    def _unload_active_sync(self) -> None:
+    def _evict_chromium_for_memory(self) -> None:
+        try:
+            evict_other_chromium_roles("rkllm-memory-reclaim")
+        except Exception:
+            pass
+
+    def _evict_one_vision_encoder_sync(self) -> bool:
+        if self._external_vision:
+            return False
+        for key, pool in list(self._vision_pools.items()):
+            if key != self._vision_pool_key and pool.evict_one_lru():
+                return True
+        if (
+            self._vision_pool_key is not None
+            and self._vision_pool_key in self._vision_pools
+        ):
+            if self._vision_pools[self._vision_pool_key].evict_one_lru():
+                return True
+        if self.vision_pool is not None and self.vision_pool.evict_one_lru():
+            return True
+        return False
+
+    def _prune_unused_vision_pools_sync(
+        self, keep_key: tuple[tuple[str, int], ...] | None = None
+    ) -> None:
+        if self._external_vision:
+            return
+        used_keys: set[tuple[tuple[str, int], ...]] = set()
+        for mid in self._resident_models:
+            prof = self.model_profiles.get(mid)
+            key = self._vision_pool_key_for_profile(prof)
+            if key is not None:
+                used_keys.add(key)
+        if keep_key is not None:
+            used_keys.add(keep_key)
+        for key in list(self._vision_pools.keys()):
+            if key not in used_keys:
+                pool = self._vision_pools.pop(key)
+                try:
+                    pool.stop()
+                except Exception:
+                    pass
+                if self.vision_pool is pool:
+                    self.vision_pool = None
+                    self.vision_encoder = None
+                    self._vision_pool_key = None
+
+    def _evict_model_by_id_sync(self, model_id: str) -> bool:
+        rm = self._resident_models.pop(model_id, None)
+        if rm is None:
+            return False
+        if not self._external_model and rm.model is not None:
+            try:
+                rm.model.release()
+            except Exception:
+                pass
+        if not self._external_audio and rm.audio_encoder is not None:
+            try:
+                rm.audio_encoder.release()
+            except Exception:
+                pass
+        if model_id == self.active_model_name:
+            if not self._external_model:
+                self.model = None
+            if not self._external_audio:
+                self.audio_encoder = None
+            if not self._external_hf_tokenizer:
+                self.hf_tokenizer = None
+            self._last_in_memory_prompt = None
+        else:
+            if rm.audio_encoder is self.audio_encoder and not self._external_audio:
+                self.audio_encoder = None
+            if rm.model is self.model and not self._external_model:
+                self.model = None
+        logger.info("Evicted resident NPU model '%s' from RAM", model_id)
+        return True
+
+    def _evict_one_lru_model_sync(
+        self, exclude: str | None = None, *, allow_pinned: bool = True
+    ) -> bool:
+        for mid in list(self._resident_models.keys()):
+            if mid == exclude:
+                continue
+            prof = self.model_profiles.get(mid)
+            if prof is not None and prof.keep_loaded:
+                continue
+            if self._evict_model_by_id_sync(mid):
+                return True
+        if allow_pinned:
+            for mid in list(self._resident_models.keys()):
+                if mid == exclude:
+                    continue
+                if self._evict_model_by_id_sync(mid):
+                    return True
+        return False
+
+    def _allocate_domain_id_sync(
+        self, profile: ModelProfile, *, will_have_rknn: bool
+    ) -> int:
+        if profile.base_domain_id is not None:
+            requested = int(profile.base_domain_id)
+            for mid, rm in list(self._resident_models.items()):
+                if mid != profile.model_name and rm.base_domain_id == requested:
+                    self._evict_model_by_id_sync(mid)
+            return requested
+
+        used = {
+            rm.base_domain_id
+            for mid, rm in self._resident_models.items()
+            if mid != profile.model_name
+        }
+        reserve_domain_zero = (
+            will_have_rknn
+            or any(bool(p.loaded_paths) for p in self._vision_pools.values())
+            or any(
+                self._profile_has_vision(mid)
+                or bool(self.model_profiles[mid].audio_model_path)
+                for mid in self._resident_models
+                if mid != profile.model_name and mid in self.model_profiles
+            )
+        )
+        candidate = 1 if reserve_domain_zero else 0
+        while candidate in used:
+            candidate += 1
+        return candidate
+
+    def _make_room_for_profile_sync(
+        self,
+        profile: ModelProfile,
+        *,
+        target_pool_key: tuple[tuple[str, int], ...] | None,
+    ) -> None:
+        res_mode, max_models = self._resident_mode_and_cap()
+        if res_mode == "single":
+            for mid in list(self._resident_models.keys()):
+                if mid != profile.model_name:
+                    self._evict_model_by_id_sync(mid)
+            self._prune_unused_vision_pools_sync(keep_key=target_pool_key)
+            return
+
+        while len(self._resident_models) >= max_models:
+            if not self._evict_one_lru_model_sync(
+                exclude=profile.model_name, allow_pinned=True
+            ):
+                break
+
+        needed_mb = self._estimate_rkllm_mem_mb(profile)
+        if not self._has_memory_headroom(needed_mb):
+            self._evict_chromium_for_memory()
+            while not self._has_memory_headroom(needed_mb):
+                if not self._evict_one_vision_encoder_sync():
+                    break
+            while not self._has_memory_headroom(needed_mb):
+                if not self._evict_one_lru_model_sync(
+                    exclude=profile.model_name, allow_pinned=False
+                ):
+                    break
+            while not self._has_memory_headroom(needed_mb):
+                if not self._evict_one_lru_model_sync(
+                    exclude=profile.model_name, allow_pinned=True
+                ):
+                    break
+        self._prune_unused_vision_pools_sync(keep_key=target_pool_key)
+
+    def _attach_vision_pool_sync(
+        self,
+        profile: ModelProfile,
+        *,
+        eff_vision_mode: str,
+    ) -> None:
+        if self._external_vision:
+            return
+        target_pool_key = self._vision_pool_key_for_profile(profile)
+        vision_paths = (
+            list(profile.vision_model_paths)
+            if profile.vision_model_paths
+            else ([profile.vision_model_path] if profile.vision_model_path else [])
+        )
+        if target_pool_key is None or not vision_paths:
+            self.vision_pool = None
+            self.vision_encoder = None
+            self._vision_pool_key = None
+            return
+
+        preload_flag = (
+            profile.vision_preload
+            if profile.vision_preload is not None
+            else (len(vision_paths) == 1)
+        )
+        pool = self._vision_pools.get(target_pool_key)
+        if pool is None:
+            specs = (
+                list(profile.vision_model_specs)
+                if profile.vision_model_specs
+                else [
+                    RKNNVisionModelSpec(model_path=p, core_num=profile.vision_core_num)
+                    for p in vision_paths
+                ]
+            )
+            pool = RKNNVisionPool(
+                specs,
+                core_num=profile.vision_core_num,
+                keep_loaded=profile.vision_keep_loaded,
+                rknn_lib=self._rknn_lib,
+                preload=preload_flag,
+                memory_reserve_mb=self.config.memory_reserve_mb,
+                mem_available_mb_fn=self._read_available_memory_mb,
+            )
+            self._vision_pools[target_pool_key] = pool
+        else:
+            pool.keep_loaded = profile.vision_keep_loaded
+            pool.configure_memory_policy(
+                memory_reserve_mb=self.config.memory_reserve_mb,
+                mem_available_mb_fn=self._read_available_memory_mb,
+                preload=preload_flag,
+            )
+
+        self.vision_pool = pool
+        self.vision_encoder = pool.encoders[0]
+        self._vision_pool_key = target_pool_key
+
+        if eff_vision_mode == "exclusive":
+            pool.unload_all()
+        else:
+            pool.start()
+
+    def _unload_all_sync(self) -> None:
         self._last_in_memory_prompt = None
         self._preencoded_batch_images.clear()
         self._preencoded_batch_errors.clear()
-        if self.vision_pool is not None and not self._external_vision:
-            self.vision_pool.stop()
-            self.vision_pool = None
-            self.vision_encoder = None
-        elif self.vision_encoder is not None and not self._external_vision:
-            self.vision_encoder.stop()
-            self.vision_encoder = None
+        if not self._external_vision:
+            for pool in list(self._vision_pools.values()):
+                try:
+                    pool.stop()
+                except Exception:
+                    pass
+            self._vision_pools.clear()
+            if self.vision_pool is not None:
+                try:
+                    self.vision_pool.stop()
+                except Exception:
+                    pass
+                self.vision_pool = None
+                self.vision_encoder = None
+            elif self.vision_encoder is not None:
+                try:
+                    self.vision_encoder.stop()
+                except Exception:
+                    pass
+                self.vision_encoder = None
+            self._vision_pool_key = None
+
+        for mid in list(self._resident_models.keys()):
+            rm = self._resident_models.pop(mid)
+            if not self._external_model and rm.model is not None:
+                try:
+                    rm.model.release()
+                except Exception:
+                    pass
+            if not self._external_audio and rm.audio_encoder is not None:
+                try:
+                    rm.audio_encoder.release()
+                except Exception:
+                    pass
+
         if self.audio_encoder is not None and not self._external_audio:
             self.audio_encoder.release()
             self.audio_encoder = None
@@ -2950,17 +3457,29 @@ class RKLLMServerEngine:
             self.model = None
         if not self._external_hf_tokenizer:
             self.hf_tokenizer = None
+        self._active_vision_mode = None
+
+    def _unload_active_sync(self) -> None:
+        self._unload_all_sync()
 
     def _init_rkllm_handle_sync(
-        self, profile: ModelProfile, *, will_have_rknn: bool
+        self,
+        profile: ModelProfile,
+        *,
+        will_have_rknn: bool,
+        domain_id: int | None = None,
     ) -> None:
         if self.model is not None:
             return
         resolved_path = self._resolve_profile_model_path(profile)
         effective_domain_id = (
-            profile.base_domain_id
-            if profile.base_domain_id is not None
-            else (1 if will_have_rknn else 0)
+            domain_id
+            if domain_id is not None
+            else (
+                profile.base_domain_id
+                if profile.base_domain_id is not None
+                else (1 if will_have_rknn else 0)
+            )
         )
         self.model = RKLLM(
             resolved_path,
@@ -2986,7 +3505,11 @@ class RKLLMServerEngine:
             self.model.set_chat_template("", "", "")
 
     def _unload_llm_for_vision_sync(self) -> None:
+        for mid in list(self._resident_models.keys()):
+            if mid != self.active_model_name:
+                self._evict_model_by_id_sync(mid)
         self._last_in_memory_prompt = None
+        self._resident_models.pop(self.active_model_name, None)
         if self.model is not None and not self._external_model:
             self.model.release()
             self.model = None
@@ -3000,9 +3523,87 @@ class RKLLMServerEngine:
             will_have_rknn = self.audio_encoder is not None or bool(
                 profile.audio_model_path
             )
-            self._init_rkllm_handle_sync(profile, will_have_rknn=will_have_rknn)
+            chosen_domain_id = self._allocate_domain_id_sync(
+                profile, will_have_rknn=will_have_rknn
+            )
+            self._init_rkllm_handle_sync(
+                profile,
+                will_have_rknn=will_have_rknn,
+                domain_id=chosen_domain_id,
+            )
+            if self.model is not None and not self._external_model:
+                self._resident_models[profile.model_name] = _ResidentModel(
+                    model_name=profile.model_name,
+                    model=self.model,
+                    base_domain_id=chosen_domain_id,
+                    hf_tokenizer=self.hf_tokenizer,
+                    audio_encoder=self.audio_encoder,
+                    last_in_memory_prompt=None,
+                    estimated_mem_mb=self._estimate_rkllm_mem_mb(profile),
+                )
+                self._resident_models.move_to_end(profile.model_name)
 
     def _load_profile_sync(self, profile: ModelProfile) -> None:
+        if (
+            self.active_model_name
+            and self.active_model_name in self._resident_models
+        ):
+            cur_rm = self._resident_models[self.active_model_name]
+            cur_rm.last_in_memory_prompt = self._last_in_memory_prompt
+            cur_rm.hf_tokenizer = self.hf_tokenizer
+            cur_rm.audio_encoder = self.audio_encoder
+            cur_rm.last_used_at = time.time()
+
+        vision_paths = (
+            list(profile.vision_model_paths)
+            if profile.vision_model_paths
+            else ([profile.vision_model_path] if profile.vision_model_path else [])
+        )
+
+        # Resident fast path: model is already loaded in RAM
+        if profile.model_name in self._resident_models and not self._external_model:
+            rm = self._resident_models[profile.model_name]
+            self._resident_models.move_to_end(profile.model_name)
+            rm.last_used_at = time.time()
+            self._apply_profile_metadata(profile)
+            self.model = rm.model
+            self.hf_tokenizer = rm.hf_tokenizer
+            if self.hf_tokenizer is not None:
+                self.chat_template = resolve_chat_template(
+                    profile.chat_template,
+                    self._model_hint,
+                    has_hf_tokenizer=True,
+                )
+            self.audio_encoder = rm.audio_encoder
+            self._last_in_memory_prompt = rm.last_in_memory_prompt
+            self.active_model_name = profile.model_name
+
+            eff_vision_mode = self._resolve_effective_vision_mode(
+                profile, post_load=True
+            )
+            self._active_vision_mode = eff_vision_mode
+            self._resolved_vision_modes[profile.model_name] = eff_vision_mode
+            self._attach_vision_pool_sync(profile, eff_vision_mode=eff_vision_mode)
+            logger.info(
+                "Model ready (resident): id=%s domain=%d resident_count=%d vision=%s",
+                profile.model_name,
+                rm.base_domain_id,
+                len(self._resident_models),
+                (
+                    f"{eff_vision_mode}({len(vision_paths)})"
+                    if self.has_vision
+                    else "off"
+                ),
+            )
+            return
+
+        if not self._external_model:
+            self.model = None
+            if not self._external_hf_tokenizer:
+                self.hf_tokenizer = None
+            if not self._external_audio:
+                self.audio_encoder = None
+
         self._apply_profile_metadata(profile)
 
         if self.hf_tokenizer is None and profile.tokenizer:
@@ -3023,50 +3624,71 @@ class RKLLMServerEngine:
                 has_hf_tokenizer=True,
             )
 
-        exclusive_vision = self._vision_mode_for_profile(profile) == "exclusive"
-        vision_paths = (
-            list(profile.vision_model_paths)
-            if profile.vision_model_paths
-            else ([profile.vision_model_path] if profile.vision_model_path else [])
+        target_pool_key = self._vision_pool_key_for_profile(profile)
+        if not self._external_model:
+            self._make_room_for_profile_sync(profile, target_pool_key=target_pool_key)
+
+        raw_vis_mode = (profile.vision_mode or "auto").strip().lower()
+        explicit_exclusive = raw_vis_mode in ("exclusive", "separate", "offload")
+        # On RK3588/RK3576, running RKNN vision or audio encoders alongside RKLLM requires
+        # base_domain_id >= 1 so RKNN and RKLLM do not share NPU domain 0.
+        # In explicit exclusive vision mode, RKNN vision is never resident alongside RKLLM.
+        will_have_rknn = (
+            (
+                not explicit_exclusive
+                and (
+                    (self._external_vision and self.vision_encoder is not None)
+                    or bool(vision_paths)
+                )
+            )
+            or (self._external_audio and self.audio_encoder is not None)
+            or bool(profile.audio_model_path)
         )
 
+        chosen_domain_id = (
+            int(profile.base_domain_id)
+            if profile.base_domain_id is not None
+            else (1 if will_have_rknn else 0)
+        )
         if self.model is None:
-            # On RK3588/RK3576, running RKNN vision or audio encoders alongside RKLLM requires
-            # base_domain_id=1 so RKNN and RKLLM do not share NPU domain 0.
-            # In exclusive vision mode, RKNN vision is never resident alongside RKLLM.
-            will_have_rknn = (
-                (
-                    not exclusive_vision
-                    and (self.vision_encoder is not None or bool(vision_paths))
+            before_avail = self._read_available_memory_mb()
+            while True:
+                chosen_domain_id = self._allocate_domain_id_sync(
+                    profile, will_have_rknn=will_have_rknn
                 )
-                or self.audio_encoder is not None
-                or bool(profile.audio_model_path)
-            )
-            self._init_rkllm_handle_sync(profile, will_have_rknn=will_have_rknn)
+                try:
+                    self._init_rkllm_handle_sync(
+                        profile,
+                        will_have_rknn=will_have_rknn,
+                        domain_id=chosen_domain_id,
+                    )
+                    break
+                except RuntimeError as exc:
+                    if "rkllm_init failed" not in str(exc):
+                        raise
+                    self._evict_chromium_for_memory()
+                    if self._evict_one_vision_encoder_sync():
+                        continue
+                    if self._evict_one_lru_model_sync(
+                        exclude=profile.model_name, allow_pinned=False
+                    ):
+                        continue
+                    if self._evict_one_lru_model_sync(
+                        exclude=profile.model_name, allow_pinned=True
+                    ):
+                        continue
+                    raise
+            after_avail = self._read_available_memory_mb()
+            if before_avail is not None and after_avail is not None:
+                delta = before_avail - after_avail
+                if delta > 64:
+                    self._measured_model_mem_mb[profile.model_name] = delta
 
-        if self.vision_pool is None and vision_paths and not self._external_vision:
-            specs = (
-                list(profile.vision_model_specs)
-                if profile.vision_model_specs
-                else [
-                    RKNNVisionModelSpec(model_path=p, core_num=profile.vision_core_num)
-                    for p in vision_paths
-                ]
-            )
-            self.vision_pool = RKNNVisionPool(
-                specs,
-                core_num=profile.vision_core_num,
-                keep_loaded=profile.vision_keep_loaded,
-                rknn_lib=self._rknn_lib,
-            )
-            self.vision_encoder = self.vision_pool.encoders[0]
-
-        if (
-            self.vision_pool is not None
-            and not self._external_vision
-            and not exclusive_vision
-        ):
-            self.vision_pool.start()
+        self.active_model_name = profile.model_name
+        eff_vision_mode = self._resolve_effective_vision_mode(profile, post_load=True)
+        self._active_vision_mode = eff_vision_mode
+        self._resolved_vision_modes[profile.model_name] = eff_vision_mode
+        self._attach_vision_pool_sync(profile, eff_vision_mode=eff_vision_mode)
 
         if self.audio_encoder is None and profile.audio_model_path:
             self.audio_encoder = RKNNAudioEncoder(
@@ -3082,13 +3704,26 @@ class RKLLMServerEngine:
         ):
             self.audio_encoder.load()
 
-        self.active_model_name = profile.model_name
+        if self.model is not None and not self._external_model:
+            self._resident_models[profile.model_name] = _ResidentModel(
+                model_name=profile.model_name,
+                model=self.model,
+                base_domain_id=chosen_domain_id,
+                hf_tokenizer=self.hf_tokenizer,
+                audio_encoder=self.audio_encoder,
+                last_in_memory_prompt=None,
+                estimated_mem_mb=self._estimate_rkllm_mem_mb(profile),
+            )
+            self._resident_models.move_to_end(profile.model_name)
+
+        self._prune_unused_vision_pools_sync(keep_key=target_pool_key)
         self._last_in_memory_prompt = None
         logger.info(
-            "Model ready: id=%s template=%s max_ctx=%d prefix_cache=%s checkpoint=%s "
+            "Model ready: id=%s domain=%d template=%s max_ctx=%d prefix_cache=%s checkpoint=%s "
             "auto_disk_cache=%s thinking=%s "
-            "sampling=(temp=%.2f top_k=%d top_p=%.2f rep=%.2f freq=%.2f pres=%.2f) vision=%s",
+            "sampling=(temp=%.2f top_k=%d top_p=%.2f rep=%.2f freq=%.2f pres=%.2f) vision=%s resident=%d",
             profile.model_name,
+            chosen_domain_id,
             self.chat_template,
             profile.max_context_len,
             "on" if profile.prefix_cache else "off",
@@ -3111,10 +3746,11 @@ class RKLLMServerEngine:
             profile.frequency_penalty,
             profile.presence_penalty,
             (
-                f"{self._vision_mode_for_profile(profile)}({len(vision_paths)})"
+                f"{eff_vision_mode}({len(vision_paths)})"
                 if self.has_vision
                 else "off"
             ),
+            len(self._resident_models),
         )
 
     def start(self) -> None:
@@ -3125,7 +3761,7 @@ class RKLLMServerEngine:
 
     def stop(self) -> None:
         self._executor.shutdown(wait=True)
-        self._unload_active_sync()
+        self._unload_all_sync()
         self._started = False
 
     async def _ensure_active_model_locked(self, model_name: str) -> None:
@@ -3142,7 +3778,8 @@ class RKLLMServerEngine:
         loop = asyncio.get_running_loop()
 
         def _do_switch() -> None:
-            self._unload_active_sync()
+            self._preencoded_batch_images.clear()
+            self._preencoded_batch_errors.clear()
             self._load_profile_sync(target)
 
         try:
@@ -3228,7 +3865,41 @@ class RKLLMServerEngine:
         item_id: str | None = None,
     ) -> MultiModalImageBatch | None:
         """In exclusive vision mode, unload LLM, encode all queued vision tasks, unload RKNN, restore LLM."""
-        if not raw_images or not self.is_exclusive_vision:
+        if not raw_images:
+            return None
+
+        active_profile = self.model_profiles.get(self.active_model_name)
+        if (
+            active_profile is not None
+            and self._profile_has_vision(self.active_model_name)
+            and (active_profile.vision_mode or "auto").strip().lower() == "auto"
+        ):
+            pool_loaded = (
+                self.vision_pool is not None and bool(self.vision_pool.loaded_paths)
+            )
+            if not pool_loaded:
+                vis_need = self._estimate_min_vision_mem_mb(active_profile)
+                if not self._has_memory_headroom(vis_need):
+                    loop = asyncio.get_running_loop()
+
+                    def _reclaim_for_vision() -> None:
+                        self._evict_chromium_for_memory()
+                        for allow_pinned in (False, True):
+                            while not self._has_memory_headroom(vis_need):
+                                if not self._evict_one_lru_model_sync(
+                                    exclude=self.active_model_name,
+                                    allow_pinned=allow_pinned,
+                                ):
+                                    break
+
+                    await loop.run_in_executor(self._executor, _reclaim_for_vision)
+            eff_mode = self._resolve_effective_vision_mode(
+                active_profile, post_load=True
+            )
+            self._active_vision_mode = eff_mode
+            self._resolved_vision_modes[active_profile.model_name] = eff_mode
+
+        if not self.is_exclusive_vision:
             return None
 
         holder = self._slot_holder
@@ -3442,6 +4113,10 @@ class RKLLMServerEngine:
 
             def _do_clear() -> None:
                 self._last_in_memory_prompt = None
+                if self.active_model_name in self._resident_models:
+                    self._resident_models[
+                        self.active_model_name
+                    ].last_in_memory_prompt = None
                 self.model.clear_kv_cache(keep_system_prompt)
 
             await loop.run_in_executor(self._executor, _do_clear)
@@ -4605,6 +5280,7 @@ def create_app(
         engine.start()
         await engine.start_asr()
         await engine.start_tts()
+        await engine.preload_configured_models()
         engine.start_batch_worker()
         configure_warm_web_browser(
             enabled=(
@@ -5022,11 +5698,22 @@ def create_app(
         if batches_summary is not None:
             batches_summary.pop("dir", None)
         meta_backend, meta_formats = writable_image_metadata_formats()
+        vision_loaded_count = (
+            len(engine.vision_pool.loaded_paths)
+            if engine.vision_pool is not None
+            else (
+                1
+                if engine.vision_encoder is not None and engine.vision_encoder.is_loaded
+                else 0
+            )
+        )
         return {
             "status": "ok",
             "model": engine.active_model_name,
             "models": list(engine.model_profiles.keys()),
             "models_info": engine.models_info(),
+            "resident_models": engine.resident_model_names(),
+            "memory_reserve_mb": engine.config.memory_reserve_mb,
             "switching_to": engine.switching_to,
             "busy": engine.busy,
             "queued": engine.queued,
@@ -5093,6 +5780,8 @@ def create_app(
             "docs": docs_available,
             "server_docs": True,
             "vision": engine.has_vision,
+            "vision_mode": engine.active_vision_mode,
+            "vision_loaded_count": vision_loaded_count,
             "audio": engine.has_audio,
             "asr": engine.has_asr,
             "asr_backend": engine.effective_asr_backend_name,
@@ -5136,6 +5825,8 @@ def create_app(
                 "created": engine.config.created,
                 "owned_by": "rkllm",
                 "active": mid == engine.active_model_name,
+                "resident": mid in engine._resident_models
+                or (mid == engine.active_model_name and engine.model is not None),
                 "interactive": bool(prof.interactive),
                 "vision": engine._profile_has_vision(mid),
                 "vision_mode": (
@@ -5201,6 +5892,8 @@ def create_app(
             "created": engine.config.created,
             "owned_by": "rkllm",
             "active": model_id == engine.active_model_name,
+            "resident": model_id in engine._resident_models
+            or (model_id == engine.active_model_name and engine.model is not None),
             "interactive": bool(prof.interactive),
             "vision": engine._profile_has_vision(model_id),
             "vision_mode": (

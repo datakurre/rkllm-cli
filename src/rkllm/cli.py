@@ -641,12 +641,33 @@ def serve(
             help="Keep .rknn vision encoder(s) resident during vision processing (use --no-vision-keep-loaded to unload after each image).",
         ),
     ] = True,
+    vision_preload: Annotated[
+        bool | None,
+        typer.Option(
+            "--vision-preload/--no-vision-preload",
+            help="Preload .rknn vision encoder(s) at startup (default: preload single encoder, lazy-load multi-encoder pool).",
+        ),
+    ] = None,
     vision_batch_max_mb: Annotated[
         int,
         typer.Option(
             help="Max MiB of pre-encoded batch image embeddings kept in RAM per exclusive vision phase (0 = unlimited).",
         ),
     ] = 256,
+    memory_reserve_mb: Annotated[
+        int,
+        typer.Option(
+            envvar="RKLLM_MEMORY_RESERVE_MB",
+            help="Minimum system MemAvailable headroom (MiB) preserved when keeping multiple models or vision encoders resident (0 = disable reserve).",
+        ),
+    ] = 1536,
+    resident_models: Annotated[
+        str,
+        typer.Option(
+            envvar="RKLLM_RESIDENT_MODELS",
+            help="Multi-model RAM residency policy: single, auto, or max resident model count (e.g. 2).",
+        ),
+    ] = "single",
     image_start: Annotated[
         str | None,
         typer.Option(
@@ -1009,6 +1030,20 @@ def serve(
             help="Maximum text length per /v1/audio/speech request.",
         ),
     ] = 4096,
+    preload_asr: Annotated[
+        bool,
+        typer.Option(
+            "--preload-asr/--no-preload-asr",
+            help="Preload CPU ASR model (Parakeet TDT) at server startup.",
+        ),
+    ] = True,
+    preload_tts: Annotated[
+        bool,
+        typer.Option(
+            "--preload-tts/--no-preload-tts",
+            help="Preload CPU TTS models (Gradium Phonon) at server startup.",
+        ),
+    ] = True,
     offline: Annotated[
         bool,
         typer.Option(
@@ -1563,6 +1598,40 @@ def serve(
         if _from_cli("vision_keep_loaded"):
             for prof in file_cfg.models.values():
                 prof.vision_keep_loaded = vision_keep_loaded
+        if _from_cli("vision_preload") and vision_preload is not None:
+            for prof in file_cfg.models.values():
+                prof.vision_preload = vision_preload
+        eff_memory_reserve_mb = (
+            memory_reserve_mb
+            if (_from_cli("memory_reserve_mb") or file_cfg.memory_reserve_mb is None)
+            else file_cfg.memory_reserve_mb
+        )
+        eff_resident_models = (
+            resident_models
+            if (_from_cli("resident_models") or file_cfg.resident_models is None)
+            else file_cfg.resident_models
+        )
+        try:
+            from rkllm.config import normalize_resident_models
+
+            res_mode, res_cap = normalize_resident_models(eff_resident_models)
+            eff_resident_models = (
+                "single"
+                if res_mode == "single"
+                else ("auto" if res_cap == 0 else str(res_cap))
+            )
+        except ConfigError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        eff_preload_asr = (
+            preload_asr
+            if (_from_cli("preload_asr") or file_cfg.preload_asr is None)
+            else file_cfg.preload_asr
+        )
+        eff_preload_tts = (
+            preload_tts
+            if (_from_cli("preload_tts") or file_cfg.preload_tts is None)
+            else file_cfg.preload_tts
+        )
         _configure_server_logging(eff_log_level)
 
         selected_name = model_name or model or file_cfg.default_model
@@ -1612,11 +1681,19 @@ def serve(
             vision_mode=selected_profile.vision_mode,
             vision_core_num=selected_profile.vision_core_num,
             vision_keep_loaded=selected_profile.vision_keep_loaded,
+            vision_preload=selected_profile.vision_preload,
             vision_separated=selected_profile.vision_separated,
             vision_batch_max_mb=eff_vision_batch_max_mb,
             audio_model_path=selected_profile.audio_model_path,
             audio_core_num=selected_profile.audio_core_num,
             audio_keep_loaded=selected_profile.audio_keep_loaded,
+            keep_loaded=selected_profile.keep_loaded,
+            estimated_mem_mb=selected_profile.estimated_mem_mb,
+            memory_reserve_mb=max(0, int(eff_memory_reserve_mb)),
+            resident_models=eff_resident_models,
+            preload_models=list(file_cfg.preload_models),
+            preload_asr=eff_preload_asr,
+            preload_tts=eff_preload_tts,
             interactive=selected_profile.interactive,
             base_domain_id=selected_profile.base_domain_id,
             image_start=selected_profile.image_start,
@@ -1718,10 +1795,17 @@ def serve(
                 if cleaned:
                     cli_vision_models.append(cleaned)
 
+    from rkllm.config import normalize_resident_models
     from rkllm.config import normalize_vision_mode
 
     try:
         eff_cli_vision_mode = normalize_vision_mode(vision_mode)
+        res_mode, res_cap = normalize_resident_models(resident_models)
+        eff_cli_resident_models = (
+            "single"
+            if res_mode == "single"
+            else ("auto" if res_cap == 0 else str(res_cap))
+        )
     except ConfigError as exc:
         raise typer.BadParameter(str(exc)) from exc
 
@@ -1791,11 +1875,16 @@ def serve(
             vision_mode=eff_cli_vision_mode,
             vision_core_num=vision_core_num,
             vision_keep_loaded=vision_keep_loaded,
+            vision_preload=vision_preload,
             vision_separated=bool(cli_vision_models),
             vision_batch_max_mb=vision_batch_max_mb,
             audio_model_path=audio_model,
             audio_core_num=audio_core_num,
             audio_keep_loaded=audio_keep_loaded,
+            memory_reserve_mb=max(0, int(memory_reserve_mb)),
+            resident_models=eff_cli_resident_models,
+            preload_asr=preload_asr,
+            preload_tts=preload_tts,
             asr_backend=asr_backend,
             asr_model_dir=asr_model_dir,
             asr_vad_model=asr_vad_model,
@@ -1924,11 +2013,16 @@ def serve(
         vision_mode=eff_cli_vision_mode,
         vision_core_num=vision_core_num,
         vision_keep_loaded=vision_keep_loaded,
+        vision_preload=vision_preload,
         vision_separated=bool(cli_vision_models),
         vision_batch_max_mb=vision_batch_max_mb,
         audio_model_path=audio_model,
         audio_core_num=audio_core_num,
         audio_keep_loaded=audio_keep_loaded,
+        memory_reserve_mb=max(0, int(memory_reserve_mb)),
+        resident_models=eff_cli_resident_models,
+        preload_asr=preload_asr,
+        preload_tts=preload_tts,
         asr_backend=asr_backend,
         asr_model_dir=asr_model_dir,
         asr_vad_model=asr_vad_model,

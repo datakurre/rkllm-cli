@@ -1,4 +1,5 @@
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from rkllm.file_convert import convert_image_bytes_to_png
@@ -791,12 +792,25 @@ class RKNNImageEncoder:
         )
 
 
+def estimate_rknn_mem_mb(model_path: str) -> int:
+    """Estimate RAM needed for an RKNN encoder from its file size (fallback 1024 MiB)."""
+    try:
+        if model_path and os.path.isfile(model_path):
+            size = os.path.getsize(model_path)
+            if size > 0:
+                return max(256, int((size / (1024 * 1024)) * 1.5) + 128)
+    except OSError:
+        pass
+    return 1024
+
+
 class RKNNVisionPool:
     """Manages one or more RKNNImageEncoder instances with best-fit resolution selection.
 
     Supports keeping multiple RKNN encoders loaded simultaneously during a vision
-    phase (with automatic LRU eviction if RKNN memory allocation fails) and
-    unloading all RKNN contexts together when returning to LLM inference.
+    phase (with automatic LRU eviction if RKNN memory allocation fails or
+    MemAvailable approaches `memory_reserve_mb`) and unloading all RKNN contexts
+    together when returning to LLM inference.
     """
 
     def __init__(
@@ -808,10 +822,17 @@ class RKNNVisionPool:
         keep_loaded: bool = True,
         cache_size: int = 16,
         rknn_lib: ctypes.CDLL | None = None,
+        preload: bool = True,
+        memory_reserve_mb: int = 0,
+        mem_available_mb_fn: Callable[[], int | None] | None = None,
     ):
         self.keep_loaded = keep_loaded
+        self.preload = bool(preload)
+        self.memory_reserve_mb = max(0, int(memory_reserve_mb or 0))
+        self._mem_available_mb_fn = mem_available_mb_fn
         self._lock = threading.Lock()
         self._loaded_order: list[int] = []
+        self._measured_mem_mb: dict[str, int] = {}
         self._encoders: list[RKNNImageEncoder] = []
 
         if encoders is not None:
@@ -846,6 +867,51 @@ class RKNNVisionPool:
     def model_paths(self) -> list[str]:
         return [enc.model_path for enc in self._encoders]
 
+    @property
+    def loaded_paths(self) -> list[str]:
+        with self._lock:
+            seen: set[int] = set()
+            paths: list[str] = []
+            for idx in self._loaded_order:
+                if 0 <= idx < len(self._encoders) and self._encoders[idx].is_loaded:
+                    paths.append(self._encoders[idx].model_path)
+                    seen.add(idx)
+            for idx, enc in enumerate(self._encoders):
+                if idx not in seen and enc.is_loaded:
+                    paths.append(enc.model_path)
+            return paths
+
+    def estimate_encoder_mem_mb(self, idx: int) -> int:
+        enc = self._encoders[idx]
+        measured = self._measured_mem_mb.get(enc.model_path)
+        if measured is not None and measured > 0:
+            return measured
+        return estimate_rknn_mem_mb(enc.model_path)
+
+    def min_encoder_mem_mb(self) -> int:
+        if not self._encoders:
+            return 1024
+        return min(self.estimate_encoder_mem_mb(i) for i in range(len(self._encoders)))
+
+    def evict_one_lru(self) -> bool:
+        with self._lock:
+            return self._evict_lru_loaded(-1)
+
+    def configure_memory_policy(
+        self,
+        *,
+        memory_reserve_mb: int | None = None,
+        mem_available_mb_fn: Callable[[], int | None] | None = None,
+        preload: bool | None = None,
+    ) -> None:
+        with self._lock:
+            if memory_reserve_mb is not None:
+                self.memory_reserve_mb = max(0, int(memory_reserve_mb))
+            if mem_available_mb_fn is not None:
+                self._mem_available_mb_fn = mem_available_mb_fn
+            if preload is not None:
+                self.preload = bool(preload)
+
     def _touch_loaded(self, idx: int) -> None:
         if idx in self._loaded_order:
             self._loaded_order.remove(idx)
@@ -871,10 +937,35 @@ class RKNNVisionPool:
 
     def _run_with_lru_eviction(self, idx: int, fn):
         enc = self._encoders[idx]
+        if (
+            not enc.is_loaded
+            and self.memory_reserve_mb > 0
+            and self._mem_available_mb_fn is not None
+        ):
+            needed = self.estimate_encoder_mem_mb(idx)
+            while True:
+                avail = self._mem_available_mb_fn()
+                if avail is None or (avail - needed) >= self.memory_reserve_mb:
+                    break
+                if not self._evict_lru_loaded(idx):
+                    break
+
+        was_loaded = enc.is_loaded
+        before_avail = (
+            self._mem_available_mb_fn()
+            if (not was_loaded and self._mem_available_mb_fn is not None)
+            else None
+        )
         while True:
             try:
                 res = fn(enc)
                 self._touch_loaded(idx)
+                if not was_loaded and enc.is_loaded and before_avail is not None:
+                    after_avail = self._mem_available_mb_fn()
+                    if after_avail is not None and (before_avail - after_avail) > 64:
+                        self._measured_mem_mb[enc.model_path] = (
+                            before_avail - after_avail
+                        )
                 return res
             except RuntimeError as exc:
                 if "rknn_init failed" in str(exc) and self._evict_lru_loaded(idx):
@@ -894,9 +985,21 @@ class RKNNVisionPool:
 
     def start(self) -> None:
         with self._lock:
-            if self.keep_loaded:
-                for idx, enc in enumerate(self._encoders):
-                    self._run_with_lru_eviction(idx, lambda e: e.start())
+            if not self.keep_loaded or not self.preload:
+                return
+            for idx, _enc in enumerate(self._encoders):
+                if (
+                    self.memory_reserve_mb > 0
+                    and self._mem_available_mb_fn is not None
+                ):
+                    avail = self._mem_available_mb_fn()
+                    if (
+                        avail is not None
+                        and (avail - self.estimate_encoder_mem_mb(idx))
+                        < self.memory_reserve_mb
+                    ):
+                        break
+                self._run_with_lru_eviction(idx, lambda e: e.start())
 
     def unload_all(self) -> None:
         """Unload all RKNN contexts while preserving discovered dimensions and embedding caches."""
