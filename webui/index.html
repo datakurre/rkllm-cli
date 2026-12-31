@@ -620,6 +620,47 @@
       right: 5px;
     }
 
+    .topbar-model-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: var(--topbar-control-height);
+      padding: 0 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text);
+      font: inherit;
+      font-size: 12.5px;
+      font-weight: 550;
+      line-height: 1;
+      cursor: pointer;
+      min-width: 0;
+      max-width: 190px;
+      flex-shrink: 1;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+
+    .topbar-model-pill:hover {
+      border-color: var(--accent);
+    }
+
+    .topbar-model-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+
+    .model-pill-switching-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--warn);
+      flex-shrink: 0;
+      animation: rkllm-pulse 1.4s ease-in-out infinite;
+    }
+
     .model-pill {
       display: inline-flex;
       align-items: center;
@@ -1770,10 +1811,10 @@
     }
 
     .msg.assistant .bubble {
-      background: var(--bg-elev);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 13px 16px;
+      background: transparent;
+      border: none;
+      border-radius: 0;
+      padding: 2px 2px 4px;
       width: 100%;
     }
 
@@ -1783,6 +1824,19 @@
       border-radius: 12px;
       padding: 10px 14px;
       width: 100%;
+    }
+
+    .msg.assistant .bubble:not(.bubble-tool) > .thinking-box {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 6px 10px;
+      margin-bottom: 10px;
+    }
+
+    .msg.assistant .bubble:not(.bubble-tool) > .thinking-box summary {
+      padding: 2px 4px;
+      margin: 0;
     }
 
     .thinking-box, .tool-card {
@@ -1904,13 +1958,290 @@
       cursor: not-allowed;
     }
 
+    .output-actions.assistant-actions {
+      margin-top: 6px;
+      padding-top: 0;
+      border-top: none;
+      gap: 2px;
+    }
+
+    .icon-action-btn {
+      width: 30px;
+      height: 30px;
+      padding: 0;
+      justify-content: center;
+      border-radius: 8px;
+    }
+
     .user-msg-actions {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: flex-end;
+      gap: 2px;
+      margin-top: 2px;
+    }
+
+    .user-edit-box {
+      width: min(100%, 640px);
+      background: var(--bg-elev);
+      border: 1px solid var(--accent);
+      border-radius: 14px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.16);
+    }
+
+    .user-edit-textarea {
+      width: 100%;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 8px 10px;
+      font: inherit;
+      font-size: 14px;
+      line-height: 1.45;
+      resize: vertical;
+      outline: none;
+      min-height: 54px;
+      max-height: 40dvh;
+    }
+
+    .user-edit-textarea:focus {
+      border-color: var(--accent);
+    }
+
+    .user-edit-actions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 6px;
+    }
+
+    .img-zoom-btn {
+      display: inline-flex;
+      padding: 0;
+      margin: 0;
+      border: none;
+      background: transparent;
+      border-radius: 10px;
+      cursor: zoom-in;
+      max-width: 100%;
+    }
+
+    .img-zoom-btn:hover img {
+      opacity: 0.92;
+    }
+
+    .sheet-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 80;
+      background: rgba(0, 0, 0, 0.58);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+
+    .sheet-panel {
+      width: 100%;
+      max-width: 400px;
+      max-height: min(82dvh, 560px);
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .sheet-grabber {
+      display: none;
+      width: 36px;
+      height: 4px;
+      border-radius: 999px;
+      background: var(--border);
+      margin: 8px auto 0;
+      flex-shrink: 0;
+    }
+
+    .sheet-header {
+      padding: 12px 12px 10px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .sheet-header h2 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 650;
+    }
+
+    .sheet-body {
+      padding: 8px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .sheet-action-btn,
+    .sheet-model-row {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text);
+      font: inherit;
+      font-size: 13.5px;
+      font-weight: 500;
+      text-align: left;
+      cursor: pointer;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+
+    .sheet-action-btn:hover:not(:disabled),
+    .sheet-model-row:hover:not(:disabled) {
+      background: var(--bg-card);
+    }
+
+    .sheet-model-row.active {
+      background: var(--bg-card);
+      border-color: var(--border);
+    }
+
+    .sheet-action-btn:disabled,
+    .sheet-model-row:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .sheet-model-main {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
       gap: 4px;
-      margin-top: 4px;
+    }
+
+    .sheet-model-id {
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .sheet-model-badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+
+    .sheet-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 500;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+    }
+
+    .sheet-badge.is-accent {
+      background: rgba(56, 189, 248, 0.14);
+      border-color: rgba(56, 189, 248, 0.45);
+      color: var(--toggle-active-text);
+    }
+
+    .sheet-model-check {
+      color: var(--accent);
+      display: inline-flex;
+      flex-shrink: 0;
+    }
+
+    .sheet-footer {
+      padding: 8px 16px 10px;
+      border-top: 1px solid var(--border);
+      font-size: 11.5px;
+      color: var(--text-muted);
+      flex-shrink: 0;
+    }
+
+    .lightbox-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 95;
+      background: rgba(0, 0, 0, 0.88);
+      display: flex;
+      flex-direction: column;
+      padding-top: env(safe-area-inset-top);
+      padding-bottom: env(safe-area-inset-bottom);
+    }
+
+    .lightbox-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 14px;
+      color: #f0f6fc;
+      flex-shrink: 0;
+    }
+
+    .lightbox-toolbar .btn,
+    .lightbox-toolbar .btn-icon {
+      color: #f0f6fc;
+      background: rgba(255, 255, 255, 0.12);
+      border-color: rgba(255, 255, 255, 0.22);
+    }
+
+    .lightbox-caption {
+      font-size: 13px;
+      font-weight: 500;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+
+    .lightbox-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .lightbox-img-wrap {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 8px 14px 18px;
+    }
+
+    .lightbox-img {
+      max-width: 100%;
+      max-height: 100%;
+      object-fit: contain;
+      border-radius: 10px;
+      box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55);
+      background: rgba(255, 255, 255, 0.03);
     }
 
     .output-action-btn.copied {
@@ -2988,6 +3319,13 @@
         padding: calc(6px + env(safe-area-inset-top)) 10px 6px;
         gap: 6px;
       }
+      .chat-tabs {
+        display: none;
+      }
+      .topbar-model-pill {
+        max-width: 100%;
+        flex: 0 1 auto;
+      }
       .messages {
         padding: 12px 10px 16px;
         gap: 12px;
@@ -2999,9 +3337,27 @@
         padding: 9px 12px;
         border-radius: 14px;
       }
-      .msg.assistant .bubble,
+      .msg.assistant .bubble {
+        padding: 2px 0 4px;
+      }
       .msg.assistant .bubble.bubble-tool {
-        padding: 11px 13px;
+        padding: 10px 12px;
+      }
+      .sheet-backdrop {
+        align-items: flex-end;
+        padding: 0;
+      }
+      .sheet-panel {
+        max-width: 100%;
+        max-height: 82dvh;
+        border-radius: 18px 18px 0 0;
+        border-left: none;
+        border-right: none;
+        border-bottom: none;
+        padding-bottom: env(safe-area-inset-bottom);
+      }
+      .sheet-grabber {
+        display: block;
       }
       .empty-state {
         margin: 2vh auto 0;
@@ -3068,6 +3424,7 @@
     /* Prevent iOS Safari / mobile browser auto-zoom when focusing form controls */
     @media (pointer: coarse), (max-width: 780px) {
       .composer textarea,
+      .user-edit-textarea,
       .model-select,
       .field input:not([type="checkbox"]),
       .field textarea {
@@ -3086,6 +3443,8 @@
       .chat-item-del { width: 34px; height: 34px; }
       .drawer-tab, .toggle-chip { height: 38px; }
       .output-action-btn { min-height: 34px; padding: 5px 10px; }
+      .icon-action-btn { width: 38px; height: 38px; padding: 0; }
+      .sheet-action-btn, .sheet-model-row { min-height: 46px; }
       .code-copy { width: 34px; height: 32px; }
       .composer-send-wrap { width: 42px; height: 42px; }
       .composer-send-btn, .composer-queue-btn { width: 34px; height: 34px; }

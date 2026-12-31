@@ -22,6 +22,7 @@ module Icons exposing
     , menu
     , messageSquare
     , mic
+    , moreHorizontal
     , paperclip
     , pencil
     , plus
@@ -399,6 +400,23 @@ mic size =
         [ path "M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"
         , path "M19 10v2a7 7 0 0 1-14 0v-2"
         , line "12" "19" "12" "22"
+        ]
+
+
+moreHorizontal : Int -> Html msg
+moreHorizontal size =
+    svgNode "svg"
+        [ attr "class" "icon"
+        , attr "width" (String.fromInt size)
+        , attr "height" (String.fromInt size)
+        , attr "viewBox" "0 0 24 24"
+        , attr "fill" "currentColor"
+        , attr "stroke" "none"
+        , attr "aria-hidden" "true"
+        ]
+        [ circle "5" "12" "1.75"
+        , circle "12" "12" "1.75"
+        , circle "19" "12" "1.75"
         ]
 
 

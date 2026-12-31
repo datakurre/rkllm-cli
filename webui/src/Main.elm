@@ -655,6 +655,13 @@ type alias RadioAudioClip =
     }
 
 
+type alias LightboxImage =
+    { src : String
+    , alt : String
+    , downloadName : String
+    }
+
+
 type alias Model =
     { conversations : List Conversation
     , activeId : String
@@ -692,6 +699,11 @@ type alias Model =
     , advancedSettingsOpen : Bool
     , openSettingHelp : Maybe String
     , copiedBlockId : Maybe String
+    , editingMessageId : Maybe Int
+    , editingMessageText : String
+    , openMsgMenuId : Maybe Int
+    , lightboxImage : Maybe LightboxImage
+    , modelPickerOpen : Bool
     , batchForm : BatchForm
     , batchList : List BatchSummary
     , batchesById : Dict String BatchDetail
@@ -929,6 +941,11 @@ init rawFlags =
             , advancedSettingsOpen = False
             , openSettingHelp = Nothing
             , copiedBlockId = Nothing
+            , editingMessageId = Nothing
+            , editingMessageText = ""
+            , openMsgMenuId = Nothing
+            , lightboxImage = Nothing
+            , modelPickerOpen = False
             , batchForm = defaultBatchForm (defaultBatchLanguageFor flags.browserLanguages initState.settings)
             , batchList = []
             , batchesById = Dict.empty
@@ -1051,6 +1068,16 @@ type Msg
     | NewChat
     | RetryFromMessage Int
     | ForkAtMessage Int
+    | StartEditUserMessage Int String
+    | UpdateEditUserMessage String
+    | CancelEditUserMessage
+    | SubmitEditUserMessage
+    | ToggleMsgMenu Int
+    | CloseMsgMenu
+    | OpenLightbox String String String
+    | CloseLightbox
+    | ToggleModelPicker
+    | CloseModelPicker
     | SelectChat String
     | CloseChatTab String
     | DeleteChat String
@@ -1245,7 +1272,9 @@ update msg model =
             ( model, Cmd.batch (fetchHealth (effectiveApiKey model) :: attachPendingJobsCmd model ++ attachActiveConversationBatchesCmd model) )
 
         ToggleQueuePanel ->
-            ( { model | queuePanelOpen = not model.queuePanelOpen }, fetchHealth (effectiveApiKey model) )
+            ( { model | queuePanelOpen = not model.queuePanelOpen, modelPickerOpen = False, openMsgMenuId = Nothing }
+            , fetchHealth (effectiveApiKey model)
+            )
 
         CloseQueuePanel ->
             ( { model | queuePanelOpen = False }, Cmd.none )
@@ -1261,11 +1290,12 @@ update msg model =
                             ""
             in
             if isBusy model || String.isEmpty (String.trim targetModel) || targetModel == currentModel then
-                ( model, Cmd.none )
+                ( { model | modelPickerOpen = False }, Cmd.none )
 
             else
                 ( { model
                     | switchingModel = Just targetModel
+                    , modelPickerOpen = False
                     , errorBanner = Nothing
                     , statusNotice = Just (t.loadingModelOnNpu targetModel)
                   }
@@ -1689,7 +1719,7 @@ update msg model =
                     payload =
                         encodeShortcutCompressRequest model conv detectedReq "" "" ""
                 in
-                ( { model | shortcutModal = Just modalState }
+                ( { model | shortcutModal = Just modalState, openMsgMenuId = Nothing }
                 , compressShortcut payload
                 )
 
@@ -1923,7 +1953,7 @@ update msg model =
                 payload =
                     encodeBookmarkExtractRequest model conv detectedUrl
             in
-            ( { model | bookmarkModal = Just modalState }
+            ( { model | bookmarkModal = Just modalState, openMsgMenuId = Nothing }
             , extractBookmark payload
             )
 
@@ -2934,7 +2964,7 @@ update msg model =
             )
 
         DownloadChatPhotoMetadata storageKey description ->
-            ( { model | statusNotice = Just (t.batchDownloadingExport "image") }
+            ( { model | statusNotice = Just (t.batchDownloadingExport "image"), openMsgMenuId = Nothing }
             , stagedFileAction
                 (Encode.object
                     [ ( "action", Encode.string "embed_chat_image_metadata" )
@@ -2946,7 +2976,7 @@ update msg model =
             )
 
         DownloadRawOutput filename mime content ->
-            ( { model | statusNotice = Just (t.batchExportedNotice filename) }
+            ( { model | statusNotice = Just (t.batchExportedNotice filename), openMsgMenuId = Nothing }
             , downloadContent
                 (Encode.object
                     [ ( "filename", Encode.string filename )
@@ -2982,6 +3012,10 @@ update msg model =
                             , lastDeletedChat = Nothing
                             , sidebarOpen = False
                             , showScrollToBottom = False
+                            , editingMessageId = Nothing
+                            , editingMessageText = ""
+                            , openMsgMenuId = Nothing
+                            , modelPickerOpen = False
                             , toolRound = 0
                         }
                 in
@@ -2997,6 +3031,13 @@ update msg model =
 
             else
                 let
+                    baseModel =
+                        { model
+                            | openMsgMenuId = Nothing
+                            , editingMessageId = Nothing
+                            , editingMessageText = ""
+                        }
+
                     takeBefore tId msgs =
                         case msgs of
                             [] ->
@@ -3063,9 +3104,9 @@ update msg model =
                                             model.conversations
 
                                     updatedModel =
-                                        { model
+                                        { baseModel
                                             | conversations = updatedConvs
-                                            , nextMsgId = model.nextMsgId + 2
+                                            , nextMsgId = baseModel.nextMsgId + 2
                                             , streaming = True
                                             , runningTool = Nothing
                                             , toolQueue = []
@@ -3108,9 +3149,9 @@ update msg model =
                                             model.conversations
 
                                     updatedModel =
-                                        { model
+                                        { baseModel
                                             | conversations = updatedConvs
-                                            , nextMsgId = model.nextMsgId + 1
+                                            , nextMsgId = baseModel.nextMsgId + 1
                                             , streaming = True
                                             , runningTool = Nothing
                                             , toolQueue = []
@@ -3246,9 +3287,9 @@ update msg model =
                                                         model.conversations
 
                                                 updatedModel =
-                                                    { model
+                                                    { baseModel
                                                         | conversations = updatedConvs
-                                                        , nextMsgId = model.nextMsgId + 1
+                                                        , nextMsgId = baseModel.nextMsgId + 1
                                                         , streaming = True
                                                         , runningTool = Nothing
                                                         , toolQueue = []
@@ -3333,11 +3374,171 @@ update msg model =
                                 , statusNotice = Just t.forkedChatNotice
                                 , lastDeletedChat = Nothing
                                 , sidebarOpen = False
+                                , editingMessageId = Nothing
+                                , editingMessageText = ""
+                                , openMsgMenuId = Nothing
+                                , modelPickerOpen = False
                                 , toolRound = 0
                                 , copiedBlockId = Nothing
                             }
                     in
                     ( updated, Cmd.batch [ persist updated, scrollBottom False ] )
+
+        StartEditUserMessage msgId content ->
+            if isBusy model then
+                ( model, Cmd.none )
+
+            else
+                ( { model
+                    | editingMessageId = Just msgId
+                    , editingMessageText = content
+                    , openMsgMenuId = Nothing
+                  }
+                , Cmd.none
+                )
+
+        UpdateEditUserMessage txt ->
+            ( { model | editingMessageText = txt }, Cmd.none )
+
+        CancelEditUserMessage ->
+            ( { model | editingMessageId = Nothing, editingMessageText = "" }, Cmd.none )
+
+        SubmitEditUserMessage ->
+            if isBusy model then
+                ( model, Cmd.none )
+
+            else
+                case model.editingMessageId of
+                    Nothing ->
+                        ( model, Cmd.none )
+
+                    Just targetMsgId ->
+                        let
+                            conv =
+                                activeConversation model
+
+                            takeBefore tId msgs =
+                                case msgs of
+                                    [] ->
+                                        []
+
+                                    m :: rest ->
+                                        if m.id == tId then
+                                            []
+
+                                        else
+                                            m :: takeBefore tId rest
+                        in
+                        case List.head (List.filter (\m -> m.id == targetMsgId && m.role == UserRole) conv.messages) of
+                            Nothing ->
+                                ( { model | editingMessageId = Nothing, editingMessageText = "" }, Cmd.none )
+
+                            Just targetMsg ->
+                                let
+                                    trimmed =
+                                        String.trim model.editingMessageText
+                                in
+                                if String.isEmpty trimmed && List.isEmpty targetMsg.images then
+                                    ( model, Cmd.none )
+
+                                else
+                                    let
+                                        prefixMsgs =
+                                            takeBefore targetMsgId conv.messages
+
+                                        editedUserMsg =
+                                            { targetMsg | id = model.nextMsgId, content = trimmed }
+
+                                        newAssistantMsg =
+                                            emptyAssistantMessage (model.nextMsgId + 1)
+
+                                        updatedConvs =
+                                            List.map
+                                                (\c ->
+                                                    if c.id == model.activeId then
+                                                        let
+                                                            nextTitle =
+                                                                if List.isEmpty prefixMsgs && not (String.isEmpty trimmed) then
+                                                                    truncateTitle trimmed
+
+                                                                else
+                                                                    c.title
+                                                        in
+                                                        { c
+                                                            | title = nextTitle
+                                                            , messages = prefixMsgs ++ [ editedUserMsg, newAssistantMsg ]
+                                                            , queuedPrompts = []
+                                                        }
+
+                                                    else
+                                                        c
+                                                )
+                                                model.conversations
+
+                                        updatedModel =
+                                            { model
+                                                | conversations = updatedConvs
+                                                , nextMsgId = model.nextMsgId + 2
+                                                , editingMessageId = Nothing
+                                                , editingMessageText = ""
+                                                , openMsgMenuId = Nothing
+                                                , showScrollToBottom = False
+                                                , streaming = True
+                                                , runningTool = Nothing
+                                                , toolQueue = []
+                                                , pendingApproval = Nothing
+                                                , toolRound = 0
+                                                , lastUserPrompt = trimmed
+                                                , errorBanner = Nothing
+                                                , statusNotice = Nothing
+                                                , lastDeletedChat = Nothing
+                                                , copiedBlockId = Nothing
+                                                , lastToolError = Nothing
+                                                , consecutiveSameToolError = 0
+                                            }
+                                    in
+                                    launchAssistantStream True newAssistantMsg.id updatedModel
+
+        ToggleMsgMenu msgId ->
+            let
+                nextId =
+                    if model.openMsgMenuId == Just msgId then
+                        Nothing
+
+                    else
+                        Just msgId
+            in
+            ( { model | openMsgMenuId = nextId, modelPickerOpen = False }, Cmd.none )
+
+        CloseMsgMenu ->
+            ( { model | openMsgMenuId = Nothing }, Cmd.none )
+
+        OpenLightbox src alt dlName ->
+            if isSafeDataImageUrl src then
+                ( { model
+                    | lightboxImage = Just { src = src, alt = alt, downloadName = dlName }
+                    , openMsgMenuId = Nothing
+                  }
+                , Cmd.none
+                )
+
+            else
+                ( model, Cmd.none )
+
+        CloseLightbox ->
+            ( { model | lightboxImage = Nothing }, Cmd.none )
+
+        ToggleModelPicker ->
+            ( { model
+                | modelPickerOpen = not model.modelPickerOpen
+                , openMsgMenuId = Nothing
+                , queuePanelOpen = False
+              }
+            , Cmd.none
+            )
+
+        CloseModelPicker ->
+            ( { model | modelPickerOpen = False }, Cmd.none )
 
         SelectChat cid ->
             if not (canSwitchChat model) then
@@ -3363,6 +3564,10 @@ update msg model =
                             , lastDeletedChat = Nothing
                             , sidebarOpen = False
                             , showScrollToBottom = False
+                            , editingMessageId = Nothing
+                            , editingMessageText = ""
+                            , openMsgMenuId = Nothing
+                            , modelPickerOpen = False
                             , toolRound = 0
                         }
 
@@ -3441,6 +3646,10 @@ update msg model =
                                         , errorBanner = Nothing
                                         , statusNotice = Nothing
                                         , showScrollToBottom = False
+                                        , editingMessageId = Nothing
+                                        , editingMessageText = ""
+                                        , openMsgMenuId = Nothing
+                                        , modelPickerOpen = False
                                         , toolRound = 0
                                     }
 
@@ -3500,6 +3709,10 @@ update msg model =
                                         , errorBanner = Nothing
                                         , statusNotice = Nothing
                                         , showScrollToBottom = False
+                                        , editingMessageId = Nothing
+                                        , editingMessageText = ""
+                                        , openMsgMenuId = Nothing
+                                        , modelPickerOpen = False
                                         , toolRound = 0
                                     }
                             in
@@ -3593,6 +3806,10 @@ update msg model =
                             , openTabIds = nextTabs
                             , nextConvSeq = deleteOutcome.seq
                             , lastDeletedChat = undoInfo
+                            , editingMessageId = Nothing
+                            , editingMessageText = ""
+                            , openMsgMenuId = Nothing
+                            , modelPickerOpen = False
                         }
                 in
                 ( updated, persist updated )
@@ -3652,6 +3869,8 @@ update msg model =
             ( { model
                 | sidebarOpen = not model.sidebarOpen
                 , openSettingHelp = Nothing
+                , modelPickerOpen = False
+                , openMsgMenuId = Nothing
               }
             , Cmd.none
             )
@@ -4691,6 +4910,10 @@ sendPreparedPrompt forceScroll effectiveContent photos model =
                 , statusNotice = Nothing
                 , lastDeletedChat = Nothing
                 , copiedBlockId = Nothing
+                , editingMessageId = Nothing
+                , editingMessageText = ""
+                , openMsgMenuId = Nothing
+                , modelPickerOpen = False
                 , showScrollToBottom =
                     if forceScroll then
                         False
@@ -7255,6 +7478,9 @@ view model =
             ]
         , viewShortcutModal model
         , viewBookmarkModal model
+        , viewModelPickerSheet model
+        , viewMessageActionSheet model
+        , viewLightbox model
         ]
 
 
@@ -8239,6 +8465,60 @@ viewBookmarksSettingsGroup model =
         ]
 
 
+interactiveModelEntries : HealthInfo -> List ModelCapability
+interactiveModelEntries h =
+    if List.isEmpty h.modelsInfo then
+        let
+            ids =
+                if List.isEmpty h.models then
+                    [ h.model ]
+
+                else
+                    h.models
+        in
+        List.map
+            (\mid ->
+                { id = mid
+                , active = mid == h.model
+                , interactive = True
+                , vision = False
+                , audio = False
+                , asr = False
+                }
+            )
+            ids
+
+    else
+        let
+            interactiveEntries =
+                List.filter .interactive h.modelsInfo
+
+            activeNonInteractive =
+                h.modelsInfo
+                    |> List.filter (\m -> m.id == h.model && not m.interactive)
+        in
+        if List.isEmpty interactiveEntries then
+            case activeNonInteractive of
+                [] ->
+                    [ { id = h.model
+                      , active = True
+                      , interactive = True
+                      , vision = h.vision
+                      , audio = h.audio
+                      , asr = h.asr
+                      }
+                    ]
+
+                entries ->
+                    entries
+
+        else if List.any (\m -> m.id == h.model) interactiveEntries then
+            interactiveEntries
+
+        else
+            activeNonInteractive ++ interactiveEntries
+
+
 viewModelSettingField : Model -> Html Msg
 viewModelSettingField model =
     let
@@ -8468,6 +8748,45 @@ viewTopbar model =
             div [ Attr.class "chat-tabs", Attr.attribute "role" "tablist", Attr.attribute "aria-label" t.openChatsAria ]
                 (List.map (viewTopbarTab model) openTabs)
 
+        modelPill =
+            case model.health of
+                HealthOk h ->
+                    let
+                        shownModel =
+                            model.switchingModel
+                                |> Maybe.withDefault
+                                    (h.switchingTo |> Maybe.withDefault h.model)
+
+                        isSwitching =
+                            model.switchingModel /= Nothing || h.switchingTo /= Nothing
+                    in
+                    button
+                        [ Attr.type_ "button"
+                        , Attr.class "topbar-model-pill"
+                        , Attr.title t.chooseModelTitle
+                        , Attr.attribute "aria-label" (t.chooseModelTitle ++ ": " ++ shownModel)
+                        , Attr.attribute "aria-haspopup" "dialog"
+                        , Attr.attribute "aria-expanded"
+                            (if model.modelPickerOpen then
+                                "true"
+
+                             else
+                                "false"
+                            )
+                        , Events.onClick ToggleModelPicker
+                        ]
+                        [ if isSwitching then
+                            span [ Attr.class "model-pill-switching-dot", Attr.attribute "aria-hidden" "true" ] []
+
+                          else
+                            text ""
+                        , span [ Attr.class "topbar-model-name" ] [ text shownModel ]
+                        , Icons.chevronDown 13
+                        ]
+
+                _ ->
+                    text ""
+
         queueBadge =
             case model.health of
                 HealthOk h ->
@@ -8564,6 +8883,7 @@ viewTopbar model =
                   else
                     text ""
                 ]
+            , modelPill
             , tabBar
             , queueBadge
             ]
@@ -8960,6 +9280,60 @@ viewScrollToBottomButton model conv =
         ]
 
 
+conversationMessageMeta : Model -> Conversation -> { canInteract : Bool, canSaveShortcut : Bool, canBookmarkService : Bool, lastCompletedAssistantId : Maybe Int, prevWritablePhotosAt : Int -> List ChatPhotoRef }
+conversationMessageMeta model conv =
+    let
+        writableFormats =
+            case model.health of
+                HealthOk h ->
+                    h.imageMetadata.writableFormats
+
+                _ ->
+                    defaultImageMetadataCaps.writableFormats
+
+        canInteract =
+            canSwitchChat model
+                && conv.pendingJob == Nothing
+                && model.runningTool == Nothing
+                && model.pendingApproval == Nothing
+
+        msgList =
+            conv.messages
+
+        lastCompletedAssistantId =
+            msgList
+                |> List.filter (\msg -> msg.role == AssistantRole && msg.batchId == Nothing && not (String.isEmpty (String.trim msg.content)))
+                |> List.reverse
+                |> List.head
+                |> Maybe.map .id
+
+        prevMsgAt i =
+            if i <= 0 then
+                Nothing
+
+            else
+                msgList |> List.drop (i - 1) |> List.head
+
+        prevWritablePhotosAt idx =
+            case prevMsgAt idx of
+                Just prevM ->
+                    if prevM.role == UserRole && not (List.isEmpty prevM.photoRefs) then
+                        List.filter (\pr -> List.member (String.toLower pr.format) writableFormats) prevM.photoRefs
+
+                    else
+                        []
+
+                Nothing ->
+                    []
+    in
+    { canInteract = canInteract
+    , canSaveShortcut = canCompressConversation model conv
+    , canBookmarkService = canBookmarkConversation model conv
+    , lastCompletedAssistantId = lastCompletedAssistantId
+    , prevWritablePhotosAt = prevWritablePhotosAt
+    }
+
+
 viewMessages : Model -> Conversation -> Html Msg
 viewMessages model conv =
     let
@@ -9008,42 +9382,11 @@ viewMessages model conv =
                 total =
                     List.length conv.messages
 
-                writableFormats =
-                    case model.health of
-                        HealthOk h ->
-                            h.imageMetadata.writableFormats
-
-                        _ ->
-                            defaultImageMetadataCaps.writableFormats
-
-                canInteract =
-                    canSwitchChat model
-                        && conv.pendingJob == Nothing
-                        && model.runningTool == Nothing
-                        && model.pendingApproval == Nothing
+                meta =
+                    conversationMessageMeta model conv
 
                 msgList =
                     conv.messages
-
-                canSaveShortcut =
-                    canCompressConversation model conv
-
-                canBookmarkService =
-                    canBookmarkConversation model conv
-
-                lastCompletedAssistantId =
-                    msgList
-                        |> List.filter (\msg -> msg.role == AssistantRole && msg.batchId == Nothing && not (String.isEmpty (String.trim msg.content)))
-                        |> List.reverse
-                        |> List.head
-                        |> Maybe.map .id
-
-                prevMsgAt i =
-                    if i <= 0 then
-                        Nothing
-
-                    else
-                        msgList |> List.drop (i - 1) |> List.head
 
                 canRetryToolAt i msg =
                     if msg.role /= ToolRole then
@@ -9079,16 +9422,19 @@ viewMessages model conv =
                                     (model.streaming && idx == total - 1) || (msgPendingJob /= Nothing)
 
                                 prevWritablePhotos =
-                                    case ( m.role, m.batchId, prevMsgAt idx ) of
-                                        ( AssistantRole, Nothing, Just prevM ) ->
-                                            if prevM.role == UserRole && not (List.isEmpty prevM.photoRefs) then
-                                                List.filter (\pr -> List.member (String.toLower pr.format) writableFormats) prevM.photoRefs
-
-                                            else
-                                                []
+                                    case ( m.role, m.batchId ) of
+                                        ( AssistantRole, Nothing ) ->
+                                            meta.prevWritablePhotosAt idx
 
                                         _ ->
                                             []
+
+                                editingText =
+                                    if model.editingMessageId == Just m.id then
+                                        Just model.editingMessageText
+
+                                    else
+                                        Nothing
                             in
                             case m.batchId of
                                 Just bid ->
@@ -9099,10 +9445,11 @@ viewMessages model conv =
                                     viewMessage
                                         lang
                                         model.copiedBlockId
+                                        editingText
                                         isActiveStream
-                                        (canSaveShortcut && Just m.id == lastCompletedAssistantId)
-                                        (canBookmarkService && Just m.id == lastCompletedAssistantId)
-                                        canInteract
+                                        (meta.canSaveShortcut && Just m.id == meta.lastCompletedAssistantId)
+                                        (meta.canBookmarkService && Just m.id == meta.lastCompletedAssistantId)
+                                        meta.canInteract
                                         (canRetryToolAt idx m)
                                         msgPendingJob
                                         prevWritablePhotos
@@ -9579,8 +9926,24 @@ maybeAutoReadbackCmd model =
                 ( model, Cmd.none )
 
 
-viewMessage : I18n.Lang -> Maybe String -> Bool -> Bool -> Bool -> Bool -> Bool -> Maybe PendingJob -> List ChatPhotoRef -> MessageAudioMeta -> ChatMessage -> Html Msg
-viewMessage lang copiedBlockId isActiveStream canSaveAsShortcut canBookmarkService canInteract canRetryTool maybePendingJob prevWritablePhotos audioMeta message =
+imageExtFromDataUrl : String -> String
+imageExtFromDataUrl url =
+    let
+        lower =
+            String.toLower url
+    in
+    if String.startsWith "data:image/png" lower then
+        ".png"
+
+    else if String.startsWith "data:image/webp" lower then
+        ".webp"
+
+    else
+        ".jpg"
+
+
+viewMessage : I18n.Lang -> Maybe String -> Maybe String -> Bool -> Bool -> Bool -> Bool -> Bool -> Maybe PendingJob -> List ChatPhotoRef -> MessageAudioMeta -> ChatMessage -> Html Msg
+viewMessage lang copiedBlockId editingText isActiveStream canSaveAsShortcut canBookmarkService canInteract canRetryTool maybePendingJob prevWritablePhotos audioMeta message =
     let
         t =
             I18n.translations lang
@@ -9590,43 +9953,131 @@ viewMessage lang copiedBlockId isActiveStream canSaveAsShortcut canBookmarkServi
             let
                 safePhotos =
                     List.filter isSafeDataImageUrl message.images
-            in
-            div [ Attr.class "msg user" ]
-                [ div [ Attr.class "bubble" ]
-                    [ if List.isEmpty safePhotos then
+
+                photosView =
+                    if List.isEmpty safePhotos then
                         text ""
 
-                      else
+                    else
                         div [ Attr.class "user-images" ]
-                            (List.map
-                                (\srcUrl -> img [ Attr.src srcUrl, Attr.alt t.attachedPhotoAlt ] [])
+                            (List.indexedMap
+                                (\imgIdx srcUrl ->
+                                    let
+                                        dlName =
+                                            "photo-" ++ String.fromInt message.id ++ "-" ++ String.fromInt (imgIdx + 1) ++ imageExtFromDataUrl srcUrl
+                                    in
+                                    button
+                                        [ Attr.type_ "button"
+                                        , Attr.class "img-zoom-btn"
+                                        , Attr.title t.zoomImageAria
+                                        , Attr.attribute "aria-label" t.zoomImageAria
+                                        , Events.onClick (OpenLightbox srcUrl t.attachedPhotoAlt dlName)
+                                        ]
+                                        [ img [ Attr.src srcUrl, Attr.alt t.attachedPhotoAlt ] [] ]
+                                )
                                 safePhotos
                             )
-                    , text message.content
-                    ]
-                , div [ Attr.class "user-msg-actions" ]
-                    [ button
-                        [ Attr.type_ "button"
-                        , Attr.class "output-action-btn"
-                        , Attr.title t.retryTitle
-                        , Attr.disabled (not canInteract)
-                        , Events.onClick (RetryFromMessage message.id)
+
+                userCopyId =
+                    "user-" ++ String.fromInt message.id
+
+                userCopied =
+                    copiedBlockId == Just userCopyId
+            in
+            div [ Attr.class "msg user" ]
+                (case editingText of
+                    Just draftVal ->
+                        let
+                            canSaveEdit =
+                                canInteract && (not (String.isEmpty (String.trim draftVal)) || not (List.isEmpty safePhotos))
+                        in
+                        [ div [ Attr.class "user-edit-box" ]
+                            [ photosView
+                            , textarea
+                                [ Attr.id "edit-user-msg-input"
+                                , Attr.class "user-edit-textarea"
+                                , Attr.attribute "aria-label" t.editMessageTitle
+                                , Attr.rows (clamp 2 8 (List.length (String.lines draftVal)))
+                                , Attr.value draftVal
+                                , Attr.autofocus True
+                                , Events.onInput UpdateEditUserMessage
+                                , onEnterSend SubmitEditUserMessage
+                                ]
+                                []
+                            , div [ Attr.class "user-edit-actions" ]
+                                [ button
+                                    [ Attr.type_ "button"
+                                    , Attr.class "btn btn-sm"
+                                    , Attr.attribute "data-edit-msg-cancel" "true"
+                                    , Events.onClick CancelEditUserMessage
+                                    ]
+                                    [ text t.shortcutCancelBtn ]
+                                , button
+                                    [ Attr.type_ "button"
+                                    , Attr.class "btn btn-sm btn-primary"
+                                    , Attr.disabled (not canSaveEdit)
+                                    , Events.onClick SubmitEditUserMessage
+                                    ]
+                                    [ Icons.arrowUp 13
+                                    , span [] [ text t.saveAndSendBtn ]
+                                    ]
+                                ]
+                            ]
                         ]
-                        [ Icons.rotateCcw 13
-                        , span [] [ text t.retry ]
+
+                    Nothing ->
+                        [ div [ Attr.class "bubble" ]
+                            [ photosView
+                            , text message.content
+                            ]
+                        , div [ Attr.class "user-msg-actions" ]
+                            [ if not (String.isEmpty (String.trim message.content)) then
+                                button
+                                    [ Attr.type_ "button"
+                                    , Attr.classList [ ( "output-action-btn", True ), ( "icon-action-btn", True ), ( "copied", userCopied ) ]
+                                    , Attr.title t.copyMessageTitle
+                                    , Attr.attribute "aria-label" t.copyMessageTitle
+                                    , Events.onClick (CopyCode userCopyId message.content)
+                                    ]
+                                    [ if userCopied then
+                                        Icons.check 14
+
+                                      else
+                                        Icons.copy 14
+                                    ]
+
+                              else
+                                text ""
+                            , button
+                                [ Attr.type_ "button"
+                                , Attr.class "output-action-btn icon-action-btn"
+                                , Attr.title t.editMessageTitle
+                                , Attr.attribute "aria-label" t.editMessageTitle
+                                , Attr.disabled (not canInteract)
+                                , Events.onClick (StartEditUserMessage message.id message.content)
+                                ]
+                                [ Icons.pencil 14 ]
+                            , button
+                                [ Attr.type_ "button"
+                                , Attr.class "output-action-btn icon-action-btn"
+                                , Attr.title t.retryTitle
+                                , Attr.attribute "aria-label" t.retryTitle
+                                , Attr.disabled (not canInteract)
+                                , Events.onClick (RetryFromMessage message.id)
+                                ]
+                                [ Icons.rotateCcw 14 ]
+                            , button
+                                [ Attr.type_ "button"
+                                , Attr.class "output-action-btn icon-action-btn"
+                                , Attr.title t.forkTitle
+                                , Attr.attribute "aria-label" t.forkTitle
+                                , Attr.disabled (not canInteract)
+                                , Events.onClick (ForkAtMessage message.id)
+                                ]
+                                [ Icons.gitBranch 14 ]
+                            ]
                         ]
-                    , button
-                        [ Attr.type_ "button"
-                        , Attr.class "output-action-btn"
-                        , Attr.title t.forkTitle
-                        , Attr.disabled (not canInteract)
-                        , Events.onClick (ForkAtMessage message.id)
-                        ]
-                        [ Icons.gitBranch 13
-                        , span [] [ text t.fork ]
-                        ]
-                    ]
-                ]
+                )
 
         ToolRole ->
             let
@@ -9775,7 +10226,14 @@ viewMessage lang copiedBlockId isActiveStream canSaveAsShortcut canBookmarkServi
                                             "image-" ++ String.fromInt message.id ++ "-" ++ String.fromInt (imgIdx + 1) ++ ".png"
                                     in
                                     div [ Attr.class "tool-image-item" ]
-                                        [ img [ Attr.src srcUrl, Attr.alt t.chartOutputAlt ] []
+                                        [ button
+                                            [ Attr.type_ "button"
+                                            , Attr.class "img-zoom-btn"
+                                            , Attr.title t.zoomImageAria
+                                            , Attr.attribute "aria-label" t.zoomImageAria
+                                            , Events.onClick (OpenLightbox srcUrl t.chartOutputAlt imgName)
+                                            ]
+                                            [ img [ Attr.src srcUrl, Attr.alt t.chartOutputAlt ] [] ]
                                         , div []
                                             [ a
                                                 [ Attr.class "output-action-btn"
@@ -9972,44 +10430,34 @@ viewMessage lang copiedBlockId isActiveStream canSaveAsShortcut canBookmarkServi
                         div []
                             (List.indexedMap (\tcIdx tc -> viewToolCallCard t copiedBlockId ("tc-" ++ String.fromInt message.id ++ "-" ++ String.fromInt tcIdx) tc) message.toolCalls)
                     , if not isActiveStream && (hasBodyContent || not (List.isEmpty message.toolCalls)) then
-                        div [ Attr.class "output-actions" ]
+                        div [ Attr.class "output-actions assistant-actions" ]
                             ((if hasBodyContent then
                                 [ button
                                     [ Attr.type_ "button"
-                                    , Attr.classList [ ( "output-action-btn", True ), ( "copied", msgCopied ) ]
+                                    , Attr.classList [ ( "output-action-btn", True ), ( "icon-action-btn", True ), ( "copied", msgCopied ) ]
                                     , Attr.title t.copyMarkdown
+                                    , Attr.attribute "aria-label" t.copyMarkdown
                                     , Events.onClick (CopyCode msgCopyId message.content)
                                     ]
                                     [ if msgCopied then
-                                        Icons.check 13
+                                        Icons.check 15
 
                                       else
-                                        Icons.copy 13
-                                    , span []
-                                        [ text
-                                            (if msgCopied then
-                                                t.copied
-
-                                             else
-                                                t.copyMarkdown
-                                            )
-                                        ]
-                                    ]
-                                , button
-                                    [ Attr.type_ "button"
-                                    , Attr.class "output-action-btn"
-                                    , Attr.title t.downloadMarkdown
-                                    , Events.onClick (DownloadRawOutput ("reply-" ++ String.fromInt message.id ++ ".md") "text/markdown;charset=utf-8" message.content)
-                                    ]
-                                    [ Icons.download 13
-                                    , span [] [ text t.downloadMarkdown ]
+                                        Icons.copy 15
                                     ]
                                 ]
                                     ++ (if audioMeta.ttsEnabled then
                                             [ button
                                                 [ Attr.type_ "button"
-                                                , Attr.classList [ ( "output-action-btn", True ), ( "copied", audioMeta.isSpeaking ) ]
+                                                , Attr.classList [ ( "output-action-btn", True ), ( "icon-action-btn", True ), ( "copied", audioMeta.isSpeaking ) ]
                                                 , Attr.title
+                                                    (if audioMeta.isSpeaking then
+                                                        t.stopSpeakingBtn
+
+                                                     else
+                                                        t.speakBtn
+                                                    )
+                                                , Attr.attribute "aria-label"
                                                     (if audioMeta.isSpeaking then
                                                         t.stopSpeakingBtn
 
@@ -10019,29 +10467,10 @@ viewMessage lang copiedBlockId isActiveStream canSaveAsShortcut canBookmarkServi
                                                 , Events.onClick (SpeakMessage message.id message.content)
                                                 ]
                                                 [ if audioMeta.isSpeaking then
-                                                    Icons.stopSquare 13
+                                                    Icons.stopSquare 14
 
                                                   else
-                                                    Icons.volume2 13
-                                                , span []
-                                                    [ text
-                                                        (if audioMeta.isSpeaking then
-                                                            t.stopSpeakingBtn
-
-                                                         else
-                                                            t.speakBtn
-                                                        )
-                                                    ]
-                                                ]
-                                            , button
-                                                [ Attr.type_ "button"
-                                                , Attr.class "output-action-btn"
-                                                , Attr.title t.retroRadioBtn
-                                                , Attr.disabled audioMeta.isRadioLoading
-                                                , Events.onClick (RenderRadioMessage message.id message.content)
-                                                ]
-                                                [ Icons.radio 13
-                                                , span [] [ text t.retroRadioBtn ]
+                                                    Icons.volume2 15
                                                 ]
                                             ]
 
@@ -10054,76 +10483,23 @@ viewMessage lang copiedBlockId isActiveStream canSaveAsShortcut canBookmarkServi
                              )
                                 ++ [ button
                                         [ Attr.type_ "button"
-                                        , Attr.class "output-action-btn"
+                                        , Attr.class "output-action-btn icon-action-btn"
                                         , Attr.title t.retryAssistantTitle
+                                        , Attr.attribute "aria-label" t.retryAssistantTitle
                                         , Attr.disabled (not canInteract)
                                         , Events.onClick (RetryFromMessage message.id)
                                         ]
-                                        [ Icons.rotateCcw 13
-                                        , span [] [ text t.retry ]
-                                        ]
+                                        [ Icons.rotateCcw 15 ]
                                    , button
                                         [ Attr.type_ "button"
-                                        , Attr.class "output-action-btn"
-                                        , Attr.title t.forkTitle
-                                        , Attr.disabled (not canInteract)
-                                        , Events.onClick (ForkAtMessage message.id)
+                                        , Attr.class "output-action-btn icon-action-btn"
+                                        , Attr.title t.moreActionsTitle
+                                        , Attr.attribute "aria-label" t.moreActionsTitle
+                                        , Attr.attribute "aria-haspopup" "dialog"
+                                        , Events.onClick (ToggleMsgMenu message.id)
                                         ]
-                                        [ Icons.gitBranch 13
-                                        , span [] [ text t.fork ]
-                                        ]
+                                        [ Icons.moreHorizontal 16 ]
                                    ]
-                                ++ (if canSaveAsShortcut && hasBodyContent then
-                                        [ button
-                                            [ Attr.type_ "button"
-                                            , Attr.class "output-action-btn"
-                                            , Attr.title t.saveAsShortcutTitle
-                                            , Events.onClick StartCompressShortcut
-                                            ]
-                                            [ Icons.sparkles 13
-                                            , span [] [ text t.saveAsShortcutBtn ]
-                                            ]
-                                        ]
-
-                                    else
-                                        []
-                                   )
-                                ++ (if canBookmarkService && hasBodyContent then
-                                        [ button
-                                            [ Attr.type_ "button"
-                                            , Attr.class "output-action-btn"
-                                            , Attr.title t.bookmarkServiceTitle
-                                            , Events.onClick StartBookmarkService
-                                            ]
-                                            [ Icons.bookmark 13
-                                            , span [] [ text t.bookmarkServiceBtn ]
-                                            ]
-                                        ]
-
-                                    else
-                                        []
-                                   )
-                                ++ List.map
-                                    (\pr ->
-                                        button
-                                            [ Attr.type_ "button"
-                                            , Attr.class "output-action-btn"
-                                            , Attr.title t.downloadWithMetadataTitle
-                                            , Events.onClick (DownloadChatPhotoMetadata pr.storageKey message.content)
-                                            ]
-                                            [ Icons.download 13
-                                            , span []
-                                                [ text
-                                                    (if List.length prevWritablePhotos > 1 then
-                                                        t.downloadWithMetadataBtn ++ " (" ++ pr.name ++ ")"
-
-                                                     else
-                                                        t.downloadWithMetadataBtn
-                                                    )
-                                                ]
-                                            ]
-                                    )
-                                    prevWritablePhotos
                             )
 
                       else
@@ -16048,4 +16424,325 @@ viewBookmarkModal model =
                         ]
                     ]
                 ]
+
+
+viewModelPickerSheet : Model -> Html Msg
+viewModelPickerSheet model =
+    if not model.modelPickerOpen then
+        text ""
+
+    else
+        case model.health of
+            HealthOk h ->
+                let
+                    t =
+                        activeTranslations model
+
+                    entries =
+                        interactiveModelEntries h
+
+                    busy =
+                        isBusy model
+                in
+                div [ Attr.class "sheet-backdrop", Events.onClick CloseModelPicker ]
+                    [ div
+                        [ Attr.class "sheet-panel"
+                        , Attr.attribute "role" "dialog"
+                        , Attr.attribute "aria-modal" "true"
+                        , Attr.attribute "aria-labelledby" "model-picker-title"
+                        , Events.stopPropagationOn "click" (Decode.succeed ( NoOp, True ))
+                        ]
+                        [ div [ Attr.class "sheet-grabber", Attr.attribute "aria-hidden" "true" ] []
+                        , div [ Attr.class "sheet-header" ]
+                            [ h2 [ Attr.id "model-picker-title" ] [ text t.modelsSheetHeading ]
+                            , button
+                                [ Attr.type_ "button"
+                                , Attr.class "btn-icon btn-icon-sm"
+                                , Attr.attribute "data-sheet-close" "true"
+                                , Attr.title t.closeMenu
+                                , Attr.attribute "aria-label" t.closeMenu
+                                , Events.onClick CloseModelPicker
+                                ]
+                                [ Icons.close 16 ]
+                            ]
+                        , div [ Attr.class "sheet-body" ]
+                            (List.map
+                                (\entry ->
+                                    let
+                                        isActive =
+                                            entry.id == h.model
+
+                                        isSwitchingTarget =
+                                            model.switchingModel == Just entry.id || h.switchingTo == Just entry.id
+                                    in
+                                    button
+                                        [ Attr.type_ "button"
+                                        , Attr.classList [ ( "sheet-model-row", True ), ( "active", isActive ) ]
+                                        , Attr.disabled (busy && not isActive)
+                                        , Events.onClick (SelectModel entry.id)
+                                        ]
+                                        [ div [ Attr.class "sheet-model-main" ]
+                                            [ span [ Attr.class "sheet-model-id" ] [ text entry.id ]
+                                            , div [ Attr.class "sheet-model-badges" ]
+                                                [ if isSwitchingTarget then
+                                                    span [ Attr.class "sheet-badge is-accent" ] [ text (String.trim t.optionLoadingSuffix) ]
+
+                                                  else if isActive then
+                                                    span [ Attr.class "sheet-badge is-accent" ] [ text t.modelActiveBadge ]
+
+                                                  else
+                                                    text ""
+                                                , if not entry.interactive then
+                                                    span [ Attr.class "sheet-badge" ] [ text (String.trim t.optionBatchOnlySuffix) ]
+
+                                                  else
+                                                    text ""
+                                                , if entry.vision then
+                                                    span [ Attr.class "sheet-badge" ] [ text t.modelVisionBadge ]
+
+                                                  else
+                                                    text ""
+                                                , if entry.audio then
+                                                    span [ Attr.class "sheet-badge" ] [ text t.modelAudioBadge ]
+
+                                                  else
+                                                    text ""
+                                                ]
+                                            ]
+                                        , if isActive then
+                                            span [ Attr.class "sheet-model-check", Attr.attribute "aria-hidden" "true" ] [ Icons.check 16 ]
+
+                                          else
+                                            text ""
+                                        ]
+                                )
+                                entries
+                            )
+                        , div [ Attr.class "sheet-footer" ]
+                            [ text (t.ctxSummary h.maxContextLen h.chatTemplate h.checkpoint) ]
+                        ]
+                    ]
+
+            _ ->
+                text ""
+
+
+viewMessageActionSheet : Model -> Html Msg
+viewMessageActionSheet model =
+    case model.openMsgMenuId of
+        Nothing ->
+            text ""
+
+        Just targetId ->
+            let
+                t =
+                    activeTranslations model
+
+                conv =
+                    activeConversation model
+
+                indexedMatch =
+                    conv.messages
+                        |> List.indexedMap Tuple.pair
+                        |> List.filter (\( _, m ) -> m.id == targetId && m.role == AssistantRole)
+                        |> List.head
+            in
+            case indexedMatch of
+                Nothing ->
+                    text ""
+
+                Just ( idx, message ) ->
+                    let
+                        meta =
+                            conversationMessageMeta model conv
+
+                        hasBodyContent =
+                            not (String.isEmpty (String.trim message.content))
+
+                        canSaveAsShortcut =
+                            meta.canSaveShortcut && Just message.id == meta.lastCompletedAssistantId
+
+                        canBookmarkService =
+                            meta.canBookmarkService && Just message.id == meta.lastCompletedAssistantId
+
+                        prevWritablePhotos =
+                            meta.prevWritablePhotosAt idx
+
+                        ttsEnabled =
+                            (serverCaps model).tts
+
+                        isRadioLoading =
+                            model.radioLoadingMessageId == Just message.id
+                    in
+                    div [ Attr.class "sheet-backdrop", Events.onClick CloseMsgMenu ]
+                        [ div
+                            [ Attr.class "sheet-panel"
+                            , Attr.attribute "role" "dialog"
+                            , Attr.attribute "aria-modal" "true"
+                            , Attr.attribute "aria-labelledby" "msg-actions-title"
+                            , Events.stopPropagationOn "click" (Decode.succeed ( NoOp, True ))
+                            ]
+                            [ div [ Attr.class "sheet-grabber", Attr.attribute "aria-hidden" "true" ] []
+                            , div [ Attr.class "sheet-header" ]
+                                [ h2 [ Attr.id "msg-actions-title" ] [ text t.messageActionsHeading ]
+                                , button
+                                    [ Attr.type_ "button"
+                                    , Attr.class "btn-icon btn-icon-sm"
+                                    , Attr.attribute "data-sheet-close" "true"
+                                    , Attr.title t.closeMenu
+                                    , Attr.attribute "aria-label" t.closeMenu
+                                    , Events.onClick CloseMsgMenu
+                                    ]
+                                    [ Icons.close 16 ]
+                                ]
+                            , div [ Attr.class "sheet-body" ]
+                                ((if hasBodyContent then
+                                    [ button
+                                        [ Attr.type_ "button"
+                                        , Attr.class "sheet-action-btn"
+                                        , Events.onClick (DownloadRawOutput ("reply-" ++ String.fromInt message.id ++ ".md") "text/markdown;charset=utf-8" message.content)
+                                        ]
+                                        [ Icons.download 16
+                                        , span [] [ text t.downloadMarkdown ]
+                                        ]
+                                    ]
+                                        ++ (if ttsEnabled then
+                                                [ button
+                                                    [ Attr.type_ "button"
+                                                    , Attr.class "sheet-action-btn"
+                                                    , Attr.disabled isRadioLoading
+                                                    , Events.onClick (RenderRadioMessage message.id message.content)
+                                                    ]
+                                                    [ Icons.radio 16
+                                                    , span [] [ text t.retroRadioBtn ]
+                                                    ]
+                                                ]
+
+                                            else
+                                                []
+                                           )
+
+                                  else
+                                    []
+                                 )
+                                    ++ [ button
+                                            [ Attr.type_ "button"
+                                            , Attr.class "sheet-action-btn"
+                                            , Attr.disabled (not meta.canInteract)
+                                            , Events.onClick (ForkAtMessage message.id)
+                                            ]
+                                            [ Icons.gitBranch 16
+                                            , span [] [ text t.fork ]
+                                            ]
+                                       ]
+                                    ++ (if canSaveAsShortcut && hasBodyContent then
+                                            [ button
+                                                [ Attr.type_ "button"
+                                                , Attr.class "sheet-action-btn"
+                                                , Events.onClick StartCompressShortcut
+                                                ]
+                                                [ Icons.sparkles 16
+                                                , span [] [ text t.saveAsShortcutBtn ]
+                                                ]
+                                            ]
+
+                                        else
+                                            []
+                                       )
+                                    ++ (if canBookmarkService && hasBodyContent then
+                                            [ button
+                                                [ Attr.type_ "button"
+                                                , Attr.class "sheet-action-btn"
+                                                , Events.onClick StartBookmarkService
+                                                ]
+                                                [ Icons.bookmark 16
+                                                , span [] [ text t.bookmarkServiceBtn ]
+                                                ]
+                                            ]
+
+                                        else
+                                            []
+                                       )
+                                    ++ List.map
+                                        (\pr ->
+                                            button
+                                                [ Attr.type_ "button"
+                                                , Attr.class "sheet-action-btn"
+                                                , Events.onClick (DownloadChatPhotoMetadata pr.storageKey message.content)
+                                                ]
+                                                [ Icons.download 16
+                                                , span []
+                                                    [ text
+                                                        (if List.length prevWritablePhotos > 1 then
+                                                            t.downloadWithMetadataBtn ++ " (" ++ pr.name ++ ")"
+
+                                                         else
+                                                            t.downloadWithMetadataBtn
+                                                        )
+                                                    ]
+                                                ]
+                                        )
+                                        prevWritablePhotos
+                                )
+                            ]
+                        ]
+
+
+viewLightbox : Model -> Html Msg
+viewLightbox model =
+    case model.lightboxImage of
+        Nothing ->
+            text ""
+
+        Just imgInfo ->
+            if not (isSafeDataImageUrl imgInfo.src) then
+                text ""
+
+            else
+                let
+                    t =
+                        activeTranslations model
+                in
+                div
+                    [ Attr.class "lightbox-backdrop"
+                    , Attr.attribute "role" "dialog"
+                    , Attr.attribute "aria-modal" "true"
+                    , Attr.attribute "aria-label" imgInfo.alt
+                    , Events.onClick CloseLightbox
+                    ]
+                    [ div
+                        [ Attr.class "lightbox-toolbar"
+                        , Events.stopPropagationOn "click" (Decode.succeed ( NoOp, True ))
+                        ]
+                        [ span [ Attr.class "lightbox-caption" ] [ text imgInfo.alt ]
+                        , div [ Attr.class "lightbox-actions" ]
+                            [ a
+                                [ Attr.class "btn btn-sm"
+                                , Attr.href imgInfo.src
+                                , Attr.download imgInfo.downloadName
+                                ]
+                                [ Icons.download 14
+                                , span [] [ text t.downloadImage ]
+                                ]
+                            , button
+                                [ Attr.type_ "button"
+                                , Attr.class "btn-icon btn-icon-sm"
+                                , Attr.attribute "data-lightbox-close" "true"
+                                , Attr.title t.closeImageAria
+                                , Attr.attribute "aria-label" t.closeImageAria
+                                , Events.onClick CloseLightbox
+                                ]
+                                [ Icons.close 18 ]
+                            ]
+                        ]
+                    , div [ Attr.class "lightbox-img-wrap" ]
+                        [ img
+                            [ Attr.class "lightbox-img"
+                            , Attr.src imgInfo.src
+                            , Attr.alt imgInfo.alt
+                            , Events.stopPropagationOn "click" (Decode.succeed ( NoOp, True ))
+                            ]
+                            []
+                        ]
+                    ]
 

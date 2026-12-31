@@ -532,4 +532,17 @@ type alias Translations =
     , exportMdQueue : String
     , exportMdClientLog : String
     , scrollToBottomLabel : String
+    , editMessage : String
+    , editMessageTitle : String
+    , saveAndSendBtn : String
+    , copyMessageTitle : String
+    , moreActionsTitle : String
+    , messageActionsHeading : String
+    , zoomImageAria : String
+    , closeImageAria : String
+    , chooseModelTitle : String
+    , modelsSheetHeading : String
+    , modelVisionBadge : String
+    , modelAudioBadge : String
+    , modelActiveBadge : String
     }

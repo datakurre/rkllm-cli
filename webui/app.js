@@ -474,7 +474,7 @@
           return;
         }
         if (activeSwipe) return;
-        if (document.querySelector(".shortcut-modal-backdrop")) return;
+        if (document.querySelector(".shortcut-modal-backdrop, .sheet-backdrop, .lightbox-backdrop")) return;
         const sel = window.getSelection ? window.getSelection() : null;
         if (sel && !sel.isCollapsed && String(sel).length > 0) return;
 
@@ -3746,6 +3746,8 @@
 
       function hasAnyOverlayOpen() {
         return Boolean(
+          document.querySelector('button[data-lightbox-close]') ||
+          document.querySelector('button[data-sheet-close]') ||
           document.querySelector('button[data-shortcut-modal-close]') ||
           document.querySelector('button[data-bookmark-modal-close]') ||
           document.querySelector('#sidebar-drawer.open') ||
@@ -3754,6 +3756,16 @@
       }
 
       function closeTopOverlay() {
+        const lightboxClose = document.querySelector('button[data-lightbox-close]');
+        if (lightboxClose) {
+          lightboxClose.click();
+          return true;
+        }
+        const sheetClose = document.querySelector('button[data-sheet-close]');
+        if (sheetClose) {
+          sheetClose.click();
+          return true;
+        }
         const shortcutClose = document.querySelector('button[data-shortcut-modal-close]');
         if (shortcutClose) {
           shortcutClose.click();
@@ -3863,6 +3875,12 @@
         if (ev.key === "Escape") {
           if (closeTopOverlay()) {
             ev.preventDefault();
+            return;
+          }
+          const editMsgCancel = document.querySelector('button[data-edit-msg-cancel]');
+          if (editMsgCancel) {
+            ev.preventDefault();
+            editMsgCancel.click();
             return;
           }
         }
