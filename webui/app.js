@@ -200,11 +200,24 @@
         return d.toISOString().slice(0, 10) + " (UTC)";
       }
 
+      function getTodayStartMs() {
+        const d = new Date();
+        d.setHours(0, 0, 0, 0);
+        return d.getTime();
+      }
+
+      function triggerHaptic(ms) {
+        try {
+          if (navigator.vibrate) navigator.vibrate(ms);
+        } catch (_) {}
+      }
+
       const app = Elm.Main.init({
         node: document.getElementById("elm-root"),
         flags: {
           savedState: saved,
           nowMs: Date.now(),
+          todayStartMs: getTodayStartMs(),
           currentDateLabel: getCurrentDateLabel(),
           browserLanguages,
           harnessToken: initialHarnessToken,
@@ -345,9 +358,7 @@
         activeSwipe.wrap.dataset.swipeState = armed ? "armed" : "dragging";
         if (armed && !activeSwipe.wasArmed) {
           activeSwipe.wasArmed = true;
-          try {
-            if (navigator.vibrate) navigator.vibrate(10);
-          } catch (_) {}
+          triggerHaptic(10);
         } else if (!armed) {
           activeSwipe.wasArmed = false;
         }
@@ -563,9 +574,7 @@
         const pastThreshold = s.wasOpen ? progress <= 0.65 : progress >= 0.35;
         if (pastThreshold && !s.crossedSnap) {
           s.crossedSnap = true;
-          try {
-            if (navigator.vibrate) navigator.vibrate(8);
-          } catch (_) {}
+          triggerHaptic(8);
         } else if (!pastThreshold) {
           s.crossedSnap = false;
         }
@@ -1725,9 +1734,56 @@
 
       if (app.ports.copyText) {
         app.ports.copyText.subscribe((text) => {
+          triggerHaptic(8);
           if (navigator.clipboard && navigator.clipboard.writeText) {
             navigator.clipboard.writeText(text).catch(() => {});
           }
+        });
+      }
+
+      function emitClockTick() {
+        if (app.ports.onClockTick) {
+          app.ports.onClockTick.send({
+            nowMs: Date.now(),
+            todayStartMs: getTodayStartMs()
+          });
+        }
+      }
+
+      let thinkingTickTimer = null;
+      if (app.ports.setThinkingTimer) {
+        app.ports.setThinkingTimer.subscribe((active) => {
+          if (active) {
+            if (!thinkingTickTimer) {
+              emitClockTick();
+              thinkingTickTimer = setInterval(emitClockTick, 500);
+            }
+          } else if (thinkingTickTimer) {
+            clearInterval(thinkingTickTimer);
+            thinkingTickTimer = null;
+          }
+        });
+      }
+
+      setInterval(() => {
+        if (document.visibilityState === "visible") {
+          emitClockTick();
+        }
+      }, 60000);
+
+      let toastDismissTimer = null;
+      if (app.ports.scheduleToastDismiss) {
+        app.ports.scheduleToastDismiss.subscribe((toastId) => {
+          if (toastDismissTimer) {
+            clearTimeout(toastDismissTimer);
+            toastDismissTimer = null;
+          }
+          toastDismissTimer = setTimeout(() => {
+            toastDismissTimer = null;
+            if (app.ports.onToastExpired) {
+              app.ports.onToastExpired.send(toastId);
+            }
+          }, 2400);
         });
       }
 
@@ -2216,6 +2272,10 @@
               el.scrollTop = el.scrollHeight;
               lastMessagesScrollTop = el.scrollTop;
             }
+            const thinkingBox = document.querySelector(".thinking-box.is-thinking .thinking-content");
+            if (thinkingBox && thinkingBox.scrollHeight - thinkingBox.scrollTop - thinkingBox.clientHeight <= 60) {
+              thinkingBox.scrollTop = thinkingBox.scrollHeight;
+            }
             updateScrollBottomVisibility();
           });
         });
@@ -2290,6 +2350,7 @@
 
       if (app.ports.abortStream) {
         app.ports.abortStream.subscribe(() => {
+          triggerHaptic(12);
           if (activeController) {
             activeController.abort();
             activeController = null;
@@ -3587,6 +3648,7 @@
       if (app.ports.cancelJob) {
         app.ports.cancelJob.subscribe(async (req) => {
           if (!req || !req.jobId || !req.convId) return;
+          triggerHaptic(12);
           closeLocalJobStream(req.convId);
           try {
             const resp = await fetch("/v1/chat/jobs/" + encodeURIComponent(req.jobId) + "/cancel", {
@@ -3703,6 +3765,7 @@
 
       document.addEventListener("visibilitychange", () => {
         if (document.visibilityState === "visible") {
+          emitClockTick();
           pollHealthOnce().then(() => scheduleHealthPoll(false));
           if (app.ports.onReconnect) {
             app.ports.onReconnect.send(null);
@@ -4452,6 +4515,7 @@
             await transcribeAudioBlob(blob, "voice.webm", keyOnStop, submitOnStop);
           };
           rec.start();
+          triggerHaptic(12);
           emitAudioEvent({ type: "recording", autoSubmit: submitOnStop });
         } catch (err) {
           audioStartPending = false;
@@ -4487,6 +4551,7 @@
       function releasePttHold() {
         if (!pttHolding) return;
         pttHolding = false;
+        triggerHaptic(8);
         window.removeEventListener("pointerup", releasePttHold);
         window.removeEventListener("pointercancel", releasePttHold);
         stopMicRecording();

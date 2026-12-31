@@ -73,6 +73,12 @@ port scrollBottom : Bool -> Cmd msg
 port smoothScrollBottom : () -> Cmd msg
 
 
+port setThinkingTimer : Bool -> Cmd msg
+
+
+port scheduleToastDismiss : Int -> Cmd msg
+
+
 port fetchPyodideAvailable : String -> Cmd msg
 
 
@@ -136,6 +142,12 @@ port onSidebarSwipe : (Bool -> msg) -> Sub msg
 port onScrollBottomVisibility : (Bool -> msg) -> Sub msg
 
 
+port onClockTick : (Encode.Value -> msg) -> Sub msg
+
+
+port onToastExpired : (Int -> msg) -> Sub msg
+
+
 port onBatchEvent : (Encode.Value -> msg) -> Sub msg
 
 
@@ -180,6 +192,7 @@ maxToolRounds =
 type alias Flags =
     { savedState : Maybe PersistedState
     , nowMs : Int
+    , todayStartMs : Int
     , currentDateLabel : String
     , browserLanguages : List String
     , harnessToken : String
@@ -371,6 +384,7 @@ type alias ChatMessage =
     , photoRefs : List ChatPhotoRef
     , batchId : Maybe String
     , cancelled : Bool
+    , thinkingMs : Int
     }
 
 
@@ -399,6 +413,8 @@ type alias Conversation =
     , messages : List ChatMessage
     , pendingJob : Maybe PendingJob
     , queuedPrompts : List QueuedPrompt
+    , pinned : Bool
+    , updatedAt : Int
     }
 
 
@@ -704,6 +720,15 @@ type alias Model =
     , openMsgMenuId : Maybe Int
     , lightboxImage : Maybe LightboxImage
     , modelPickerOpen : Bool
+    , nowMs : Int
+    , todayStartMs : Int
+    , composerToolsOpen : Bool
+    , chatSearchQuery : String
+    , openChatMenuId : Maybe String
+    , renamingChat : Maybe { id : String, title : String }
+    , thinkingStartMs : Maybe ( Int, Int )
+    , toast : Maybe { id : Int, text : String }
+    , nextToastId : Int
     , batchForm : BatchForm
     , batchList : List BatchSummary
     , batchesById : Dict String BatchDetail
@@ -816,6 +841,8 @@ newConversation convId =
     , messages = []
     , pendingJob = Nothing
     , queuedPrompts = []
+    , pinned = False
+    , updatedAt = 0
     }
 
 
@@ -827,6 +854,7 @@ init rawFlags =
                 |> Result.withDefault
                     { savedState = Nothing
                     , nowMs = 1
+                    , todayStartMs = 0
                     , currentDateLabel = ""
                     , browserLanguages = [ "en" ]
                     , harnessToken = ""
@@ -946,6 +974,15 @@ init rawFlags =
             , openMsgMenuId = Nothing
             , lightboxImage = Nothing
             , modelPickerOpen = False
+            , nowMs = flags.nowMs
+            , todayStartMs = flags.todayStartMs
+            , composerToolsOpen = False
+            , chatSearchQuery = ""
+            , openChatMenuId = Nothing
+            , renamingChat = Nothing
+            , thinkingStartMs = Nothing
+            , toast = Nothing
+            , nextToastId = 1
             , batchForm = defaultBatchForm (defaultBatchLanguageFor flags.browserLanguages initState.settings)
             , batchList = []
             , batchesById = Dict.empty
@@ -1135,6 +1172,18 @@ type Msg
     | RenderRadioMessage Int String
     | ToggleVoiceInput
     | AudioEventReceived Encode.Value
+    | ClockTicked Decode.Value
+    | ToastExpired Int
+    | ToggleComposerTools
+    | CloseComposerTools
+    | UpdateChatSearch String
+    | OpenChatMenu String
+    | CloseChatMenu
+    | TogglePinChat String
+    | StartRenameChat String
+    | UpdateRenameChatTitle String
+    | SubmitRenameChat
+    | CloseRenameChat
     | NoOp
 
 
@@ -1310,16 +1359,18 @@ update msg model =
 
                     else
                         []
+
+                ( toastModel, toastCmd ) =
+                    showToast (t.switchedToModel info.model)
+                        { model
+                            | health = HealthOk info
+                            , switchingModel = Nothing
+                            , pendingPhotos = nextPhotos
+                            , errorBanner = Nothing
+                            , statusNotice = Nothing
+                        }
             in
-            ( { model
-                | health = HealthOk info
-                , switchingModel = Nothing
-                , pendingPhotos = nextPhotos
-                , errorBanner = Nothing
-                , statusNotice = Just (t.switchedToModel info.model)
-              }
-            , Cmd.none
-            )
+            ( toastModel, toastCmd )
 
         GotSwitchModel (Err _) ->
             ( { model
@@ -2363,39 +2414,76 @@ update msg model =
             case Decode.decodeValue streamEventDecoder rawVal of
                 Ok (ReasoningChunk chunk) ->
                     let
-                        updated =
+                        withChunk =
                             appendToLastAssistant (\m -> { m | reasoning = m.reasoning ++ chunk }) model
+
+                        ( timerModel, timerCmd ) =
+                            case lastAssistantId withChunk of
+                                Just aid ->
+                                    startThinkingIfNeeded aid withChunk
+
+                                Nothing ->
+                                    ( withChunk, Cmd.none )
                     in
-                    ( updated, scrollBottom False )
+                    ( timerModel, Cmd.batch [ scrollBottom False, timerCmd ] )
 
                 Ok (ContentChunk chunk) ->
                     let
-                        updated =
+                        withChunk =
                             appendToLastAssistant (\m -> { m | content = m.content ++ chunk }) model
+
+                        ( timerModel, timerCmd ) =
+                            case lastAssistantId withChunk of
+                                Just aid ->
+                                    commitThinkingIfActive withChunk.activeId aid withChunk
+
+                                Nothing ->
+                                    ( withChunk, Cmd.none )
                     in
-                    ( updated, scrollBottom False )
+                    ( timerModel, Cmd.batch [ scrollBottom False, timerCmd ] )
 
                 Ok (ToolCallChunk tc) ->
                     let
-                        updated =
+                        withChunk =
                             appendToLastAssistant
                                 (\m -> { m | toolCalls = m.toolCalls ++ [ tc ] })
                                 model
+
+                        ( timerModel, timerCmd ) =
+                            case lastAssistantId withChunk of
+                                Just aid ->
+                                    commitThinkingIfActive withChunk.activeId aid withChunk
+
+                                Nothing ->
+                                    ( withChunk, Cmd.none )
                     in
-                    ( updated, scrollBottom False )
+                    ( timerModel, Cmd.batch [ scrollBottom False, timerCmd ] )
 
                 Ok (StreamDone stats _) ->
                     let
-                        updated =
+                        withStats =
                             model
                                 |> appendToLastAssistant (\m -> { m | stats = Just stats })
                                 |> (\m -> { m | streaming = False })
+                                |> touchConvUpdatedAt model.activeId
+
+                        ( updated, timerCmd ) =
+                            case lastAssistantId withStats of
+                                Just aid ->
+                                    commitThinkingIfActive withStats.activeId aid withStats
+
+                                Nothing ->
+                                    clearThinkingTimer withStats
 
                         pendingCalls =
                             lastAssistantToolCalls updated
                     in
                     if not (List.isEmpty pendingCalls) && updated.toolRound < maxToolRounds then
-                        processNextToolCall { updated | toolQueue = pendingCalls }
+                        let
+                            ( nextM, nextC ) =
+                                processNextToolCall { updated | toolQueue = pendingCalls }
+                        in
+                        ( nextM, Cmd.batch [ timerCmd, nextC ] )
 
                     else if not (List.isEmpty pendingCalls) && updated.toolRound >= maxToolRounds then
                         let
@@ -2419,8 +2507,11 @@ update msg model =
                                     , nextMsgId = updated.nextMsgId + 1
                                     , statusNotice = Just (t.maxToolRoundsReached maxToolRounds)
                                 }
+
+                            ( launchM, launchC ) =
+                                launchAssistantStream False synthAssistant.id synthModel
                         in
-                        launchAssistantStream False synthAssistant.id synthModel
+                        ( launchM, Cmd.batch [ timerCmd, launchC ] )
 
                     else
                         let
@@ -2428,14 +2519,14 @@ update msg model =
                                 maybeAutoReadbackCmd updated
                         in
                         maybeRunNextQueued rbModel
-                            (Cmd.batch [ persist rbModel, fetchHealth (effectiveApiKey rbModel), scrollBottom False, rbCmd ])
+                            (Cmd.batch [ timerCmd, persist rbModel, fetchHealth (effectiveApiKey rbModel), scrollBottom False, rbCmd ])
 
                 Ok (StreamAborted elapsedMs) ->
                     let
                         wasForced =
                             model.forceNextPrompt
 
-                        updated =
+                        baseAborted =
                             model
                                 |> appendToLastAssistant
                                     (\m ->
@@ -2468,17 +2559,25 @@ update msg model =
                                                     Just t.generationStopped
                                         }
                                    )
+
+                        ( updated, timerCmd ) =
+                            case lastAssistantId baseAborted of
+                                Just aid ->
+                                    commitThinkingIfActive baseAborted.activeId aid baseAborted
+
+                                Nothing ->
+                                    clearThinkingTimer baseAborted
                     in
                     if wasForced then
                         let
                             ( nextModel, nextCmd ) =
                                 popAndSendNextQueued updated
                         in
-                        ( nextModel, Cmd.batch [ persist nextModel, fetchHealth (effectiveApiKey nextModel), nextCmd ] )
+                        ( nextModel, Cmd.batch [ timerCmd, persist nextModel, fetchHealth (effectiveApiKey nextModel), nextCmd ] )
 
                     else
                         ( updated
-                        , Cmd.batch [ persist updated, fetchHealth (effectiveApiKey updated) ]
+                        , Cmd.batch [ timerCmd, persist updated, fetchHealth (effectiveApiKey updated) ]
                         )
 
                 Ok (StreamError errCode errMsg) ->
@@ -2486,16 +2585,17 @@ update msg model =
                         localizedErr =
                             localizePortError t errCode errMsg
 
-                        updated =
-                            { model
-                                | streaming = False
-                                , toolQueue = []
-                                , pendingApproval = Nothing
-                                , forceNextPrompt = False
-                                , errorBanner = Just localizedErr
-                            }
+                        ( updated, timerCmd ) =
+                            clearThinkingTimer
+                                { model
+                                    | streaming = False
+                                    , toolQueue = []
+                                    , pendingApproval = Nothing
+                                    , forceNextPrompt = False
+                                    , errorBanner = Just localizedErr
+                                }
                     in
-                    ( updated, Cmd.batch [ persist updated, fetchHealth (effectiveApiKey updated) ] )
+                    ( updated, Cmd.batch [ timerCmd, persist updated, fetchHealth (effectiveApiKey updated) ] )
 
                 Err _ ->
                     ( model, Cmd.none )
@@ -2623,7 +2723,7 @@ update msg model =
                     ( model, Cmd.none )
 
         PickFiles ->
-            ( model, pickFiles () )
+            ( { model | composerToolsOpen = False }, pickFiles () )
 
         FilesAttached rawVal ->
             case Decode.decodeValue (Decode.list attachedFileDecoder) rawVal of
@@ -2674,7 +2774,7 @@ update msg model =
             )
 
         PickPhotos ->
-            ( model, pickPhotos () )
+            ( { model | composerToolsOpen = False }, pickPhotos () )
 
         PhotosAttached rawVal ->
             case Decode.decodeValue (Decode.list attachedPhotoDecoder) rawVal of
@@ -2995,31 +3095,36 @@ update msg model =
                     newId =
                         "chat-" ++ String.fromInt model.nextConvSeq
 
-                    conv =
+                    baseConv =
                         newConversation newId
 
-                    updated =
-                        { model
-                            | conversations = conv :: model.conversations
-                            , activeId = newId
-                            , openTabIds = model.openTabIds ++ [ newId ]
-                            , nextConvSeq = model.nextConvSeq + 1
-                            , draft = ""
-                            , armedShortcut = Nothing
-                            , armedShortcutInputs = Dict.empty
-                            , errorBanner = Nothing
-                            , statusNotice = Nothing
-                            , lastDeletedChat = Nothing
-                            , sidebarOpen = False
-                            , showScrollToBottom = False
-                            , editingMessageId = Nothing
-                            , editingMessageText = ""
-                            , openMsgMenuId = Nothing
-                            , modelPickerOpen = False
-                            , toolRound = 0
-                        }
+                    conv =
+                        { baseConv | updatedAt = model.nowMs }
+
+                    ( clearedModel, timerCmd ) =
+                        clearThinkingTimer
+                            { model
+                                | conversations = conv :: model.conversations
+                                , activeId = newId
+                                , openTabIds = model.openTabIds ++ [ newId ]
+                                , nextConvSeq = model.nextConvSeq + 1
+                                , draft = ""
+                                , armedShortcut = Nothing
+                                , armedShortcutInputs = Dict.empty
+                                , errorBanner = Nothing
+                                , statusNotice = Nothing
+                                , lastDeletedChat = Nothing
+                                , sidebarOpen = False
+                                , showScrollToBottom = False
+                                , editingMessageId = Nothing
+                                , editingMessageText = ""
+                                , openMsgMenuId = Nothing
+                                , modelPickerOpen = False
+                                , composerToolsOpen = False
+                                , toolRound = 0
+                            }
                 in
-                (updated, Cmd.batch [ persist updated, resetPythonSandbox () ])
+                ( clearedModel, Cmd.batch [ timerCmd, persist clearedModel, resetPythonSandbox () ] )
 
         RetryFromMessage targetMsgId ->
             let
@@ -3279,6 +3384,7 @@ update msg model =
                                                                 { c
                                                                     | messages = asstPrefix ++ [ newAssistantMsg ]
                                                                     , queuedPrompts = []
+                                                                    , updatedAt = model.nowMs
                                                                 }
 
                                                             else
@@ -3357,6 +3463,8 @@ update msg model =
                             , messages = forkedMsgs
                             , pendingJob = Nothing
                             , queuedPrompts = []
+                            , pinned = False
+                            , updatedAt = model.nowMs
                             }
 
                         updated =
@@ -3468,6 +3576,7 @@ update msg model =
                                                             | title = nextTitle
                                                             , messages = prefixMsgs ++ [ editedUserMsg, newAssistantMsg ]
                                                             , queuedPrompts = []
+                                                            , updatedAt = model.nowMs
                                                         }
 
                                                     else
@@ -3553,23 +3662,25 @@ update msg model =
                         else
                             model.openTabIds ++ [ cid ]
 
-                    updated =
-                        { model
-                            | activeId = cid
-                            , openTabIds = nextTabs
-                            , armedShortcut = Nothing
-                            , armedShortcutInputs = Dict.empty
-                            , errorBanner = Nothing
-                            , statusNotice = Nothing
-                            , lastDeletedChat = Nothing
-                            , sidebarOpen = False
-                            , showScrollToBottom = False
-                            , editingMessageId = Nothing
-                            , editingMessageText = ""
-                            , openMsgMenuId = Nothing
-                            , modelPickerOpen = False
-                            , toolRound = 0
-                        }
+                    ( updated, timerCmd ) =
+                        clearThinkingTimer
+                            { model
+                                | activeId = cid
+                                , openTabIds = nextTabs
+                                , armedShortcut = Nothing
+                                , armedShortcutInputs = Dict.empty
+                                , errorBanner = Nothing
+                                , statusNotice = Nothing
+                                , lastDeletedChat = Nothing
+                                , sidebarOpen = False
+                                , showScrollToBottom = False
+                                , editingMessageId = Nothing
+                                , editingMessageText = ""
+                                , openMsgMenuId = Nothing
+                                , modelPickerOpen = False
+                                , composerToolsOpen = False
+                                , toolRound = 0
+                            }
 
                     activeConv =
                         activeConversation updated
@@ -3593,7 +3704,7 @@ update msg model =
                                         )
                         in
                         ( updated
-                        , Cmd.batch ([ persist updated, resetPythonSandbox (), attachCmd, scrollBottom True ] ++ attachActiveConversationBatchesCmd updated)
+                        , Cmd.batch ([ timerCmd, persist updated, resetPythonSandbox (), attachCmd, scrollBottom True ] ++ attachActiveConversationBatchesCmd updated)
                         )
 
                     Nothing ->
@@ -3606,11 +3717,11 @@ update msg model =
                                 ( toolModel, toolCmd ) =
                                     processNextToolCall { updated | toolQueue = pendingCalls }
                             in
-                            ( toolModel, Cmd.batch ([ resetPythonSandbox (), toolCmd ] ++ attachActiveConversationBatchesCmd toolModel) )
+                            ( toolModel, Cmd.batch ([ timerCmd, resetPythonSandbox (), toolCmd ] ++ attachActiveConversationBatchesCmd toolModel) )
 
                         else
                             ( updated
-                            , Cmd.batch ([ persist updated, resetPythonSandbox (), scrollBottom True ] ++ attachActiveConversationBatchesCmd updated)
+                            , Cmd.batch ([ timerCmd, persist updated, resetPythonSandbox (), scrollBottom True ] ++ attachActiveConversationBatchesCmd updated)
                             )
 
         CloseChatTab cid ->
@@ -3637,21 +3748,23 @@ update msg model =
                     case remainingTabs of
                         nextActive :: _ ->
                             let
-                                updated =
-                                    { model
-                                        | activeId = nextActive
-                                        , openTabIds = remainingTabs
-                                        , armedShortcut = Nothing
-                                        , armedShortcutInputs = Dict.empty
-                                        , errorBanner = Nothing
-                                        , statusNotice = Nothing
-                                        , showScrollToBottom = False
-                                        , editingMessageId = Nothing
-                                        , editingMessageText = ""
-                                        , openMsgMenuId = Nothing
-                                        , modelPickerOpen = False
-                                        , toolRound = 0
-                                    }
+                                ( updated, timerCmd ) =
+                                    clearThinkingTimer
+                                        { model
+                                            | activeId = nextActive
+                                            , openTabIds = remainingTabs
+                                            , armedShortcut = Nothing
+                                            , armedShortcutInputs = Dict.empty
+                                            , errorBanner = Nothing
+                                            , statusNotice = Nothing
+                                            , showScrollToBottom = False
+                                            , editingMessageId = Nothing
+                                            , editingMessageText = ""
+                                            , openMsgMenuId = Nothing
+                                            , modelPickerOpen = False
+                                            , composerToolsOpen = False
+                                            , toolRound = 0
+                                        }
 
                                 activeConv =
                                     activeConversation updated
@@ -3674,7 +3787,7 @@ update msg model =
                                                             ]
                                                         )
                                         in
-                                        ( updated, Cmd.batch [ persist updated, resetPythonSandbox (), attachCmd, scrollBottom True ] )
+                                        ( updated, Cmd.batch [ timerCmd, persist updated, resetPythonSandbox (), attachCmd, scrollBottom True ] )
 
                                     Nothing ->
                                         let
@@ -3686,37 +3799,42 @@ update msg model =
                                                 ( toolModel, toolCmd ) =
                                                     processNextToolCall { updated | toolQueue = pendingCalls }
                                             in
-                                            ( toolModel, Cmd.batch [ resetPythonSandbox (), toolCmd ] )
+                                            ( toolModel, Cmd.batch [ timerCmd, resetPythonSandbox (), toolCmd ] )
 
                                         else
-                                            ( updated, Cmd.batch [ persist updated, resetPythonSandbox (), scrollBottom True ] )
+                                            ( updated, Cmd.batch [ timerCmd, persist updated, resetPythonSandbox (), scrollBottom True ] )
 
                         [] ->
                             let
                                 newId =
                                     "chat-" ++ String.fromInt model.nextConvSeq
 
-                                fresh =
+                                baseFresh =
                                     newConversation newId
 
-                                updated =
-                                    { model
-                                        | conversations = fresh :: model.conversations
-                                        , activeId = newId
-                                        , openTabIds = [ newId ]
-                                        , nextConvSeq = model.nextConvSeq + 1
-                                        , draft = ""
-                                        , errorBanner = Nothing
-                                        , statusNotice = Nothing
-                                        , showScrollToBottom = False
-                                        , editingMessageId = Nothing
-                                        , editingMessageText = ""
-                                        , openMsgMenuId = Nothing
-                                        , modelPickerOpen = False
-                                        , toolRound = 0
-                                    }
+                                fresh =
+                                    { baseFresh | updatedAt = model.nowMs }
+
+                                ( updated, timerCmd ) =
+                                    clearThinkingTimer
+                                        { model
+                                            | conversations = fresh :: model.conversations
+                                            , activeId = newId
+                                            , openTabIds = [ newId ]
+                                            , nextConvSeq = model.nextConvSeq + 1
+                                            , draft = ""
+                                            , errorBanner = Nothing
+                                            , statusNotice = Nothing
+                                            , showScrollToBottom = False
+                                            , editingMessageId = Nothing
+                                            , editingMessageText = ""
+                                            , openMsgMenuId = Nothing
+                                            , modelPickerOpen = False
+                                            , composerToolsOpen = False
+                                            , toolRound = 0
+                                        }
                             in
-                            ( updated, Cmd.batch [ persist updated, resetPythonSandbox () ] )
+                            ( updated, Cmd.batch [ timerCmd, persist updated, resetPythonSandbox () ] )
 
         DeleteChat cid ->
             let
@@ -3809,6 +3927,8 @@ update msg model =
                             , editingMessageId = Nothing
                             , editingMessageText = ""
                             , openMsgMenuId = Nothing
+                            , openChatMenuId = Nothing
+                            , renamingChat = Nothing
                             , modelPickerOpen = False
                         }
                 in
@@ -4151,13 +4271,21 @@ update msg model =
             )
 
         GotClearKvCache (Ok ()) ->
-            ( { model | statusNotice = Just t.kvCacheCleared }, fetchHealth (effectiveApiKey model) )
+            let
+                ( toastModel, toastCmd ) =
+                    showToast t.kvCacheCleared { model | statusNotice = Nothing }
+            in
+            ( toastModel, Cmd.batch [ fetchHealth (effectiveApiKey toastModel), toastCmd ] )
 
         GotClearKvCache (Err _) ->
             ( { model | errorBanner = Just t.failedClearKvCache }, Cmd.none )
 
         CopyCode blockId content ->
-            ( { model | copiedBlockId = Just blockId }, copyText content )
+            let
+                ( toastModel, toastCmd ) =
+                    showToast t.copiedToast { model | copiedBlockId = Just blockId }
+            in
+            ( toastModel, Cmd.batch [ copyText content, toastCmd ] )
 
         DownloadTranscript fmt ->
             let
@@ -4688,6 +4816,157 @@ update msg model =
                 _ ->
                     ( model, Cmd.none )
 
+        ClockTicked rawVal ->
+            let
+                nextNow =
+                    Decode.decodeValue (Decode.field "nowMs" Decode.int) rawVal
+                        |> Result.withDefault model.nowMs
+
+                nextToday =
+                    Decode.decodeValue (Decode.field "todayStartMs" Decode.int) rawVal
+                        |> Result.withDefault model.todayStartMs
+            in
+            ( { model
+                | nowMs = nextNow
+                , todayStartMs =
+                    if nextToday > 0 then
+                        nextToday
+
+                    else
+                        model.todayStartMs
+              }
+            , Cmd.none
+            )
+
+        ToastExpired tid ->
+            case model.toast of
+                Just activeToast ->
+                    if activeToast.id == tid then
+                        ( { model | toast = Nothing }, Cmd.none )
+
+                    else
+                        ( model, Cmd.none )
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        ToggleComposerTools ->
+            ( { model
+                | composerToolsOpen = not model.composerToolsOpen
+                , modelPickerOpen = False
+                , openMsgMenuId = Nothing
+                , queuePanelOpen = False
+              }
+            , Cmd.none
+            )
+
+        CloseComposerTools ->
+            ( { model | composerToolsOpen = False }, Cmd.none )
+
+        UpdateChatSearch q ->
+            ( { model | chatSearchQuery = q }, Cmd.none )
+
+        OpenChatMenu cid ->
+            ( { model
+                | openChatMenuId = Just cid
+                , modelPickerOpen = False
+                , openMsgMenuId = Nothing
+                , composerToolsOpen = False
+              }
+            , Cmd.none
+            )
+
+        CloseChatMenu ->
+            ( { model | openChatMenuId = Nothing }, Cmd.none )
+
+        TogglePinChat cid ->
+            let
+                wasPinned =
+                    conversationById cid model
+                        |> Maybe.map .pinned
+                        |> Maybe.withDefault False
+
+                updatedConvs =
+                    List.map
+                        (\c ->
+                            if c.id == cid then
+                                { c | pinned = not c.pinned }
+
+                            else
+                                c
+                        )
+                        model.conversations
+
+                msgText =
+                    if wasPinned then
+                        t.chatUnpinnedToast
+
+                    else
+                        t.chatPinnedToast
+
+                ( toastModel, toastCmd ) =
+                    showToast msgText
+                        { model
+                            | conversations = updatedConvs
+                            , openChatMenuId = Nothing
+                        }
+            in
+            ( toastModel, Cmd.batch [ persist toastModel, toastCmd ] )
+
+        StartRenameChat cid ->
+            case conversationById cid model of
+                Just conv ->
+                    ( { model
+                        | openChatMenuId = Nothing
+                        , renamingChat = Just { id = cid, title = conversationTitle t conv }
+                      }
+                    , Cmd.none
+                    )
+
+                Nothing ->
+                    ( { model | openChatMenuId = Nothing }, Cmd.none )
+
+        UpdateRenameChatTitle val ->
+            case model.renamingChat of
+                Just rc ->
+                    ( { model | renamingChat = Just { rc | title = val } }, Cmd.none )
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        SubmitRenameChat ->
+            case model.renamingChat of
+                Just rc ->
+                    let
+                        trimmed =
+                            String.trim rc.title
+
+                        updatedConvs =
+                            List.map
+                                (\c ->
+                                    if c.id == rc.id then
+                                        { c | title = trimmed }
+
+                                    else
+                                        c
+                                )
+                                model.conversations
+
+                        ( toastModel, toastCmd ) =
+                            showToast t.chatRenamedToast
+                                { model
+                                    | conversations = updatedConvs
+                                    , renamingChat = Nothing
+                                }
+                    in
+                    ( toastModel, Cmd.batch [ persist toastModel, toastCmd ] )
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        CloseRenameChat ->
+            ( { model | renamingChat = Nothing }, Cmd.none )
+
         NoOp ->
             ( model, Cmd.none )
 
@@ -4867,6 +5146,7 @@ sendPreparedPrompt forceScroll effectiveContent photos model =
             , photoRefs = photoRefs
             , batchId = Nothing
             , cancelled = False
+            , thinkingMs = 0
             }
 
         assistantMsg =
@@ -4887,6 +5167,7 @@ sendPreparedPrompt forceScroll effectiveContent photos model =
                         { conv
                             | title = newTitle
                             , messages = conv.messages ++ [ userMsg, assistantMsg ]
+                            , updatedAt = model.nowMs
                         }
 
                     else
@@ -5003,6 +5284,7 @@ emptyAssistantMessage msgId =
     , photoRefs = []
     , batchId = Nothing
     , cancelled = False
+    , thinkingMs = 0
     }
 
 
@@ -5655,6 +5937,7 @@ applyServerToolTurn convId seq turn model =
                             , photoRefs = []
                             , batchId = Nothing
                             , cancelled = False
+                            , thinkingMs = 0
                             }
                         )
                         turn.toolResults
@@ -5739,10 +6022,14 @@ resolveJobMessageId convId fallbackId model =
 finishAsyncConversationTurn : String -> Int -> MessageStats -> Model -> ( Model, Cmd Msg )
 finishAsyncConversationTurn convId msgId stats model =
     let
-        updated =
+        withStats =
             model
                 |> updateConvMessage convId msgId (\m -> { m | stats = Just stats })
                 |> setConvPendingJob convId Nothing
+                |> touchConvUpdatedAt convId
+
+        ( updated, timerCmd ) =
+            commitThinkingIfActive convId msgId withStats
 
         isActive =
             convId == updated.activeId
@@ -5755,7 +6042,11 @@ finishAsyncConversationTurn convId msgId stats model =
                 lastAssistantToolCalls updated
         in
         if not (List.isEmpty pendingCalls) && updated.toolRound < maxToolRounds then
-            processNextToolCall { updated | toolQueue = pendingCalls }
+            let
+                ( nextM, nextC ) =
+                    processNextToolCall { updated | toolQueue = pendingCalls }
+            in
+            ( nextM, Cmd.batch [ timerCmd, nextC ] )
 
         else if not (List.isEmpty pendingCalls) && updated.toolRound >= maxToolRounds then
             let
@@ -5779,8 +6070,11 @@ finishAsyncConversationTurn convId msgId stats model =
                         , nextMsgId = updated.nextMsgId + 1
                         , statusNotice = Just (t.maxToolRoundsReached maxToolRounds)
                     }
+
+                ( launchM, launchC ) =
+                    launchAssistantStream False synthAssistant.id synthModel
             in
-            launchAssistantStream False synthAssistant.id synthModel
+            ( launchM, Cmd.batch [ timerCmd, launchC ] )
 
         else
             let
@@ -5788,7 +6082,7 @@ finishAsyncConversationTurn convId msgId stats model =
                     maybeAutoReadbackCmd updated
             in
             maybeRunNextQueued rbModel
-                (Cmd.batch [ persist rbModel, fetchHealth (effectiveApiKey rbModel), scrollBottom False, rbCmd ])
+                (Cmd.batch [ timerCmd, persist rbModel, fetchHealth (effectiveApiKey rbModel), scrollBottom False, rbCmd ])
 
     else
         let
@@ -5816,7 +6110,7 @@ finishAsyncConversationTurn convId msgId stats model =
                 { updated | statusNotice = Just noticeText }
         in
         ( finalModel
-        , Cmd.batch [ persist finalModel, fetchHealth (effectiveApiKey finalModel) ]
+        , Cmd.batch [ timerCmd, persist finalModel, fetchHealth (effectiveApiKey finalModel) ]
         )
 
 
@@ -5975,7 +6269,7 @@ handleJobEvent rawVal model =
                 targetMsgId =
                     resolveJobMessageId ev.convId ev.messageId model
 
-                updated =
+                withDelta =
                     model
                         |> updateConvMessage ev.convId
                             targetMsgId
@@ -5995,13 +6289,30 @@ handleJobEvent rawVal model =
                                     , offline = False
                                 }
                             )
-            in
-            ( updated
-            , if ev.convId == updated.activeId then
-                scrollBottom False
 
-              else
-                Cmd.none
+                ( timerModel, timerCmd ) =
+                    if ev.convId == withDelta.activeId then
+                        if not (String.isEmpty ev.content) || not (List.isEmpty ev.toolCalls) then
+                            commitThinkingIfActive ev.convId targetMsgId withDelta
+
+                        else if not (String.isEmpty ev.reasoning) then
+                            startThinkingIfNeeded targetMsgId withDelta
+
+                        else
+                            ( withDelta, Cmd.none )
+
+                    else
+                        ( withDelta, Cmd.none )
+            in
+            ( timerModel
+            , Cmd.batch
+                [ timerCmd
+                , if ev.convId == timerModel.activeId then
+                    scrollBottom False
+
+                  else
+                    Cmd.none
+                ]
             )
 
         Ok (JobDone ev) ->
@@ -6019,7 +6330,7 @@ handleJobEvent rawVal model =
                 wasForced =
                     model.forceNextPrompt && ev.convId == model.activeId
 
-                updated =
+                baseCancelled =
                     model
                         |> updateConvMessage ev.convId
                             targetMsgId
@@ -6058,35 +6369,40 @@ handleJobEvent rawVal model =
                                             Just t.generationStopped
                                 }
                            )
+
+                ( updated, timerCmd ) =
+                    commitThinkingIfActive ev.convId targetMsgId baseCancelled
             in
             if wasForced then
                 let
                     ( nextModel, nextCmd ) =
                         popAndSendNextQueued updated
                 in
-                ( nextModel, Cmd.batch [ persist nextModel, fetchHealth (effectiveApiKey nextModel), nextCmd ] )
+                ( nextModel, Cmd.batch [ timerCmd, persist nextModel, fetchHealth (effectiveApiKey nextModel), nextCmd ] )
 
             else
-                ( updated, Cmd.batch [ persist updated, fetchHealth (effectiveApiKey updated) ] )
+                ( updated, Cmd.batch [ timerCmd, persist updated, fetchHealth (effectiveApiKey updated) ] )
 
         Ok (JobError ev) ->
             let
                 localizedMsg =
                     localizePortError t ev.code ev.message
 
-                updated =
-                    setConvPendingJob ev.convId Nothing model
-                        |> (\m ->
-                                { m
-                                    | toolQueue = []
-                                    , pendingApproval = Nothing
-                                    , forceNextPrompt = False
-                                    , errorBanner = Just localizedMsg
-                                    , statusNotice = Nothing
-                                }
-                           )
+                ( updated, timerCmd ) =
+                    clearThinkingTimer
+                        (setConvPendingJob ev.convId Nothing model
+                            |> (\m ->
+                                    { m
+                                        | toolQueue = []
+                                        , pendingApproval = Nothing
+                                        , forceNextPrompt = False
+                                        , errorBanner = Just localizedMsg
+                                        , statusNotice = Nothing
+                                    }
+                               )
+                        )
             in
-            ( updated, Cmd.batch [ persist updated, fetchHealth (effectiveApiKey updated) ] )
+            ( updated, Cmd.batch [ timerCmd, persist updated, fetchHealth (effectiveApiKey updated) ] )
 
         Ok (JobDisconnected ev) ->
             let
@@ -6484,6 +6800,7 @@ appendToolResultMessage res model =
             , photoRefs = []
             , batchId = Nothing
             , cancelled = False
+            , thinkingMs = 0
             }
 
         updatedConvs =
@@ -6844,6 +7161,98 @@ appendToLastAssistant fn model =
                 model.conversations
     in
     { model | conversations = updatedConvs }
+
+
+lastAssistantId : Model -> Maybe Int
+lastAssistantId model =
+    case List.reverse (activeConversation model).messages of
+        last :: _ ->
+            if last.role == AssistantRole then
+                Just last.id
+
+            else
+                Nothing
+
+        [] ->
+            Nothing
+
+
+showToast : String -> Model -> ( Model, Cmd Msg )
+showToast msgText model =
+    let
+        tid =
+            model.nextToastId
+    in
+    ( { model
+        | toast = Just { id = tid, text = msgText }
+        , nextToastId = tid + 1
+      }
+    , scheduleToastDismiss tid
+    )
+
+
+touchConvUpdatedAt : String -> Model -> Model
+touchConvUpdatedAt cid model =
+    { model
+        | conversations =
+            List.map
+                (\c ->
+                    if c.id == cid then
+                        { c | updatedAt = model.nowMs }
+
+                    else
+                        c
+                )
+                model.conversations
+    }
+
+
+startThinkingIfNeeded : Int -> Model -> ( Model, Cmd Msg )
+startThinkingIfNeeded msgId model =
+    case model.thinkingStartMs of
+        Just ( activeMsgId, _ ) ->
+            if activeMsgId == msgId then
+                ( model, Cmd.none )
+
+            else
+                ( { model | thinkingStartMs = Just ( msgId, model.nowMs ) }
+                , setThinkingTimer True
+                )
+
+        Nothing ->
+            ( { model | thinkingStartMs = Just ( msgId, model.nowMs ) }
+            , setThinkingTimer True
+            )
+
+
+commitThinkingIfActive : String -> Int -> Model -> ( Model, Cmd Msg )
+commitThinkingIfActive cid msgId model =
+    case model.thinkingStartMs of
+        Just ( activeMsgId, startMs ) ->
+            if activeMsgId == msgId then
+                let
+                    elapsed =
+                        max 0 (model.nowMs - startMs)
+
+                    updated =
+                        updateConvMessage cid msgId (\m -> { m | thinkingMs = max m.thinkingMs elapsed }) model
+                in
+                ( { updated | thinkingStartMs = Nothing }, setThinkingTimer False )
+
+            else
+                ( model, Cmd.none )
+
+        Nothing ->
+            ( model, Cmd.none )
+
+
+clearThinkingTimer : Model -> ( Model, Cmd Msg )
+clearThinkingTimer model =
+    if model.thinkingStartMs /= Nothing then
+        ( { model | thinkingStartMs = Nothing }, setThinkingTimer False )
+
+    else
+        ( model, Cmd.none )
 
 
 
@@ -7427,6 +7836,8 @@ subscriptions _ =
         , onSwipeDelete DeleteChat
         , onSidebarSwipe SetSidebarOpen
         , onScrollBottomVisibility SetScrollBottomVisible
+        , onClockTick ClockTicked
+        , onToastExpired ToastExpired
         , onBatchEvent BatchEventReceived
         , onAudioEvent AudioEventReceived
         , onShortcutCompressed ShortcutCompressedReceived
@@ -7481,6 +7892,10 @@ view model =
         , viewModelPickerSheet model
         , viewMessageActionSheet model
         , viewLightbox model
+        , viewComposerToolsSheet model
+        , viewChatActionSheet model
+        , viewRenameChatModal model
+        , viewToast model
         ]
 
 
@@ -7838,13 +8253,7 @@ viewSidebar model =
             ]
         , case model.drawerTab of
             ChatsTab ->
-                Html.Keyed.node "div"
-                    [ Attr.id "drawer-tabpanel-chats"
-                    , Attr.class "chat-list"
-                    , Attr.attribute "role" "tabpanel"
-                    , Attr.attribute "aria-labelledby" "drawer-tab-chats"
-                    ]
-                    (List.map (\conv -> ( conv.id, viewChatItem model conv )) model.conversations)
+                viewSidebarChatsPanel model
 
             BatchesTab ->
                 viewDrawerBatches model
@@ -8653,6 +9062,121 @@ viewModelSettingField model =
                 ]
 
 
+viewSidebarChatsPanel : Model -> Html Msg
+viewSidebarChatsPanel model =
+    let
+        t =
+            activeTranslations model
+
+        query =
+            String.trim model.chatSearchQuery |> String.toLower
+
+        matchesConv conv =
+            if String.isEmpty query then
+                True
+
+            else
+                String.contains query (String.toLower (conversationTitle t conv))
+                    || List.any (\m -> String.contains query (String.toLower m.content)) conv.messages
+
+        filtered =
+            List.filter matchesConv model.conversations
+
+        sortByRecent list =
+            List.sortWith (\a b -> compare b.updatedAt a.updatedAt) list
+
+        pinnedList =
+            filtered |> List.filter .pinned |> sortByRecent
+
+        unpinnedList =
+            filtered |> List.filter (not << .pinned)
+
+        dayMs =
+            86400000
+
+        todayStart =
+            model.todayStartMs
+
+        effectiveTs conv =
+            if conv.updatedAt > 0 then
+                conv.updatedAt
+
+            else if conv.id == model.activeId then
+                model.nowMs
+
+            else
+                0
+
+        buckets =
+            if todayStart > 0 then
+                { today = unpinnedList |> List.filter (\c -> effectiveTs c >= todayStart) |> sortByRecent
+                , yesterday = unpinnedList |> List.filter (\c -> let ts = effectiveTs c in ts < todayStart && ts >= todayStart - dayMs) |> sortByRecent
+                , last7 = unpinnedList |> List.filter (\c -> let ts = effectiveTs c in ts < todayStart - dayMs && ts >= todayStart - 7 * dayMs) |> sortByRecent
+                , older = unpinnedList |> List.filter (\c -> effectiveTs c < todayStart - 7 * dayMs) |> sortByRecent
+                }
+
+            else
+                { today = [], yesterday = [], last7 = [], older = sortByRecent unpinnedList }
+
+        renderGroup key heading list =
+            if List.isEmpty list then
+                []
+
+            else
+                ( "group-" ++ key, div [ Attr.class "chat-group-heading" ] [ text heading ] )
+                    :: List.map (\conv -> ( conv.id, viewChatItem model conv )) list
+
+        keyedRows =
+            if List.isEmpty filtered then
+                [ ( "empty", div [ Attr.class "chat-search-empty" ] [ text t.noMatchingChats ] ) ]
+
+            else if todayStart <= 0 && List.isEmpty pinnedList then
+                List.map (\conv -> ( conv.id, viewChatItem model conv )) buckets.older
+
+            else
+                renderGroup "pinned" t.chatGroupPinned pinnedList
+                    ++ renderGroup "today" t.chatGroupToday buckets.today
+                    ++ renderGroup "yesterday" t.chatGroupYesterday buckets.yesterday
+                    ++ renderGroup "last7" t.chatGroupLast7Days buckets.last7
+                    ++ renderGroup "older" t.chatGroupOlder buckets.older
+    in
+    div
+        [ Attr.id "drawer-tabpanel-chats"
+        , Attr.class "chat-panel"
+        , Attr.attribute "role" "tabpanel"
+        , Attr.attribute "aria-labelledby" "drawer-tab-chats"
+        ]
+        [ div [ Attr.class "chat-search-wrap" ]
+            [ span [ Attr.class "chat-search-icon", Attr.attribute "aria-hidden" "true" ] [ Icons.search 14 ]
+            , input
+                [ Attr.id "chat-search-input"
+                , Attr.type_ "search"
+                , Attr.class "chat-search-input"
+                , Attr.placeholder t.searchChatsPlaceholder
+                , Attr.attribute "aria-label" t.searchChatsPlaceholder
+                , Attr.value model.chatSearchQuery
+                , Events.onInput UpdateChatSearch
+                ]
+                []
+            , if not (String.isEmpty model.chatSearchQuery) then
+                button
+                    [ Attr.type_ "button"
+                    , Attr.class "btn-icon btn-icon-xs chat-search-clear"
+                    , Attr.title t.clearSearchAria
+                    , Attr.attribute "aria-label" t.clearSearchAria
+                    , Events.onClick (UpdateChatSearch "")
+                    ]
+                    [ Icons.close 12 ]
+
+              else
+                text ""
+            ]
+        , Html.Keyed.node "div"
+            [ Attr.class "chat-list" ]
+            keyedRows
+        ]
+
+
 viewChatItem : Model -> Conversation -> Html Msg
 viewChatItem model conv =
     let
@@ -8705,7 +9229,11 @@ viewChatItem model conv =
                 , Attr.disabled selectDisabled
                 , Events.onClick (SelectChat conv.id)
                 ]
-                [ Icons.messageSquare 14
+                [ if conv.pinned then
+                    span [ Attr.class "chat-item-pin", Attr.attribute "aria-hidden" "true" ] [ Icons.pin 12 ]
+
+                  else
+                    Icons.messageSquare 14
                 , span [ Attr.class "chat-item-text" ] [ text title ]
                 , case conv.pendingJob of
                     Just _ ->
@@ -8720,13 +9248,13 @@ viewChatItem model conv =
                 ]
             , button
                 [ Attr.type_ "button"
-                , Attr.class "chat-item-del"
-                , Attr.title t.deleteChat
-                , Attr.attribute "aria-label" (t.deleteNamed title)
-                , Attr.disabled deleteDisabled
-                , Events.onClick (DeleteChat conv.id)
+                , Attr.class "chat-item-more"
+                , Attr.title t.chatActionsTitle
+                , Attr.attribute "aria-label" (t.chatActionsTitle ++ ": " ++ title)
+                , Attr.attribute "aria-haspopup" "dialog"
+                , Events.onClick (OpenChatMenu conv.id)
                 ]
-                [ Icons.trash 14 ]
+                [ Icons.moreHorizontal 15 ]
             ]
         ]
 
@@ -9435,6 +9963,18 @@ viewMessages model conv =
 
                                     else
                                         Nothing
+
+                                liveThinkingElapsedMs =
+                                    case model.thinkingStartMs of
+                                        Just ( activeMsgId, startMs ) ->
+                                            if activeMsgId == m.id then
+                                                Just (max 0 (model.nowMs - startMs))
+
+                                            else
+                                                Nothing
+
+                                        Nothing ->
+                                            Nothing
                             in
                             case m.batchId of
                                 Just bid ->
@@ -9446,6 +9986,7 @@ viewMessages model conv =
                                         lang
                                         model.copiedBlockId
                                         editingText
+                                        liveThinkingElapsedMs
                                         isActiveStream
                                         (meta.canSaveShortcut && Just m.id == meta.lastCompletedAssistantId)
                                         (meta.canBookmarkService && Just m.id == meta.lastCompletedAssistantId)
@@ -9942,8 +10483,8 @@ imageExtFromDataUrl url =
         ".jpg"
 
 
-viewMessage : I18n.Lang -> Maybe String -> Maybe String -> Bool -> Bool -> Bool -> Bool -> Bool -> Maybe PendingJob -> List ChatPhotoRef -> MessageAudioMeta -> ChatMessage -> Html Msg
-viewMessage lang copiedBlockId editingText isActiveStream canSaveAsShortcut canBookmarkService canInteract canRetryTool maybePendingJob prevWritablePhotos audioMeta message =
+viewMessage : I18n.Lang -> Maybe String -> Maybe String -> Maybe Int -> Bool -> Bool -> Bool -> Bool -> Bool -> Maybe PendingJob -> List ChatPhotoRef -> MessageAudioMeta -> ChatMessage -> Html Msg
+viewMessage lang copiedBlockId editingText liveThinkingElapsedMs isActiveStream canSaveAsShortcut canBookmarkService canInteract canRetryTool maybePendingJob prevWritablePhotos audioMeta message =
     let
         t =
             I18n.translations lang
@@ -10357,22 +10898,35 @@ viewMessage lang copiedBlockId editingText isActiveStream canSaveAsShortcut canB
 
                             detailsAttrs =
                                 if thinkingOpen then
-                                    [ Attr.class "thinking-box", Attr.attribute "open" "open" ]
+                                    [ Attr.class "thinking-box is-thinking", Attr.attribute "open" "open" ]
 
                                 else
                                     [ Attr.class "thinking-box" ]
+
+                            summaryLabelText =
+                                if thinkingOpen then
+                                    case liveThinkingElapsedMs of
+                                        Just ms ->
+                                            if ms >= 1000 then
+                                                t.thinkingForLabel (max 1 (ms // 1000))
+
+                                            else
+                                                t.thinkingNow
+
+                                        Nothing ->
+                                            t.thinkingNow
+
+                                else if message.thinkingMs >= 1000 then
+                                    t.thoughtForLabel (max 1 (round (toFloat message.thinkingMs / 1000.0)))
+
+                                else
+                                    t.reasoningLabel
                         in
                         details detailsAttrs
                             [ summary []
                                 [ span [ Attr.class "summary-label" ]
                                     [ Icons.sparkles 13
-                                    , text
-                                        (if thinkingOpen then
-                                            t.thinkingNow
-
-                                         else
-                                            t.reasoningLabel
-                                        )
+                                    , text summaryLabelText
                                     ]
                                 ]
                             , div [ Attr.class "thinking-content" ] [ text message.reasoning ]
@@ -10792,13 +11346,27 @@ viewComposer model =
                 [ div [ Attr.class "composer-toolbar-left" ]
                     [ button
                         [ Attr.type_ "button"
-                        , Attr.class "btn-icon composer-icon-btn"
-                        , Attr.title t.attachFileTitle
-                        , Attr.attribute "aria-label" t.attachFileAria
+                        , Attr.class "btn-icon composer-icon-btn composer-plus-btn"
+                        , Attr.title t.composerToolsTitle
+                        , Attr.attribute "aria-label" t.composerToolsTitle
+                        , Attr.attribute "aria-haspopup" "dialog"
+                        , Attr.attribute "aria-expanded"
+                            (if model.composerToolsOpen then
+                                "true"
+
+                             else
+                                "false"
+                            )
                         , Attr.disabled (model.switchingModel /= Nothing || model.batchForm.uploading)
-                        , Events.onClick PickFiles
+                        , Events.onClick ToggleComposerTools
                         ]
-                        [ Icons.paperclip 18 ]
+                        [ Icons.plus 18
+                        , if hasActiveCapabilities model then
+                            span [ Attr.class "menu-active-dot", Attr.attribute "aria-hidden" "true" ] []
+
+                          else
+                            text ""
+                        ]
                     , if caps.anyVision || isBatchesEnabled model then
                         button
                             [ Attr.type_ "button"
@@ -11515,6 +12083,25 @@ onQueuedEditKeyDown =
                     else
                         ( NoOp, False )
                 )
+        )
+
+
+onPlainEnter : Msg -> Html.Attribute Msg
+onPlainEnter msg =
+    Events.preventDefaultOn "keydown"
+        (Decode.map5
+            (\key shift ctrl meta alt ->
+                if key == "Enter" && not shift && not ctrl && not meta && not alt then
+                    ( msg, True )
+
+                else
+                    ( NoOp, False )
+            )
+            (Decode.field "key" Decode.string)
+            (Decode.field "shiftKey" Decode.bool)
+            (Decode.field "ctrlKey" Decode.bool)
+            (Decode.field "metaKey" Decode.bool)
+            (Decode.field "altKey" Decode.bool)
         )
 
 
@@ -12276,13 +12863,14 @@ renderItalic str =
 
 flagsDecoder : Decoder Flags
 flagsDecoder =
-    Decode.map6 Flags
-        (Decode.field "savedState" (Decode.nullable persistedStateDecoder))
-        (Decode.field "nowMs" Decode.int)
-        (optionalField "currentDateLabel" Decode.string "")
-        (optionalField "browserLanguages" (Decode.list Decode.string) [ "en" ])
-        (optionalField "harnessToken" Decode.string "")
-        (optionalField "sessionApiKey" Decode.string "")
+    Decode.succeed Flags
+        |> andMap (Decode.field "savedState" (Decode.nullable persistedStateDecoder))
+        |> andMap (Decode.field "nowMs" Decode.int)
+        |> andMap (optionalField "todayStartMs" Decode.int 0)
+        |> andMap (optionalField "currentDateLabel" Decode.string "")
+        |> andMap (optionalField "browserLanguages" (Decode.list Decode.string) [ "en" ])
+        |> andMap (optionalField "harnessToken" Decode.string "")
+        |> andMap (optionalField "sessionApiKey" Decode.string "")
 
 
 persistedStateDecoder : Decoder PersistedState
@@ -12393,6 +12981,8 @@ conversationDecoder =
         |> andMap (Decode.field "messages" (Decode.list messageDecoder))
         |> andMap (optionalField "pendingJob" (Decode.nullable pendingJobDecoder) Nothing)
         |> andMap (optionalField "queuedPrompts" (Decode.list queuedPromptDecoder) [])
+        |> andMap (optionalField "pinned" Decode.bool False)
+        |> andMap (optionalField "updatedAt" Decode.int 0)
 
 
 toolCallDecoder : Decoder ToolCall
@@ -12422,6 +13012,7 @@ messageDecoder =
         |> andMap (Decode.succeed [])
         |> andMap (optionalField "batchId" (Decode.nullable Decode.string) Nothing)
         |> andMap (optionalField "cancelled" Decode.bool False)
+        |> andMap (optionalField "thinkingMs" Decode.int 0)
 
 
 roleDecoder : Decoder Role
@@ -13057,6 +13648,7 @@ encodeTranscriptExport fmt model =
                 , ( "toolRenderedWith", Encode.string m.toolRenderedWith )
                 , ( "toolElapsedMs", Encode.int m.toolElapsedMs )
                 , ( "cancelled", Encode.bool m.cancelled )
+                , ( "thinkingMs", Encode.int m.thinkingMs )
                 , ( "imageCount", Encode.int (List.length m.images) )
                 , ( "stats"
                   , case m.stats of
@@ -13249,6 +13841,8 @@ encodeConversation c =
                     Encode.null
           )
         , ( "queuedPrompts", Encode.list encodeQueuedPrompt c.queuedPrompts )
+        , ( "pinned", Encode.bool c.pinned )
+        , ( "updatedAt", Encode.int c.updatedAt )
         ]
 
 
@@ -13303,6 +13897,7 @@ encodeMessage m =
                     Encode.null
           )
         , ( "cancelled", Encode.bool m.cancelled )
+        , ( "thinkingMs", Encode.int m.thinkingMs )
         , ( "stats"
           , case m.stats of
                 Just st ->
@@ -14104,6 +14699,7 @@ openBatchInChat batchId model =
                     , photoRefs = []
                     , batchId = Just batchId
                     , cancelled = False
+                    , thinkingMs = 0
                     }
 
                 newConv =
@@ -14112,6 +14708,8 @@ openBatchInChat batchId model =
                     , messages = [ batchMsg ]
                     , pendingJob = Nothing
                     , queuedPrompts = []
+                    , pinned = False
+                    , updatedAt = model.nowMs
                     }
 
                 updated =
@@ -14300,6 +14898,7 @@ handleBatchEvent rawVal model =
                             , photoRefs = []
                             , batchId = Nothing
                             , cancelled = False
+                            , thinkingMs = 0
                             }
 
                         batchMsg =
@@ -14319,6 +14918,7 @@ handleBatchEvent rawVal model =
                             , photoRefs = []
                             , batchId = Just detail.summary.batchId
                             , cancelled = False
+                            , thinkingMs = 0
                             }
 
                         updatedConvs =
@@ -16745,4 +17345,287 @@ viewLightbox model =
                             []
                         ]
                     ]
+
+
+viewComposerToolsSheet : Model -> Html Msg
+viewComposerToolsSheet model =
+    if not model.composerToolsOpen then
+        text ""
+
+    else
+        let
+            t =
+                activeTranslations model
+
+            caps =
+                serverCaps model
+
+            thinkLabel =
+                let
+                    trimmedBudget =
+                        String.trim model.settings.thinkingBudget
+                in
+                if model.settings.enableThinking && (String.toInt trimmedBudget |> Maybe.withDefault 0) > 0 then
+                    t.thinking ++ " (" ++ trimmedBudget ++ ")"
+
+                else
+                    t.thinking
+
+            viewToggleRow labelStr tipStr active iconHtml msg =
+                button
+                    [ Attr.type_ "button"
+                    , Attr.classList [ ( "sheet-toggle-row", True ), ( "active", active ) ]
+                    , Attr.title tipStr
+                    , Attr.attribute "role" "switch"
+                    , Attr.attribute "aria-checked"
+                        (if active then
+                            "true"
+
+                         else
+                            "false"
+                        )
+                    , Events.onClick msg
+                    ]
+                    [ span [ Attr.class "sheet-toggle-label" ]
+                        [ iconHtml
+                        , span [] [ text labelStr ]
+                        ]
+                    , span [ Attr.classList [ ( "sheet-switch-pill", True ), ( "is-on", active ) ] ]
+                        [ text
+                            (if active then
+                                t.toggleOn
+
+                             else
+                                t.toggleOff
+                            )
+                        ]
+                    ]
+        in
+        div [ Attr.class "sheet-backdrop", Events.onClick CloseComposerTools ]
+            [ div
+                [ Attr.class "sheet-panel"
+                , Attr.attribute "role" "dialog"
+                , Attr.attribute "aria-modal" "true"
+                , Attr.attribute "aria-labelledby" "composer-tools-title"
+                , Events.stopPropagationOn "click" (Decode.succeed ( NoOp, True ))
+                ]
+                [ div [ Attr.class "sheet-grabber", Attr.attribute "aria-hidden" "true" ] []
+                , div [ Attr.class "sheet-header" ]
+                    [ h2 [ Attr.id "composer-tools-title" ] [ text t.composerToolsHeading ]
+                    , button
+                        [ Attr.type_ "button"
+                        , Attr.class "btn-icon btn-icon-sm"
+                        , Attr.attribute "data-sheet-close" "true"
+                        , Attr.title t.closeMenu
+                        , Attr.attribute "aria-label" t.closeMenu
+                        , Events.onClick CloseComposerTools
+                        ]
+                        [ Icons.close 16 ]
+                    ]
+                , div [ Attr.class "sheet-body" ]
+                    ([ button
+                        [ Attr.type_ "button"
+                        , Attr.class "sheet-action-btn"
+                        , Attr.disabled (model.switchingModel /= Nothing || model.batchForm.uploading)
+                        , Events.onClick PickFiles
+                        ]
+                        [ Icons.paperclip 16
+                        , span [] [ text t.composerAttachFilesBtn ]
+                        ]
+                     ]
+                        ++ (if caps.anyVision || isBatchesEnabled model then
+                                [ button
+                                    [ Attr.type_ "button"
+                                    , Attr.class "sheet-action-btn"
+                                    , Attr.disabled (model.switchingModel /= Nothing || model.batchForm.uploading)
+                                    , Events.onClick PickPhotos
+                                    ]
+                                    [ Icons.camera 16
+                                    , span [] [ text t.composerAttachPhotosBtn ]
+                                    ]
+                                ]
+
+                            else
+                                []
+                           )
+                        ++ [ div [ Attr.class "sheet-divider" ] []
+                           , div [ Attr.class "sheet-section-label" ] [ text t.composerToolsSection ]
+                           , viewToggleRow thinkLabel t.thinkingTooltip model.settings.enableThinking (Icons.sparkles 16) ToggleThinking
+                           ]
+                        ++ (if caps.webFetch || caps.webSearch then
+                                [ viewToggleRow t.web t.webTooltip model.settings.enableWebFetch (Icons.globe 16) ToggleWebFetch ]
+
+                            else
+                                []
+                           )
+                        ++ (if caps.pyodide then
+                                [ viewToggleRow t.pythonLabel t.pythonTooltip model.settings.enablePySandbox (Icons.terminal 16) TogglePySandbox ]
+
+                            else
+                                []
+                           )
+                    )
+                ]
+            ]
+
+
+viewChatActionSheet : Model -> Html Msg
+viewChatActionSheet model =
+    case model.openChatMenuId of
+        Nothing ->
+            text ""
+
+        Just cid ->
+            case conversationById cid model of
+                Nothing ->
+                    text ""
+
+                Just conv ->
+                    let
+                        t =
+                            activeTranslations model
+
+                        title =
+                            conversationTitle t conv
+
+                        deleteDisabled =
+                            not (canSwitchChat model) || conv.pendingJob /= Nothing
+                    in
+                    div [ Attr.class "sheet-backdrop", Events.onClick CloseChatMenu ]
+                        [ div
+                            [ Attr.class "sheet-panel"
+                            , Attr.attribute "role" "dialog"
+                            , Attr.attribute "aria-modal" "true"
+                            , Attr.attribute "aria-labelledby" "chat-actions-title"
+                            , Events.stopPropagationOn "click" (Decode.succeed ( NoOp, True ))
+                            ]
+                            [ div [ Attr.class "sheet-grabber", Attr.attribute "aria-hidden" "true" ] []
+                            , div [ Attr.class "sheet-header" ]
+                                [ h2 [ Attr.id "chat-actions-title" ] [ text title ]
+                                , button
+                                    [ Attr.type_ "button"
+                                    , Attr.class "btn-icon btn-icon-sm"
+                                    , Attr.attribute "data-sheet-close" "true"
+                                    , Attr.title t.closeMenu
+                                    , Attr.attribute "aria-label" t.closeMenu
+                                    , Events.onClick CloseChatMenu
+                                    ]
+                                    [ Icons.close 16 ]
+                                ]
+                            , div [ Attr.class "sheet-body" ]
+                                [ button
+                                    [ Attr.type_ "button"
+                                    , Attr.class "sheet-action-btn"
+                                    , Events.onClick (TogglePinChat conv.id)
+                                    ]
+                                    [ Icons.pin 16
+                                    , span []
+                                        [ text
+                                            (if conv.pinned then
+                                                t.unpinChatBtn
+
+                                             else
+                                                t.pinChatBtn
+                                            )
+                                        ]
+                                    ]
+                                , button
+                                    [ Attr.type_ "button"
+                                    , Attr.class "sheet-action-btn"
+                                    , Events.onClick (StartRenameChat conv.id)
+                                    ]
+                                    [ Icons.pencil 16
+                                    , span [] [ text t.renameChatBtn ]
+                                    ]
+                                , button
+                                    [ Attr.type_ "button"
+                                    , Attr.class "sheet-action-btn is-danger"
+                                    , Attr.disabled deleteDisabled
+                                    , Events.onClick (DeleteChat conv.id)
+                                    ]
+                                    [ Icons.trash 16
+                                    , span [] [ text t.delete ]
+                                    ]
+                                ]
+                            ]
+                        ]
+
+
+viewRenameChatModal : Model -> Html Msg
+viewRenameChatModal model =
+    case model.renamingChat of
+        Nothing ->
+            text ""
+
+        Just rc ->
+            let
+                t =
+                    activeTranslations model
+            in
+            div [ Attr.class "sheet-backdrop", Events.onClick CloseRenameChat ]
+                [ div
+                    [ Attr.class "sheet-panel"
+                    , Attr.attribute "role" "dialog"
+                    , Attr.attribute "aria-modal" "true"
+                    , Attr.attribute "aria-labelledby" "rename-chat-title"
+                    , Events.stopPropagationOn "click" (Decode.succeed ( NoOp, True ))
+                    ]
+                    [ div [ Attr.class "sheet-grabber", Attr.attribute "aria-hidden" "true" ] []
+                    , div [ Attr.class "sheet-header" ]
+                        [ h2 [ Attr.id "rename-chat-title" ] [ text t.renameChatHeading ]
+                        , button
+                            [ Attr.type_ "button"
+                            , Attr.class "btn-icon btn-icon-sm"
+                            , Attr.attribute "data-sheet-close" "true"
+                            , Attr.title t.shortcutCancelBtn
+                            , Attr.attribute "aria-label" t.shortcutCancelBtn
+                            , Events.onClick CloseRenameChat
+                            ]
+                            [ Icons.close 16 ]
+                        ]
+                    , div [ Attr.class "sheet-rename-body" ]
+                        [ input
+                            [ Attr.id "rename-chat-input"
+                            , Attr.type_ "text"
+                            , Attr.class "sheet-rename-input"
+                            , Attr.placeholder t.renameChatPlaceholder
+                            , Attr.attribute "aria-label" t.renameChatPlaceholder
+                            , Attr.value rc.title
+                            , Attr.autofocus True
+                            , Events.onInput UpdateRenameChatTitle
+                            , onPlainEnter SubmitRenameChat
+                            ]
+                            []
+                        ]
+                    , div [ Attr.class "sheet-rename-footer" ]
+                        [ button
+                            [ Attr.type_ "button"
+                            , Attr.class "btn"
+                            , Events.onClick CloseRenameChat
+                            ]
+                            [ text t.shortcutCancelBtn ]
+                        , button
+                            [ Attr.type_ "button"
+                            , Attr.class "btn btn-primary"
+                            , Events.onClick SubmitRenameChat
+                            ]
+                            [ text t.bookmarkSaveBtn ]
+                        ]
+                    ]
+                ]
+
+
+viewToast : Model -> Html Msg
+viewToast model =
+    case model.toast of
+        Nothing ->
+            text ""
+
+        Just item ->
+            div
+                [ Attr.class "toast-wrap"
+                , Attr.attribute "role" "status"
+                , Attr.attribute "aria-live" "polite"
+                ]
+                [ div [ Attr.class "toast-pill" ] [ text item.text ] ]
 

@@ -25,10 +25,12 @@ module Icons exposing
     , moreHorizontal
     , paperclip
     , pencil
+    , pin
     , plus
     , radio
     , refresh
     , rotateCcw
+    , search
     , shieldAlert
     , sliders
     , sparkles
@@ -391,6 +393,22 @@ pencil size =
     icon size
         [ path "M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"
         , path "m15 5 4 4"
+        ]
+
+
+pin : Int -> Html msg
+pin size =
+    icon size
+        [ path "M12 17v5"
+        , path "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"
+        ]
+
+
+search : Int -> Html msg
+search size =
+    icon size
+        [ circle "11" "11" "8"
+        , path "m21 21-4.3-4.3"
         ]
 
 

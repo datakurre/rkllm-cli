@@ -545,4 +545,31 @@ type alias Translations =
     , modelVisionBadge : String
     , modelAudioBadge : String
     , modelActiveBadge : String
+    , composerToolsTitle : String
+    , composerToolsHeading : String
+    , composerAttachFilesBtn : String
+    , composerAttachPhotosBtn : String
+    , composerToolsSection : String
+    , toggleOn : String
+    , toggleOff : String
+    , searchChatsPlaceholder : String
+    , clearSearchAria : String
+    , noMatchingChats : String
+    , chatGroupPinned : String
+    , chatGroupToday : String
+    , chatGroupYesterday : String
+    , chatGroupLast7Days : String
+    , chatGroupOlder : String
+    , chatActionsTitle : String
+    , pinChatBtn : String
+    , unpinChatBtn : String
+    , renameChatBtn : String
+    , renameChatHeading : String
+    , renameChatPlaceholder : String
+    , chatPinnedToast : String
+    , chatUnpinnedToast : String
+    , chatRenamedToast : String
+    , copiedToast : String
+    , thinkingForLabel : Int -> String
+    , thoughtForLabel : Int -> String
     }
