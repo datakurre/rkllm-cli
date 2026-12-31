@@ -18,6 +18,29 @@ import Update.Chat exposing (maybeRunNextQueued, processNextToolCall, sendUserMe
 import Update.Shortcuts
 
 
+applyPrivateMode : String -> Model -> ( Model, Cmd Msg )
+applyPrivateMode rawMode m =
+    let
+        norm =
+            if rawMode == "bookmarks" || rawMode == "no_web" then
+                rawMode
+
+            else
+                "off"
+
+        ( updated, saveCmd ) =
+            updateSettings (\s -> { s | privateMode = norm }) m
+
+        bmCmd =
+            if norm == "bookmarks" && List.isEmpty updated.bookmarks && not updated.bookmarksLoading then
+                fetchBookmarksCmd (effectiveApiKey updated)
+
+            else
+                Cmd.none
+    in
+    ( updated, Cmd.batch [ saveCmd, bmCmd ] )
+
+
 update : Msg -> Model -> ( Model, Cmd Msg )
 update msg model =
     let
@@ -1134,6 +1157,24 @@ update msg model =
 
         ToggleWebFetch ->
             updateSettings (\s -> { s | enableWebFetch = not s.enableWebFetch }) model
+
+        TogglePrivateMode ->
+            let
+                nextMode =
+                    case model.settings.privateMode of
+                        "off" ->
+                            "bookmarks"
+
+                        "bookmarks" ->
+                            "no_web"
+
+                        _ ->
+                            "off"
+            in
+            applyPrivateMode nextMode model
+
+        SetPrivateMode rawMode ->
+            applyPrivateMode rawMode model
 
         TogglePySandbox ->
             updateSettings (\s -> { s | enablePySandbox = not s.enablePySandbox }) model

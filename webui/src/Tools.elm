@@ -106,6 +106,7 @@ dispatchToolCall model call =
             , ( "maxOutputChars", Encode.int (maxToolOutputChars model) )
             , ( "availableTools", Encode.list Encode.string (buildEnabledToolNames model) )
             , ( "promptLanguage", Encode.string model.settings.promptLanguage )
+            , ( "privateMode", Encode.string model.settings.privateMode )
             , ( "webSearchServices"
               , enabledSearchServiceIds model
                     |> Maybe.map (Encode.list Encode.string)
@@ -140,19 +141,19 @@ buildEnabledToolNames model =
                     , serverPy = False
                     }
     in
-    (if model.settings.enableWebFetch && srv.search then
+    (if model.settings.enableWebFetch && srv.search && model.settings.privateMode == "off" then
         [ "web_search" ]
 
      else
         []
     )
-        ++ (if model.settings.enableWebFetch && srv.fetch then
+        ++ (if model.settings.enableWebFetch && srv.fetch && model.settings.privateMode /= "no_web" then
                 [ "web_fetch" ]
 
             else
                 []
            )
-        ++ (if model.settings.enableWebFetch && srv.fetch && srv.browser then
+        ++ (if model.settings.enableWebFetch && srv.fetch && srv.browser && model.settings.privateMode /= "no_web" then
                 [ "web_browse" ]
 
             else
@@ -410,7 +411,7 @@ buildEnabledTools model =
                     }
 
         webSearchTool =
-            if model.settings.enableWebFetch && srv.search then
+            if model.settings.enableWebFetch && srv.search && model.settings.privateMode == "off" then
                 [ Encode.object
                     [ ( "type", Encode.string "function" )
                     , ( "function"
@@ -461,15 +462,24 @@ buildEnabledTools model =
             else
                 []
 
-        webFetchDesc =
-            if srv.browser then
-                "Fetch a public HTTP/HTTPS web page and return readable Markdown with preserved inline links [text](url) and [Navigation links] (automatically renders JS/SPA pages when needed). Use optional 'query' keywords to focus extraction on relevant sections of long pages. Always copy URLs verbatim from web_search results or page links. For interactive pages requiring clicking, typing, or form/timetable lookup, use web_browse instead."
+        privateSuffix =
+            if model.settings.privateMode == "bookmarks" then
+                " Private mode is active: only bookmarked addresses listed in the system prompt may be accessed."
 
             else
+                ""
+
+        webFetchDesc =
+            (if srv.browser then
+                "Fetch a public HTTP/HTTPS web page and return readable Markdown with preserved inline links [text](url) and [Navigation links] (automatically renders JS/SPA pages when needed). Use optional 'query' keywords to focus extraction on relevant sections of long pages. Always copy URLs verbatim from web_search results or page links. For interactive pages requiring clicking, typing, or form/timetable lookup, use web_browse instead."
+
+             else
                 "Fetch a public HTTP/HTTPS web page and return extracted readable text/Markdown with preserved links. Use optional 'query' keywords to focus extraction on relevant sections of long pages. Always copy URLs verbatim from web_search results or page links."
+            )
+                ++ privateSuffix
 
         webFetchTool =
-            if model.settings.enableWebFetch && srv.fetch then
+            if model.settings.enableWebFetch && srv.fetch && model.settings.privateMode /= "no_web" then
                 [ Encode.object
                     [ ( "type", Encode.string "function" )
                     , ( "function"
@@ -507,13 +517,13 @@ buildEnabledTools model =
                 []
 
         webBrowseTool =
-            if model.settings.enableWebFetch && srv.fetch && srv.browser then
+            if model.settings.enableWebFetch && srv.fetch && srv.browser && model.settings.privateMode /= "no_web" then
                 [ Encode.object
                     [ ( "type", Encode.string "function" )
                     , ( "function"
                       , Encode.object
                             [ ( "name", Encode.string "web_browse" )
-                            , ( "description", Encode.string "Open a public HTTP/HTTPS web page in headless Chromium, optionally run UI actions, and return readable Markdown plus [Interactive elements]. Each call starts a fresh page from url (stateless)—always include prior fill/click steps in the same actions array when clicking dropdown results. For autocomplete/dropdown search inputs (such as station or timetable lookups), run fill alone first to inspect dropdown options in [Interactive elements], then chain fill + click on the exact option text. Match target to the label/placeholder shown in [Interactive elements]." )
+                            , ( "description", Encode.string ("Open a public HTTP/HTTPS web page in headless Chromium, optionally run UI actions, and return readable Markdown plus [Interactive elements]. Each call starts a fresh page from url (stateless)—always include prior fill/click steps in the same actions array when clicking dropdown results. For autocomplete/dropdown search inputs (such as station or timetable lookups), run fill alone first to inspect dropdown options in [Interactive elements], then chain fill + click on the exact option text. Match target to the label/placeholder shown in [Interactive elements]." ++ privateSuffix) )
                             , ( "parameters"
                               , Encode.object
                                     [ ( "type", Encode.string "object" )

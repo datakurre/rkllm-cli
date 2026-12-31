@@ -40,6 +40,7 @@ logger = logging.getLogger("rkllm.web_fetch")
 
 ALLOWED_SCHEMES = ("http", "https")
 ALLOWED_PORTS = {80, 443}
+ALLOWED_PRIVATE_MODES = ("off", "bookmarks", "no_web")
 ALLOWED_WEB_FETCH_BACKENDS = ("auto", "http", "browser")
 ALLOWED_WEB_SEARCH_BACKENDS = ("auto", "browser", "ddg", "searxng", "brave")
 BROWSER_WEB_SEARCH_SERVICES = ("bing_web", "brave_web", "ddg_web", "google_web")
@@ -909,6 +910,56 @@ def validate_public_url_syntax(url: str) -> str:
     return f"{scheme}://{hostname}{port_suffix}{path_and_query}"
 
 
+def normalize_allowed_hosts(hosts: Any) -> frozenset[str] | None:
+    """Normalize an optional host allowlist (None = unrestricted, empty = block all)."""
+    if hosts is None:
+        return None
+    normalized: set[str] = set()
+    for raw in hosts:
+        h = str(raw or "").strip().lower().rstrip(".")
+        if h.startswith("www."):
+            h = h[4:]
+        if h:
+            normalized.add(h)
+    return frozenset(normalized)
+
+
+def normalize_private_mode(raw: bool | str | None) -> str:
+    """Normalize prompt private_mode to 'off', 'bookmarks', or 'no_web'."""
+    if raw is None or isinstance(raw, bool):
+        return "bookmarks" if raw else "off"
+    val = str(raw).strip().lower()
+    if val in ("", "off", "false", "0", "none"):
+        return "off"
+    if val in ("true", "1", "bookmarks", "bookmarks_only"):
+        return "bookmarks"
+    if val in ("no_web", "noweb", "offline", "strict", "block_all"):
+        return "no_web"
+    raise WebFetchError(
+        f"Unsupported private_mode '{raw}'; expected one of: off, bookmarks, no_web.",
+        status_code=400,
+    )
+
+
+def check_allowed_host(hostname: str, allowed_hosts: frozenset[str] | None) -> None:
+    """Raise 403 WebFetchError if *allowed_hosts* is set and *hostname* is not in it."""
+    if allowed_hosts is None:
+        return
+    if not allowed_hosts:
+        raise WebFetchError(
+            "Private mode blocks web requests because no bookmarks are saved on this server.",
+            status_code=403,
+        )
+    bare = (hostname or "").strip().lower().rstrip(".")
+    if bare.startswith("www."):
+        bare = bare[4:]
+    if not bare or bare not in allowed_hosts:
+        raise WebFetchError(
+            f"Blocked request to '{hostname}' in private mode: only bookmarked addresses are allowed.",
+            status_code=403,
+        )
+
+
 def _resolve_public_ips(
     hostname: str, port: int, resolver=socket.getaddrinfo
 ) -> list[str]:
@@ -943,6 +994,7 @@ def validate_url_and_resolve_all(
     url: str,
     *,
     resolver=socket.getaddrinfo,
+    allowed_hosts: frozenset[str] | None = None,
 ) -> tuple[str, str, int, str, list[str]]:
     """Validate URL scheme/host/port/DNS and return (scheme, host, port, path_and_query, pinned_ips)."""
     parsed = urlparse(url.strip())
@@ -956,6 +1008,7 @@ def validate_url_and_resolve_all(
 
     raw_hostname = (parsed.hostname or "").strip().lower().rstrip(".")
     hostname = _validate_public_domain_hostname(raw_hostname)
+    check_allowed_host(hostname, normalize_allowed_hosts(allowed_hosts))
 
     try:
         port = parsed.port
@@ -1359,16 +1412,20 @@ def fetch_public_bytes(
     max_redirects: int = DEFAULT_MAX_REDIRECTS,
     resolver=socket.getaddrinfo,
     connection_factory=None,
+    allowed_hosts: frozenset[str] | None = None,
 ) -> tuple[str, int, str, bytes]:
     """Fetch raw bytes from a public HTTP/HTTPS URL with strict SSRF, DNS-pinning, and size guardrails."""
     current_url = url.strip()
     deadline = time.monotonic() + max(0.1, float(timeout))
     active_extra_headers = dict(extra_headers) if extra_headers else None
     initial_origin: tuple[str, str, int] | None = None
+    norm_allowed = normalize_allowed_hosts(allowed_hosts)
 
     for _hop in range(max_redirects + 1):
         scheme, hostname, port, path_and_query, resolved_ips = (
-            validate_url_and_resolve_all(current_url, resolver=resolver)
+            validate_url_and_resolve_all(
+                current_url, resolver=resolver, allowed_hosts=norm_allowed
+            )
         )
         if initial_origin is None:
             initial_origin = (scheme, hostname, port)
@@ -1603,6 +1660,7 @@ class _SSRFGuardProxy:
         allow_same_site_post: bool = False,
         initial_host: str = "",
         connect_fn=None,
+        allowed_hosts: frozenset[str] | None = None,
     ) -> None:
         self._resolver = resolver
         self._deadline = (
@@ -1614,6 +1672,7 @@ class _SSRFGuardProxy:
         self._block_plain_http = bool(block_plain_http)
         self._allow_same_site_post = bool(allow_same_site_post)
         self._initial_host = (initial_host or "").strip().lower().rstrip(".")
+        self._allowed_hosts = normalize_allowed_hosts(allowed_hosts)
         self._connect_fn = connect_fn or (
             lambda ip, port, timeout: socket.create_connection((ip, port), timeout)
         )
@@ -1973,6 +2032,7 @@ class _SSRFGuardProxy:
 
         try:
             hostname = _validate_public_domain_hostname(host_part.lower().rstrip("."))
+            check_allowed_host(hostname, self._allowed_hosts)
             resolved_ips = _resolve_public_ips(hostname, port, self._resolver)
             upstream_sock = self._connect_pinned(resolved_ips, port)
         except WebFetchError as exc:
@@ -2015,7 +2075,11 @@ class _SSRFGuardProxy:
             return
         try:
             scheme, hostname, port, path_and_query, resolved_ips = (
-                validate_url_and_resolve_all(target, resolver=self._resolver)
+                validate_url_and_resolve_all(
+                    target,
+                    resolver=self._resolver,
+                    allowed_hosts=self._allowed_hosts,
+                )
             )
             if scheme != "http":
                 raise WebFetchError(
@@ -2089,10 +2153,12 @@ def fetch_with_playwright(
     resolver=socket.getaddrinfo,
     playwright_bin: str | None = None,
     proxy_connect_fn=None,
+    allowed_hosts: frozenset[str] | None = None,
 ) -> WebFetchResult:
     """Render a public HTTP/HTTPS URL via headless Chromium routed through _SSRFGuardProxy."""
     clamped_chars = max(500, min(32_000, int(max_chars)))
     norm_actions = normalize_web_fetch_actions(actions)
+    norm_allowed = normalize_allowed_hosts(allowed_hosts)
     eff_allow_same_site_post = (
         bool(norm_actions)
         if allow_same_site_post is None
@@ -2100,7 +2166,7 @@ def fetch_with_playwright(
     )
     clean_url = url.strip()
     initial_scheme, initial_host, _port, _pq, _ips = validate_url_and_resolve_all(
-        clean_url, resolver=resolver
+        clean_url, resolver=resolver, allowed_hosts=norm_allowed
     )
 
     helper_bin = playwright_bin or find_playwright_fetch_binary()
@@ -2135,6 +2201,7 @@ def fetch_with_playwright(
                 allow_same_site_post=eff_allow_same_site_post,
                 initial_host=initial_host,
                 connect_fn=proxy_connect_fn,
+                allowed_hosts=norm_allowed,
             ) as proxy,
             tempfile.TemporaryDirectory(prefix="rkllm-pw-") as work_dir,
         ):
@@ -2256,7 +2323,7 @@ def fetch_with_playwright(
 
             final_url = str(parsed.get("final_url") or clean_url).strip()
             final_scheme, _fhost, _fport, _fpq, _fips = validate_url_and_resolve_all(
-                final_url, resolver=resolver
+                final_url, resolver=resolver, allowed_hosts=norm_allowed
             )
             if initial_scheme == "https" and final_scheme == "http":
                 raise WebFetchError(
@@ -2595,6 +2662,7 @@ def _invoke_browser_fetcher(
     actions: list[dict[str, Any]],
     query: str | None = None,
     allow_same_site_post: bool = False,
+    allowed_hosts: frozenset[str] | None = None,
     resolver,
 ) -> WebFetchResult:
     kwargs: dict[str, Any] = {
@@ -2618,6 +2686,10 @@ def _invoke_browser_fetcher(
             has_var_kw or "allow_same_site_post" in sig.parameters
         ):
             kwargs["allow_same_site_post"] = True
+        if allowed_hosts is not None and (
+            has_var_kw or "allowed_hosts" in sig.parameters
+        ):
+            kwargs["allowed_hosts"] = allowed_hosts
     except (TypeError, ValueError):
         if actions:
             kwargs["actions"] = actions
@@ -2637,6 +2709,7 @@ def safe_web_fetch(
     resolver=socket.getaddrinfo,
     connection_factory=None,
     browser_fetcher=None,
+    allowed_hosts: frozenset[str] | None = None,
 ) -> WebFetchResult:
     """Fetch a public HTTP/HTTPS URL with strict SSRF, DNS-pinning, and size guardrails.
 
@@ -2649,6 +2722,10 @@ def safe_web_fetch(
     """
     eff_mode = normalize_web_fetch_backend(mode)
     norm_actions = normalize_web_fetch_actions(actions)
+    norm_allowed = normalize_allowed_hosts(allowed_hosts)
+    if norm_allowed is not None:
+        canonical_url = validate_public_url_syntax(url)
+        check_allowed_host(urlparse(canonical_url).hostname or "", norm_allowed)
     clamped_chars = max(500, min(32_000, int(max_chars)))
 
     if norm_actions:
@@ -2671,6 +2748,7 @@ def safe_web_fetch(
                 actions=norm_actions,
                 query=query,
                 allow_same_site_post=True,
+                allowed_hosts=norm_allowed,
                 resolver=resolver,
             )
         return fetch_with_playwright(
@@ -2682,6 +2760,7 @@ def safe_web_fetch(
             actions=norm_actions,
             query=query,
             allow_same_site_post=True,
+            allowed_hosts=norm_allowed,
             resolver=resolver,
         )
 
@@ -2693,6 +2772,7 @@ def safe_web_fetch(
         max_redirects=max_redirects,
         resolver=resolver,
         connection_factory=connection_factory,
+        allowed_hosts=norm_allowed,
     )
     mime = content_type.split(";", 1)[0].strip().lower()
     raw_text = _decode_body_text(body, content_type)
@@ -2726,6 +2806,7 @@ def safe_web_fetch(
                         max_redirects=max_redirects,
                         actions=[],
                         query=query,
+                        allowed_hosts=norm_allowed,
                         resolver=resolver,
                     )
                 else:
@@ -2737,6 +2818,7 @@ def safe_web_fetch(
                         max_redirects=max_redirects,
                         actions=[],
                         query=query,
+                        allowed_hosts=norm_allowed,
                         resolver=resolver,
                     )
                 if len(browser_res.content.strip()) > len(text.strip()):
@@ -3798,7 +3880,7 @@ def _fetch_serp_html_with_playwright(
 
             final_url = str(parsed.get("final_url") or clean_url).strip()
             final_scheme, _fhost, _fport, _fpq, _fips = validate_url_and_resolve_all(
-                final_url, resolver=resolver
+                final_url, resolver=resolver, allowed_hosts=norm_allowed
             )
             if initial_scheme == "https" and final_scheme == "http":
                 raise WebFetchError(

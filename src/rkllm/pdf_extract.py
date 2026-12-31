@@ -107,7 +107,9 @@ def decode_pdf_base64(raw_b64: str, *, max_bytes: int = DEFAULT_MAX_PDF_BYTES) -
             raise PdfExtractError("Malformed data URI for PDF.", status_code=400)
         header = cleaned[:comma].lower()
         if ";base64" not in header:
-            raise PdfExtractError("PDF data URI must be base64-encoded.", status_code=400)
+            raise PdfExtractError(
+                "PDF data URI must be base64-encoded.", status_code=400
+            )
         cleaned = cleaned[comma + 1 :].strip()
 
     # Quick pre-check before allocating full decoded buffer
@@ -119,7 +121,9 @@ def decode_pdf_base64(raw_b64: str, *, max_bytes: int = DEFAULT_MAX_PDF_BYTES) -
     try:
         raw = base64.b64decode(cleaned, validate=True)
     except (binascii.Error, ValueError) as exc:
-        raise PdfExtractError(f"Invalid base64 PDF payload: {exc}", status_code=400) from exc
+        raise PdfExtractError(
+            f"Invalid base64 PDF payload: {exc}", status_code=400
+        ) from exc
     if len(raw) > max_bytes:
         raise PdfExtractError(
             f"PDF payload exceeds maximum allowed size of {max_bytes} bytes.",
@@ -138,11 +142,15 @@ def _validate_pdf_bytes(raw: bytes) -> None:
         )
 
 
-def _decompress_flate_bounded(data: bytes, max_bytes: int = MAX_DECOMPRESSED_STREAM_BYTES) -> bytes:
+def _decompress_flate_bounded(
+    data: bytes, max_bytes: int = MAX_DECOMPRESSED_STREAM_BYTES
+) -> bytes:
     decomp = zlib.decompressobj()
     out = decomp.decompress(data, max_bytes + 1)
     if len(out) > max_bytes or decomp.unconsumed_tail:
-        raise PdfExtractError("PDF stream exceeds decompressed size limit.", status_code=413)
+        raise PdfExtractError(
+            "PDF stream exceeds decompressed size limit.", status_code=413
+        )
     return out
 
 
@@ -261,7 +269,9 @@ def _parse_indirect_objects(raw: bytes) -> dict[int, tuple[bytes, bytes | None]]
         first_off = int(first_match.group(1))
         if first_off < 0 or first_off > len(stream_data):
             continue
-        index_tokens = stream_data[:first_off].decode("latin-1", errors="ignore").split()
+        index_tokens = (
+            stream_data[:first_off].decode("latin-1", errors="ignore").split()
+        )
         pairs: list[tuple[int, int]] = []
         prev_off = -1
         for i in range(0, min(len(index_tokens) - 1, n_count * 2), 2):
@@ -285,9 +295,7 @@ def _parse_indirect_objects(raw: bytes) -> dict[int, tuple[bytes, bytes | None]]
                 )
             start = first_off + rel_off
             end = (
-                first_off + pairs[i + 1][1]
-                if i + 1 < len(pairs)
-                else len(stream_data)
+                first_off + pairs[i + 1][1] if i + 1 < len(pairs) else len(stream_data)
             )
             if 0 <= start <= end <= len(stream_data) and inner_num not in objects:
                 slice_len = end - start
@@ -345,7 +353,9 @@ def _parse_tounicode_cmap(cmap_bytes: bytes) -> dict[bytes, str]:
     text = cmap_bytes.decode("latin-1", errors="ignore")
 
     for block in re.findall(r"beginbfchar\s*(.*?)\s*endbfchar", text, flags=re.DOTALL):
-        for src_hex, dst_hex in re.findall(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", block):
+        for src_hex, dst_hex in re.findall(
+            r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", block
+        ):
             if len(mapping) >= MAX_CMAP_ENTRIES:
                 return mapping
             if len(src_hex) > 8 or len(dst_hex) > 16:
@@ -357,7 +367,9 @@ def _parse_tounicode_cmap(cmap_bytes: bytes) -> dict[bytes, str]:
             except ValueError:
                 continue
 
-    for block in re.findall(r"beginbfrange\s*(.*?)\s*endbfrange", text, flags=re.DOTALL):
+    for block in re.findall(
+        r"beginbfrange\s*(.*?)\s*endbfrange", text, flags=re.DOTALL
+    ):
         for start_hex, end_hex, dst_hex in re.findall(
             r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", block
         ):
@@ -379,7 +391,9 @@ def _parse_tounicode_cmap(cmap_bytes: bytes) -> dict[bytes, str]:
                     uni_bytes = (dst_val + offset).to_bytes(
                         max(2, (len(dst_hex) + 1) // 2), "big"
                     )
-                    mapping[code_bytes] = uni_bytes.decode("utf-16-be", errors="replace")
+                    mapping[code_bytes] = uni_bytes.decode(
+                        "utf-16-be", errors="replace"
+                    )
             except (ValueError, OverflowError):
                 continue
 
@@ -600,7 +614,9 @@ def _extract_text_from_content_stream(
         if b == 0x2F:  # /Name
             m_name = _PDF_NAME_RE.match(stream, i)
             if m_name:
-                operands.append(("name", m_name.group(1).decode("latin-1", errors="ignore")))
+                operands.append(
+                    ("name", m_name.group(1).decode("latin-1", errors="ignore"))
+                )
                 i = m_name.end()
             else:
                 i += 1
@@ -722,7 +738,9 @@ def _collect_ordered_pages(
     if not ordered:
         for obj_num in sorted(objects):
             hdr = objects[obj_num][0]
-            if re.search(rb"/Type\s*/Page\b", hdr) and not re.search(rb"/Type\s*/Pages\b", hdr):
+            if re.search(rb"/Type\s*/Page\b", hdr) and not re.search(
+                rb"/Type\s*/Pages\b", hdr
+            ):
                 ordered.append((hdr, None))
     return ordered
 
@@ -763,7 +781,9 @@ def _extract_pages_builtin(
         if total_extracted_chars >= char_budget:
             break
         page_hdr, inherited_res = ordered_pages[page_idx - 1]
-        fonts = _collect_page_fonts(page_hdr, inherited_res, objects, cmap_cache=cmap_cache)
+        fonts = _collect_page_fonts(
+            page_hdr, inherited_res, objects, cmap_cache=cmap_cache
+        )
         contents_entry = _extract_dict_entry(page_hdr, b"/Contents")
         page_chunks: list[str] = []
         if contents_entry:
@@ -906,7 +926,11 @@ def extract_pdf_from_bytes(
         total_pages, pages = _extract_pages_pdftotext(
             raw, start_page=start_page, end_page=end_page
         )
-    elif req_backend == "auto" and eff_backend == "builtin" and sandbox_extractor is not None:
+    elif (
+        req_backend == "auto"
+        and eff_backend == "builtin"
+        and sandbox_extractor is not None
+    ):
         try:
             sb_res = sandbox_extractor(
                 raw, start_page=start_page, end_page=end_page, max_chars=clamped_chars
@@ -919,7 +943,10 @@ def extract_pdf_from_bytes(
                 eff_backend = str(sb_res.get("backend") or "unpdf")
             else:
                 total_pages, pages = _extract_pages_builtin(
-                    raw, start_page=start_page, end_page=end_page, max_chars=clamped_chars
+                    raw,
+                    start_page=start_page,
+                    end_page=end_page,
+                    max_chars=clamped_chars,
                 )
         except Exception:
             total_pages, pages = _extract_pages_builtin(
@@ -934,7 +961,11 @@ def extract_pdf_from_bytes(
         combined = pages[0]["text"]
     else:
         combined = "\n\n".join(
-            f"--- Page {p['page']} ---\n{p['text']}" if p["text"] else f"--- Page {p['page']} ---"
+            (
+                f"--- Page {p['page']} ---\n{p['text']}"
+                if p["text"]
+                else f"--- Page {p['page']} ---"
+            )
             for p in pages
         )
 
@@ -967,6 +998,7 @@ def safe_pdf_extract(
     resolver=socket.getaddrinfo,
     connection_factory=None,
     sandbox_extractor=None,
+    allowed_hosts: frozenset[str] | None = None,
 ) -> PdfExtractResult:
     """Extract text from a base64 PDF payload or an SSRF-checked public PDF URL."""
     has_b64 = bool(data_base64 and data_base64.strip())
@@ -1005,6 +1037,7 @@ def safe_pdf_extract(
             max_redirects=max_redirects,
             resolver=resolver,
             connection_factory=connection_factory,
+            allowed_hosts=allowed_hosts,
         )
     except WebFetchError as exc:
         raise PdfExtractError(exc.message, status_code=exc.status_code) from exc

@@ -2644,6 +2644,14 @@ def test_playwright_interactive_elements_and_webui_tool_guards(tmp_path):
     assert "UnpinShortcut" in main_elm
     assert "shortcut-catalog-search" in main_elm
     assert "empty-hero-head" in main_elm
+    assert "privateMode" in main_elm
+    assert "TogglePrivateMode" in main_elm
+    assert "SetPrivateMode" in main_elm
+    assert "private-mode-picker" in main_elm
+    assert '"no_web"' in main_elm
+    assert "composer-private-toggle" in main_elm
+    assert "private_mode" in app_js
+    assert '"no_web"' in app_js
     sandbox_html = (repo_root / "webui" / "sandbox.html").read_text(encoding="utf-8")
     assert "markdown_to_pdf" in sandbox_html
 

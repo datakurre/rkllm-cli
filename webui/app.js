@@ -2798,6 +2798,7 @@
             availableTools,
             maxOutputChars,
             promptLanguage,
+            privateMode,
             webSearchServices
           } = req;
           const outLimit = (typeof maxOutputChars === "number" && maxOutputChars >= 500) ? Math.floor(maxOutputChars) : 12000;
@@ -2819,6 +2820,9 @@
             url: (name === "web_fetch" || name === "web_browse") ? (parsedArgs.url || "") : undefined,
             query: name === "web_search" ? (parsedArgs.query || "") : undefined
           });
+          const effPrivate = (privateMode === true || privateMode === "bookmarks")
+            ? "bookmarks"
+            : (String(privateMode || "").trim().toLowerCase() === "no_web" ? "no_web" : "off");
           const sendToolResult = (ok, output, images, filesOut, renderedWith) => {
             const safeImages = sanitizeToolImages(images);
             const safeFiles = sanitizeGeneratedFiles(filesOut);
@@ -2864,6 +2868,18 @@
 
           try {
             if (name === "web_search") {
+              if (effPrivate !== "off") {
+                sendToolResult(
+                  false,
+                  effPrivate === "no_web"
+                    ? "All web actions are disabled in private (no-web) mode."
+                    : "web_search is disabled in private mode.",
+                  [],
+                  [],
+                  ""
+                );
+                return;
+              }
               const query = typeof parsedArgs.query === "string" ? parsedArgs.query : String(parsedArgs.query || "");
               const maxResults = Math.min(Math.max(1, Number(parsedArgs.max_results) || 5), 10);
               const searchBody = { query, max_results: maxResults };
@@ -2914,12 +2930,19 @@
             }
 
             if (name === "web_fetch" || name === "web_browse") {
+              if (effPrivate === "no_web") {
+                sendToolResult(false, "All web actions are disabled in private (no-web) mode.", [], [], "");
+                return;
+              }
               const isBrowse = name === "web_browse";
               const url = typeof parsedArgs.url === "string" ? parsedArgs.url : String(parsedArgs.url || "");
               const reqBody = {
                 url,
                 max_chars: Math.min(Math.max(500, Number(parsedArgs.max_chars) || outLimit), outLimit)
               };
+              if (effPrivate === "bookmarks") {
+                reqBody.private_mode = "bookmarks";
+              }
               if (!isBrowse && typeof parsedArgs.query === "string" && parsedArgs.query.trim()) {
                 reqBody.query = parsedArgs.query.trim();
               }
@@ -3730,6 +3753,9 @@
           }
           if (req && Array.isArray(req.webSearchServices)) {
             body.web_search_services = req.webSearchServices;
+          }
+          if (req && req.privateMode && req.privateMode !== "off") {
+            body.private_mode = req.privateMode;
           }
           if (req && typeof req.temperature === "number" && Number.isFinite(req.temperature)) {
             body.temperature = req.temperature;

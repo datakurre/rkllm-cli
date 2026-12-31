@@ -172,7 +172,9 @@ def _char_trigrams(text: str) -> Counter[str]:
     return counts
 
 
-def _cosine_counter(a: Counter[str], norm_a: float, b: Counter[str], norm_b: float) -> float:
+def _cosine_counter(
+    a: Counter[str], norm_a: float, b: Counter[str], norm_b: float
+) -> float:
     if norm_a <= 0.0 or norm_b <= 0.0:
         return 0.0
     if len(a) > len(b):
@@ -192,7 +194,9 @@ def _extract_host_info(url: str) -> tuple[str, set[str], list[str]]:
         for lbl in bare_host.split(".")
         if len(lbl) >= 2 and lbl not in _GENERIC_HOST_LABELS
     ]
-    path_tokens = _tokenize(f"{bare_host.replace('.', ' ')} {parsed.path} {parsed.query}")
+    path_tokens = _tokenize(
+        f"{bare_host.replace('.', ' ')} {parsed.path} {parsed.query}"
+    )
     return bare_host, set(labels), path_tokens
 
 
@@ -424,6 +428,25 @@ class BookmarkStore:
         with self._lock:
             return len(self._items)
 
+    def allowed_hosts(self) -> frozenset[str]:
+        """Return normalized bare hostnames (without leading 'www.') of all saved bookmarks."""
+        with self._lock:
+            return frozenset(
+                entry.bare_host for entry in self._items.values() if entry.bare_host
+            )
+
+    def is_url_allowed(self, url: str) -> bool:
+        """Return True iff *url* is a valid public HTTP(S) URL whose host matches a saved bookmark."""
+        try:
+            canonical = validate_public_url_syntax(url)
+        except WebFetchError:
+            return False
+        host = (urlparse(canonical).hostname or "").lower().rstrip(".")
+        bare = host[4:] if host.startswith("www.") else host
+        if not bare:
+            return False
+        return bare in self.allowed_hosts()
+
     def get(self, bookmark_id: str) -> Bookmark | None:
         with self._lock:
             entry = self._items.get(bookmark_id)
@@ -518,9 +541,7 @@ class BookmarkStore:
             if existing_entry is None:
                 return None
             existing = existing_entry.bookmark
-            next_url = (
-                normalize_bookmark_url(url) if url is not None else existing.url
-            )
+            next_url = normalize_bookmark_url(url) if url is not None else existing.url
             if next_url != existing.url:
                 conflict_id = self._by_url.get(next_url)
                 if conflict_id and conflict_id != bookmark_id:
@@ -540,7 +561,9 @@ class BookmarkStore:
                 else existing.description
             )
             next_tags = (
-                normalize_bookmark_tags(tags) if tags is not None else list(existing.tags)
+                normalize_bookmark_tags(tags)
+                if tags is not None
+                else list(existing.tags)
             )
             updated = Bookmark(
                 id=existing.id,
@@ -656,7 +679,9 @@ class BookmarkStore:
                     matched_q_tokens += 1
                     # Bonus when token appears across multiple fields
                     field_sum = 3.0 * t_m + 2.6 * g_m + 2.0 * u_m + 1.4 * d_m
-                    lexical_num += idfs[qt] * (best_weighted + 0.15 * (field_sum - best_weighted))
+                    lexical_num += idfs[qt] * (
+                        best_weighted + 0.15 * (field_sum - best_weighted)
+                    )
 
             lexical_score = (lexical_num / idf_denom) if q_tokens else 0.0
             if q_tokens and matched_q_tokens > 0:

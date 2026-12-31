@@ -1042,7 +1042,54 @@ viewComposerToolsSheet model =
                            , viewToggleRow thinkLabel t.thinkingTooltip model.settings.enableThinking (Icons.sparkles 16) ToggleThinking
                            ]
                         ++ (if caps.webFetch || caps.webSearch then
-                                [ viewToggleRow t.web t.webTooltip model.settings.enableWebFetch (Icons.globe 16) ToggleWebFetch ]
+                                let
+                                    pmode =
+                                        model.settings.privateMode
+
+                                    pmodeHint =
+                                        case pmode of
+                                            "bookmarks" ->
+                                                t.privateModeBookmarksHint
+
+                                            "no_web" ->
+                                                t.privateModeNoWebHint
+
+                                            _ ->
+                                                t.privateModeOffHint
+
+                                    modeBtn modeId modeLbl extraCls =
+                                        button
+                                            [ Attr.type_ "button"
+                                            , Attr.classList
+                                                [ ( "private-mode-seg-btn", True )
+                                                , ( "is-active", pmode == modeId )
+                                                , ( extraCls, not (String.isEmpty extraCls) )
+                                                ]
+                                            , Attr.attribute "aria-pressed"
+                                                (if pmode == modeId then
+                                                    "true"
+
+                                                 else
+                                                    "false"
+                                                )
+                                            , Events.onClick (SetPrivateMode modeId)
+                                            ]
+                                            [ text modeLbl ]
+                                in
+                                [ viewToggleRow t.web t.webTooltip model.settings.enableWebFetch (Icons.globe 16) ToggleWebFetch
+                                , div [ Attr.class "private-mode-picker" ]
+                                    [ div [ Attr.class "private-mode-header" ]
+                                        [ Icons.lock 16
+                                        , span [ Attr.class "private-mode-title" ] [ text t.privateModeTitle ]
+                                        ]
+                                    , div [ Attr.class "private-mode-seg", Attr.attribute "role" "group", Attr.attribute "aria-label" t.privateModeTitle ]
+                                        [ modeBtn "off" t.privateModeOffShort ""
+                                        , modeBtn "bookmarks" t.privateModeBookmarksShort "is-bookmarks"
+                                        , modeBtn "no_web" t.privateModeNoWebShort "is-noweb"
+                                        ]
+                                    , div [ Attr.class "private-mode-hint" ] [ text pmodeHint ]
+                                    ]
+                                ]
 
                             else
                                 []

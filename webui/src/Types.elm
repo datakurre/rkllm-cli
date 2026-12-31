@@ -145,6 +145,7 @@ type alias Settings =
     , promptLanguage : String
     , autoReadback : Bool
     , webSearchServices : List SearchServicePref
+    , privateMode : String
     }
 
 
@@ -632,6 +633,7 @@ defaultSettings =
     , promptLanguage = "auto"
     , autoReadback = False
     , webSearchServices = []
+    , privateMode = "off"
     }
 
 type alias ServerCaps =

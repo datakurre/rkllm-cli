@@ -131,6 +131,8 @@ type Msg
     | ToggleSettingHelp String
     | ToggleThinking
     | ToggleWebFetch
+    | TogglePrivateMode
+    | SetPrivateMode String
     | TogglePySandbox
     | ToggleAutoTrimContext
     | ToggleAllowAllTools

@@ -388,6 +388,7 @@ launchAssistantStream forceScroll placeholderId model =
                 , currentDateLabel = model.currentDateLabel
                 , forceSynthesis = forceSynthesis
                 , webSearchServices = enabledSearchServiceIds model
+                , bookmarks = model.bookmarks
                 }
     in
     if useAsyncJobs then

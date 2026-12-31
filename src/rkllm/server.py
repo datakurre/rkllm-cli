@@ -124,6 +124,7 @@ from rkllm.vision import RKNNImageEncoder
 from rkllm.vision import RKNNVisionModelSpec
 from rkllm.vision import RKNNVisionPool
 from rkllm.vision import VisionError
+from rkllm.web_fetch import check_allowed_host
 from rkllm.web_fetch import configure_warm_web_browser
 from rkllm.web_fetch import DEFAULT_MAX_CHARS
 from rkllm.web_fetch import DEFAULT_SEARCH_MAX_RESULTS
@@ -131,6 +132,7 @@ from rkllm.web_fetch import DEFAULT_WEB_SEARCH_BROWSER_ENGINES
 from rkllm.web_fetch import find_playwright_fetch_binary
 from rkllm.web_fetch import list_available_web_search_services
 from rkllm.web_fetch import merge_bookmark_search_results
+from rkllm.web_fetch import normalize_private_mode
 from rkllm.web_fetch import normalize_web_fetch_actions
 from rkllm.web_fetch import normalize_web_fetch_backend
 from rkllm.web_fetch import normalize_web_search_region
@@ -142,6 +144,7 @@ from rkllm.web_fetch import safe_web_fetch
 from rkllm.web_fetch import safe_web_search
 from rkllm.web_fetch import sanitize_untrusted_text
 from rkllm.web_fetch import shutdown_warm_web_browser
+from rkllm.web_fetch import validate_public_url_syntax
 from rkllm.web_fetch import WebFetchError
 from rkllm.web_fetch import WebSearchItem
 from rkllm.web_fetch import WebSearchResult
@@ -385,6 +388,7 @@ class ChatCompletionRequest(BaseModel):
     tool_max_chars: int = 12000
     prompt_language: str = ""
     web_search_services: list[str] | None = None
+    private_mode: bool | str = False
     attachments: list[dict[str, Any]] | None = None
     client_failover_grace_s: float = 5.0
 
@@ -450,6 +454,7 @@ class WebFetchRequest(BaseModel):
     mode: str | None = None
     actions: list[dict[str, Any]] | None = None
     query: str | None = None
+    private_mode: bool | str = False
 
 
 class WebSearchRequest(BaseModel):
@@ -462,6 +467,7 @@ class WebSearchRequest(BaseModel):
     topic: str | None = None
     region: str | None = None
     services: list[str] | None = None
+    private_mode: bool | str = False
 
 
 class ShortcutCreateRequest(BaseModel):
@@ -579,6 +585,7 @@ class PdfExtractRequest(BaseModel):
     end_page: int | None = Field(default=None, ge=1)
     max_chars: int = DEFAULT_MAX_CHARS
     backend: str = "auto"
+    private_mode: bool | str = False
 
 
 class RenderPdfRequest(BaseModel):
@@ -6304,6 +6311,18 @@ def create_app(
             "model": model,
         }
 
+    def _enforce_private_url_allowed(url: str) -> frozenset[str]:
+        allowed = engine.bookmark_store.allowed_hosts()
+        if not allowed:
+            raise WebFetchError(
+                "Private mode blocks web requests because no bookmarks are saved on this server.",
+                status_code=403,
+            )
+        canonical = validate_public_url_syntax(url)
+        host = urlparse(canonical).hostname or ""
+        check_allowed_host(host, allowed)
+        return allowed
+
     @app.post(
         "/v1/tools/fetch",
         dependencies=[Depends(verify_harness_auth)],
@@ -6312,6 +6331,16 @@ def create_app(
         if not engine.config.enable_web_fetch:
             return _openai_error(403, "web_fetch tool is disabled on this server.")
         try:
+            eff_private = normalize_private_mode(req.private_mode)
+            if eff_private == "no_web":
+                return _openai_error(
+                    403,
+                    "All web actions are disabled in private (no-web) mode.",
+                )
+            clean_url = _sanitize_llm_tool_url(req.url)
+            private_allowed: frozenset[str] | None = None
+            if eff_private == "bookmarks":
+                private_allowed = _enforce_private_url_allowed(clean_url)
             norm_actions = normalize_web_fetch_actions(req.actions)
             eff_mode = normalize_web_fetch_backend(
                 req.mode if req.mode is not None else engine.config.web_fetch_backend
@@ -6337,11 +6366,13 @@ def create_app(
                     fetch_kwargs["actions"] = norm_actions
                 if req_query and (has_var_kw or "query" in sig.parameters):
                     fetch_kwargs["query"] = req_query
+                if private_allowed is not None and (
+                    has_var_kw or "allowed_hosts" in sig.parameters
+                ):
+                    fetch_kwargs["allowed_hosts"] = private_allowed
             except (TypeError, ValueError):
                 pass
-            result = await asyncio.to_thread(
-                web_fetcher, _sanitize_llm_tool_url(req.url), **fetch_kwargs
-            )
+            result = await asyncio.to_thread(web_fetcher, clean_url, **fetch_kwargs)
         except WebFetchError as exc:
             return _openai_error(exc.status_code, exc.message)
         return result.to_dict()
@@ -6633,6 +6664,16 @@ def create_app(
         dependencies=[Depends(verify_harness_auth)],
     )
     async def tools_web_search(req: WebSearchRequest):
+        try:
+            eff_private = normalize_private_mode(req.private_mode)
+        except WebFetchError as exc:
+            return _openai_error(exc.status_code, exc.message)
+        if eff_private == "no_web":
+            return _openai_error(
+                403, "All web actions are disabled in private (no-web) mode."
+            )
+        if eff_private == "bookmarks":
+            return _openai_error(403, "web_search is disabled in private mode.")
         if engine.config.offline or not engine.config.enable_web_search:
             return _openai_error(403, "web_search tool is disabled on this server.")
         try:
@@ -6672,6 +6713,20 @@ def create_app(
                 "backend": req.backend,
                 "offline": engine.config.offline,
             }
+            private_allowed: frozenset[str] | None = None
+            try:
+                eff_private = normalize_private_mode(req.private_mode)
+                if eff_private == "no_web" and req.url and req.url.strip():
+                    return _openai_error(
+                        403,
+                        "Remote PDF URL fetching is disabled in private (no-web) mode.",
+                    )
+                if eff_private == "bookmarks" and req.url and req.url.strip():
+                    private_allowed = _enforce_private_url_allowed(
+                        _sanitize_llm_tool_url(req.url)
+                    )
+            except WebFetchError as exc:
+                return _openai_error(exc.status_code, exc.message)
             try:
                 sig = inspect.signature(pdf_extractor)
                 has_var_kw = any(
@@ -6684,6 +6739,10 @@ def create_app(
                     pdf_kwargs["sandbox_extractor"] = (
                         engine.chromium_sandbox.extract_pdf_bytes_fallback
                     )
+                if private_allowed is not None and (
+                    has_var_kw or "allowed_hosts" in sig.parameters
+                ):
+                    pdf_kwargs["allowed_hosts"] = private_allowed
             except (TypeError, ValueError):
                 pass
             async with pdf_extract_sem:
@@ -7201,7 +7260,28 @@ def create_app(
             )
         prior_signatures.add(sig_key)
 
+        try:
+            eff_private = normalize_private_mode(req.private_mode)
+        except WebFetchError:
+            eff_private = "no_web"
+
         if name == "web_search":
+            if eff_private == "no_web":
+                return (
+                    False,
+                    "All web actions are disabled in private (no-web) mode.",
+                    "",
+                    [],
+                    [],
+                )
+            if eff_private == "bookmarks":
+                return (
+                    False,
+                    "web_search is disabled in private mode.",
+                    "",
+                    [],
+                    [],
+                )
             query = str(args.get("query") or "")
             try:
                 max_results = min(max(1, int(args.get("max_results") or 5)), 10)
@@ -7246,6 +7326,17 @@ def create_app(
             except (TypeError, ValueError):
                 max_chars = out_limit
             try:
+                if eff_private == "no_web":
+                    return (
+                        False,
+                        "All web actions are disabled in private (no-web) mode.",
+                        "",
+                        [],
+                        [],
+                    )
+                private_allowed: frozenset[str] | None = None
+                if eff_private == "bookmarks":
+                    private_allowed = _enforce_private_url_allowed(url)
                 norm_actions = (
                     normalize_web_fetch_actions(args.get("actions"))
                     if is_browse
@@ -7276,6 +7367,10 @@ def create_app(
                         fetch_kwargs["actions"] = norm_actions
                     if arg_query and (has_var_kw or "query" in sig.parameters):
                         fetch_kwargs["query"] = arg_query
+                    if private_allowed is not None and (
+                        has_var_kw or "allowed_hosts" in sig.parameters
+                    ):
+                        fetch_kwargs["allowed_hosts"] = private_allowed
                 except (TypeError, ValueError):
                     pass
                 result = await asyncio.to_thread(web_fetcher, url, **fetch_kwargs)

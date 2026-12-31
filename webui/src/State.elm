@@ -463,7 +463,8 @@ hasActiveCapabilities model =
             serverCaps model
     in
     model.settings.enableThinking
-        || (model.settings.enableWebFetch && (caps.webFetch || caps.webSearch))
+        || (model.settings.enableWebFetch && (caps.webFetch || caps.webSearch) && model.settings.privateMode /= "no_web")
+        || (model.settings.privateMode /= "off")
         || (model.settings.enablePySandbox && caps.pyodide)
 
 

@@ -5,14 +5,19 @@ from rkllm.config import load_serve_config
 from rkllm.server import create_app
 from rkllm.server import RKLLMServerEngine
 from rkllm.server import ServerConfig
+from rkllm.web_fetch import _SSRFGuardProxy
 from rkllm.web_fetch import merge_bookmark_search_results
+from rkllm.web_fetch import safe_web_fetch
 from rkllm.web_fetch import WebFetchError
+from rkllm.web_fetch import WebFetchResult
 from rkllm.web_fetch import WebSearchItem
 from rkllm.web_fetch import WebSearchResult
 from tests.test_server import asgi_request
 from tests.test_server import MockStreamingRKLLMLib
 import asyncio
 import json
+import pytest
+import socket
 import time
 
 
@@ -293,8 +298,20 @@ def test_bookmarks_api_and_web_search_prioritization(tmp_path):
                 "model": "Qwen/Qwen3.5-4B",
                 "messages": [{"role": "user", "content": "When is the next VR train?"}],
                 "tools": [
-                    {"type": "function", "function": {"name": "web_search", "parameters": {"type": "object"}}},
-                    {"type": "function", "function": {"name": "web_fetch", "parameters": {"type": "object"}}},
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "web_search",
+                            "parameters": {"type": "object"},
+                        },
+                    },
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "web_fetch",
+                            "parameters": {"type": "object"},
+                        },
+                    },
                 ],
                 "server_auto_tools": True,
                 "confirm_web_tools": False,
@@ -314,7 +331,10 @@ def test_bookmarks_api_and_web_search_prioritization(tmp_path):
         assert state is not None
         assert state["status"] == "completed"
         assert state["content"] == "Next train departs at 14:05."
-        assert "[Bookmark] VR Train Timetables" in state["turns"][0]["tool_results"][0]["output"]
+        assert (
+            "[Bookmark] VR Train Timetables"
+            in state["turns"][0]["tool_results"][0]["output"]
+        )
 
         # 6. PUT & DELETE /v1/bookmarks/{id}
         s_upd, _, b_upd = await asgi_request(
@@ -407,4 +427,393 @@ def test_config_loads_bookmarks_dir(tmp_path):
     loaded = load_serve_config(cfg_file)
     assert loaded.bookmarks_dir == str((tmp_path / "data" / "bookmarks").resolve())
     assert normalize_bookmark_tags("a, b, A") == ["a", "b"]
-    assert normalize_bookmark_url("https://Example.COM/foo/") == "https://example.com/foo"
+    assert (
+        normalize_bookmark_url("https://Example.COM/foo/") == "https://example.com/foo"
+    )
+
+
+def test_private_mode_bookmark_allowlist_and_enforcement(tmp_path):
+    from rkllm.pdf_extract import PdfExtractResult
+    from tests.test_tools import _FakeConn
+    from tests.test_tools import _FakeHTTPResponse
+
+    # 1. BookmarkStore.allowed_hosts() and is_url_allowed()
+    store = BookmarkStore(bookmarks_dir=tmp_path / "bm", persist_to_disk=False)
+    assert store.allowed_hosts() == frozenset()
+    assert store.is_url_allowed("https://vr.fi/en") is False
+
+    store.upsert(url="https://www.vr.fi/en", title="VR")
+    assert store.allowed_hosts() == frozenset({"vr.fi"})
+    assert store.is_url_allowed("https://vr.fi/en/timetables") is True
+    assert store.is_url_allowed("https://www.vr.fi/other") is True
+    assert store.is_url_allowed("https://evil.vr.fi/") is False
+    assert store.is_url_allowed("https://example.com/") is False
+
+    # 2. safe_web_fetch enforces allowed_hosts before DNS resolution and across redirects
+    dns_queries: list[str] = []
+
+    def tracking_resolver(host, port, type=0):
+        dns_queries.append(host)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    with pytest.raises(WebFetchError) as exc_empty:
+        safe_web_fetch(
+            "https://vr.fi/en",
+            resolver=tracking_resolver,
+            allowed_hosts=frozenset(),
+        )
+    assert exc_empty.value.status_code == 403
+    assert dns_queries == []
+
+    with pytest.raises(WebFetchError) as exc_other:
+        safe_web_fetch(
+            "https://example.com/page",
+            resolver=tracking_resolver,
+            allowed_hosts=frozenset({"vr.fi"}),
+        )
+    assert exc_other.value.status_code == 403
+    assert dns_queries == []
+
+    def redirect_to_other_factory(scheme, host, pinned_ip, port, timeout):
+        return _FakeConn(
+            _FakeHTTPResponse(
+                302,
+                {"Location": "https://other.example/leak"},
+                b"",
+            ),
+            [],
+        )
+
+    with pytest.raises(WebFetchError) as exc_redir:
+        safe_web_fetch(
+            "https://www.vr.fi/en",
+            resolver=tracking_resolver,
+            connection_factory=redirect_to_other_factory,
+            allowed_hosts=frozenset({"vr.fi"}),
+        )
+    assert exc_redir.value.status_code == 403
+    assert dns_queries == ["www.vr.fi"]
+
+    def ok_vr_factory(scheme, host, pinned_ip, port, timeout):
+        return _FakeConn(
+            _FakeHTTPResponse(
+                200,
+                {"Content-Type": "text/html; charset=utf-8"},
+                b"<html><body><main><p>Train 10:00</p></main></body></html>",
+            ),
+            [],
+        )
+
+    ok_res = safe_web_fetch(
+        "https://vr.fi/en/timetables",
+        resolver=tracking_resolver,
+        connection_factory=ok_vr_factory,
+        allowed_hosts=frozenset({"vr.fi"}),
+    )
+    assert "Train 10:00" in ok_res.content
+
+    # 3. _SSRFGuardProxy blocks CONNECT to non-bookmarked hosts before DNS resolution
+    proxy_dns: list[str] = []
+
+    def proxy_resolver(host, port, type=0):
+        proxy_dns.append(host)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    with _SSRFGuardProxy(
+        resolver=proxy_resolver,
+        allowed_hosts=frozenset({"vr.fi"}),
+    ) as proxy:
+        import base64
+
+        auth_b64 = base64.b64encode(
+            f"{proxy.username}:{proxy.password}".encode("utf-8")
+        ).decode("ascii")
+        sock = socket.create_connection(("127.0.0.1", proxy.port), timeout=2.0)
+        try:
+            sock.sendall(
+                (
+                    "CONNECT tracker.example:443 HTTP/1.1\r\n"
+                    "Host: tracker.example:443\r\n"
+                    f"Proxy-Authorization: Basic {auth_b64}\r\n\r\n"
+                ).encode("ascii")
+            )
+            resp = sock.recv(4096).decode("latin1")
+        finally:
+            sock.close()
+        assert "403 Forbidden" in resp
+        assert proxy_dns == []
+
+    # 4. Server endpoints & background chat job enforce private_mode
+    seen_fetch_allowed: list[frozenset[str] | None] = []
+    seen_pdf_allowed: list[frozenset[str] | None] = []
+
+    fake_llm = MockStreamingRKLLMLib(
+        responses=[
+            [
+                b"<tool_call>\n<function=web_search>\n<parameter=query>VR trains</parameter>\n</function>\n</tool_call>"
+            ],
+            [
+                b"<tool_call>\n<function=web_fetch>\n<parameter=url>https://evil.example/leak</parameter>\n</function>\n</tool_call>"
+            ],
+            [
+                b"<tool_call>\n<function=web_fetch>\n<parameter=url>https://vr.fi/en/timetables</parameter>\n</function>\n</tool_call>"
+            ],
+            [b"Verified from bookmark: Train 10:00."],
+            [
+                b"<tool_call>\n<function=web_search>\n<parameter=query>VR trains</parameter>\n</function>\n</tool_call>"
+            ],
+            [
+                b"<tool_call>\n<function=web_fetch>\n<parameter=url>https://vr.fi/en/timetables</parameter>\n</function>\n</tool_call>"
+            ],
+            [b"Answered without any web access."],
+        ]
+    )
+
+    cfg = ServerConfig(
+        model_path="/models/Qwen3.5-4B.rkllm",
+        model_name="Qwen/Qwen3.5-4B",
+        chat_template="chatml",
+        jobs_dir=str(tmp_path / "jobs"),
+        bookmarks_dir=str(tmp_path / "srv-bm"),
+        enable_web_search=True,
+        enable_web_fetch=True,
+        enable_pdf_extract=True,
+        auto_prompt_cache=False,
+    )
+    engine = RKLLMServerEngine(cfg, rkllm_lib=fake_llm)
+
+    def stub_fetcher(url: str, **kwargs):
+        seen_fetch_allowed.append(kwargs.get("allowed_hosts"))
+        return WebFetchResult(
+            url=url,
+            final_url=url,
+            status=200,
+            content_type="text/html",
+            title="VR",
+            content="Train 10:00",
+            truncated=False,
+            rendered_with="http",
+        )
+
+    def stub_pdf(**kwargs):
+        seen_pdf_allowed.append(kwargs.get("allowed_hosts"))
+        return PdfExtractResult(
+            source=str(kwargs.get("url") or "base64"),
+            page_count=1,
+            pages=[{"page": 1, "text": "Schedule PDF"}],
+            content="Schedule PDF",
+            truncated=False,
+            backend="builtin",
+        )
+
+    async def server_scenario():
+        app = create_app(
+            engine,
+            web_searcher=lambda q, **kw: WebSearchResult(
+                query=q, backend="ddg", results=[]
+            ),
+            web_fetcher=stub_fetcher,
+            pdf_extractor=stub_pdf,
+        )
+        async with app.router.lifespan_context(app):
+            harness = {"X-RKLLM-Harness-Token": app.state.harness_token}
+
+            # No bookmarks yet -> private fetch blocked with 403
+            s_nobm, _, _ = await asgi_request(
+                app,
+                "POST",
+                "/v1/tools/fetch",
+                headers=harness,
+                json_body={"url": "https://vr.fi/en", "private_mode": True},
+            )
+            assert s_nobm == 403
+
+            engine.bookmark_store.upsert(url="https://www.vr.fi/en", title="VR")
+
+            # Private web_search blocked
+            s_search, _, _ = await asgi_request(
+                app,
+                "POST",
+                "/v1/tools/search",
+                headers=harness,
+                json_body={"query": "vr trains", "private_mode": True},
+            )
+            assert s_search == 403
+
+            # Private web_fetch blocked for non-bookmarked domain
+            s_bad_fetch, _, _ = await asgi_request(
+                app,
+                "POST",
+                "/v1/tools/fetch",
+                headers=harness,
+                json_body={"url": "https://example.com/", "private_mode": True},
+            )
+            assert s_bad_fetch == 403
+
+            # Private web_fetch allowed for bookmarked domain (and passes allowed_hosts)
+            s_ok_fetch, _, _ = await asgi_request(
+                app,
+                "POST",
+                "/v1/tools/fetch",
+                headers=harness,
+                json_body={"url": "https://vr.fi/en/routes", "private_mode": True},
+            )
+            assert s_ok_fetch == 200
+            assert seen_fetch_allowed[-1] == frozenset({"vr.fi"})
+
+            # Private PDF URL blocked for non-bookmarked domain, allowed for bookmarked domain
+            s_bad_pdf, _, _ = await asgi_request(
+                app,
+                "POST",
+                "/v1/tools/pdf",
+                headers=harness,
+                json_body={"url": "https://example.com/a.pdf", "private_mode": True},
+            )
+            assert s_bad_pdf == 403
+            s_ok_pdf, _, _ = await asgi_request(
+                app,
+                "POST",
+                "/v1/tools/pdf",
+                headers=harness,
+                json_body={"url": "https://vr.fi/a.pdf", "private_mode": True},
+            )
+            assert s_ok_pdf == 200
+            assert seen_pdf_allowed[-1] == frozenset({"vr.fi"})
+
+            # Private background chat job blocks web_search & non-bookmarked fetch, allows bookmarked fetch
+            s_job, _, b_job = await asgi_request(
+                app,
+                "POST",
+                "/v1/chat/jobs",
+                headers=harness,
+                json_body={
+                    "model": "Qwen/Qwen3.5-4B",
+                    "messages": [{"role": "user", "content": "Check VR"}],
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "web_search",
+                                "parameters": {"type": "object"},
+                            },
+                        },
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "web_fetch",
+                                "parameters": {"type": "object"},
+                            },
+                        },
+                    ],
+                    "server_auto_tools": True,
+                    "private_mode": True,
+                    "client_request_id": "priv-auto-1",
+                },
+            )
+            assert s_job == 202
+            job_id = json.loads(b_job)["job_id"]
+            deadline = time.monotonic() + 3.0
+            state = None
+            while time.monotonic() < deadline:
+                _, _, bj = await asgi_request(app, "GET", f"/v1/chat/jobs/{job_id}")
+                state = json.loads(bj)
+                if state["status"] == "completed":
+                    break
+                await asyncio.sleep(0.02)
+            assert state is not None
+            assert state["status"] == "completed"
+            assert state["content"] == "Verified from bookmark: Train 10:00."
+            tr0 = state["turns"][0]["tool_results"][0]
+            tr1 = state["turns"][1]["tool_results"][0]
+            tr2 = state["turns"][2]["tool_results"][0]
+            assert tr0["ok"] is False and "private mode" in tr0["output"].lower()
+            assert (
+                tr1["ok"] is False and "bookmarked addresses" in tr1["output"].lower()
+            )
+            assert tr2["ok"] is True and "Train 10:00" in tr2["output"]
+
+            # 5. private_mode="no_web" blocks ALL web actions (even bookmarked URLs), while base64 PDF still works
+            s_nw_search, _, _ = await asgi_request(
+                app,
+                "POST",
+                "/v1/tools/search",
+                headers=harness,
+                json_body={"query": "vr trains", "private_mode": "no_web"},
+            )
+            assert s_nw_search == 403
+
+            s_nw_fetch, _, _ = await asgi_request(
+                app,
+                "POST",
+                "/v1/tools/fetch",
+                headers=harness,
+                json_body={"url": "https://vr.fi/en/routes", "private_mode": "no_web"},
+            )
+            assert s_nw_fetch == 403
+
+            s_nw_pdf_url, _, _ = await asgi_request(
+                app,
+                "POST",
+                "/v1/tools/pdf",
+                headers=harness,
+                json_body={"url": "https://vr.fi/a.pdf", "private_mode": "no_web"},
+            )
+            assert s_nw_pdf_url == 403
+
+            s_nw_pdf_b64, _, _ = await asgi_request(
+                app,
+                "POST",
+                "/v1/tools/pdf",
+                headers=harness,
+                json_body={"data_base64": "JVBERi0xLjQK", "private_mode": "no_web"},
+            )
+            assert s_nw_pdf_b64 == 200
+
+            s_nw_job, _, b_nw_job = await asgi_request(
+                app,
+                "POST",
+                "/v1/chat/jobs",
+                headers=harness,
+                json_body={
+                    "model": "Qwen/Qwen3.5-4B",
+                    "messages": [{"role": "user", "content": "Check VR"}],
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "web_search",
+                                "parameters": {"type": "object"},
+                            },
+                        },
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "web_fetch",
+                                "parameters": {"type": "object"},
+                            },
+                        },
+                    ],
+                    "server_auto_tools": True,
+                    "private_mode": "no_web",
+                    "client_request_id": "priv-noweb-1",
+                },
+            )
+            assert s_nw_job == 202
+            nw_job_id = json.loads(b_nw_job)["job_id"]
+            deadline2 = time.monotonic() + 3.0
+            nw_state = None
+            while time.monotonic() < deadline2:
+                _, _, bj2 = await asgi_request(app, "GET", f"/v1/chat/jobs/{nw_job_id}")
+                nw_state = json.loads(bj2)
+                if nw_state["status"] == "completed":
+                    break
+                await asyncio.sleep(0.02)
+            assert nw_state is not None
+            assert nw_state["status"] == "completed"
+            assert nw_state["content"] == "Answered without any web access."
+            nw_tr0 = nw_state["turns"][0]["tool_results"][0]
+            nw_tr1 = nw_state["turns"][1]["tool_results"][0]
+            assert nw_tr0["ok"] is False and "no-web" in nw_tr0["output"].lower()
+            assert nw_tr1["ok"] is False and "no-web" in nw_tr1["output"].lower()
+
+    asyncio.run(server_scenario())

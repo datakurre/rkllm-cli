@@ -42,6 +42,15 @@ type alias Translations =
     , webTooltipBrowser : String
     , webTooltipSearch : String
     , webTooltipSearchBrowser : String
+    , privateModeShort : String
+    , privateModeTitle : String
+    , privateModeOffShort : String
+    , privateModeBookmarksShort : String
+    , privateModeNoWebShort : String
+    , privateModeOffHint : String
+    , privateModeBookmarksHint : String
+    , privateModeNoWebHint : String
+    , privateModeCycleHint : String
     , pythonLabel : String
     , pythonTooltip : String
     , docsChip : String

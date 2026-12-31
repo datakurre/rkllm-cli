@@ -136,6 +136,29 @@ viewSidebar model =
 
               else
                 text ""
+            , if caps.webFetch || caps.webSearch then
+                let
+                    ( pmodeLabel, pmodeTip ) =
+                        case model.settings.privateMode of
+                            "bookmarks" ->
+                                ( t.privateModeBookmarksShort, t.privateModeBookmarksHint )
+
+                            "no_web" ->
+                                ( t.privateModeNoWebShort, t.privateModeNoWebHint )
+
+                            _ ->
+                                ( t.privateModeShort, t.privateModeOffHint )
+                in
+                viewToggleChip
+                    { label = pmodeLabel
+                    , title = pmodeTip
+                    , active = model.settings.privateMode /= "off"
+                    , icon = Icons.lock 14
+                    , msg = TogglePrivateMode
+                    }
+
+              else
+                text ""
             , if caps.pyodide then
                 viewToggleChip
                     { label = t.pythonLabel

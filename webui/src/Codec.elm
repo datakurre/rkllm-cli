@@ -62,6 +62,38 @@ encodeSearchServicePref pref =
         ]
 
 
+normalizePrivateModeStr : String -> String
+normalizePrivateModeStr raw =
+    let
+        low =
+            String.toLower (String.trim raw)
+    in
+    if low == "bookmarks" || low == "bookmarks_only" || low == "true" || low == "1" then
+        "bookmarks"
+
+    else if low == "no_web" || low == "noweb" || low == "offline" || low == "strict" then
+        "no_web"
+
+    else
+        "off"
+
+
+privateModeDecoder : Decoder String
+privateModeDecoder =
+    Decode.oneOf
+        [ Decode.string |> Decode.map normalizePrivateModeStr
+        , Decode.bool
+            |> Decode.map
+                (\b ->
+                    if b then
+                        "bookmarks"
+
+                    else
+                        "off"
+                )
+        ]
+
+
 settingsDecoder : Decoder Settings
 settingsDecoder =
     Decode.succeed Settings
@@ -81,6 +113,7 @@ settingsDecoder =
         |> andMap (optionalField "promptLanguage" Decode.string defaultSettings.promptLanguage)
         |> andMap (optionalField "autoReadback" Decode.bool defaultSettings.autoReadback)
         |> andMap (optionalField "webSearchServices" (Decode.list searchServicePrefDecoder) defaultSettings.webSearchServices)
+        |> andMap (optionalField "privateMode" privateModeDecoder defaultSettings.privateMode)
 
 
 skippedFileDecoder : Decoder ( String, SkippedFileReason )
@@ -655,6 +688,7 @@ encodeSettings s =
         , ( "promptLanguage", Encode.string s.promptLanguage )
         , ( "autoReadback", Encode.bool s.autoReadback )
         , ( "webSearchServices", Encode.list encodeSearchServicePref s.webSearchServices )
+        , ( "privateMode", Encode.string s.privateMode )
         ]
 
 
@@ -826,6 +860,7 @@ encodeTranscriptExport fmt model =
                 , ( "enablePySandbox", Encode.bool s.enablePySandbox )
                 , ( "confirmWebFetch", Encode.bool s.confirmWebFetch )
                 , ( "webSearchServices", Encode.list encodeSearchServicePref s.webSearchServices )
+                , ( "privateMode", Encode.string s.privateMode )
                 ]
           )
         , ( "health", encodeHealthVal )
@@ -1044,6 +1079,7 @@ encodeStreamRequest :
     , currentDateLabel : String
     , forceSynthesis : Bool
     , webSearchServices : Maybe (List String)
+    , bookmarks : List ServerBookmark
     }
     -> Encode.Value
 encodeStreamRequest req =
@@ -1070,11 +1106,52 @@ encodeStreamRequest req =
                     "Always respond in the same language as the user's message, even if fetched web pages are in another language."
 
         webGroundingNote =
-            if req.settings.enableWebFetch && not req.forceSynthesis && not (List.isEmpty req.tools) then
+            if req.settings.privateMode == "off" && req.settings.enableWebFetch && not req.forceSynthesis && not (List.isEmpty req.tools) then
                 "When answering from web results, verify official sources with web_fetch rather than relying only on search snippets, cite source URLs, and preserve original local terms/codes (such as dish names or dietary labels like L, G, M) accurately."
 
             else
                 ""
+
+        privateModeNote =
+            if req.settings.privateMode == "no_web" then
+                "Private mode (no web) is active: all web_search, web_fetch, and web_browse tools are disabled. Answer using only local context and attached files."
+
+            else if req.settings.privateMode /= "bookmarks" then
+                ""
+
+            else if not req.settings.enableWebFetch then
+                "Private mode is active: web_search and external web requests are disabled."
+
+            else if List.isEmpty req.bookmarks then
+                "Private mode is active: web_search is disabled, and no bookmarked addresses are currently saved on this server, so external web requests are blocked."
+
+            else
+                let
+                    formatBm bm =
+                        let
+                            desc =
+                                String.trim bm.description
+                                    |> String.left 120
+                        in
+                        "- "
+                            ++ bm.title
+                            ++ ": "
+                            ++ bm.url
+                            ++ (if String.isEmpty desc then
+                                    ""
+
+                                else
+                                    " — " ++ desc
+                               )
+
+                    bmLines =
+                        req.bookmarks
+                            |> List.take 30
+                            |> List.map formatBm
+                            |> String.join "\n"
+                in
+                "Private mode is active: web_search is disabled. You may only fetch or browse these saved bookmarked addresses (and pages on their hosts); do not request any other URLs:\n"
+                    ++ bmLines
 
         synthesisNote =
             if req.forceSynthesis then
@@ -1089,7 +1166,7 @@ encodeStreamRequest req =
                 req.attachedFiles
 
         fullSystem =
-            [ sysBase, dateNote, langInstruction, webGroundingNote, synthesisNote ]
+            [ sysBase, dateNote, langInstruction, webGroundingNote, privateModeNote, synthesisNote ]
                 |> List.filter (not << String.isEmpty)
                 |> String.join "\n\n"
                 |> (\s -> s ++ filesNote)
@@ -1230,6 +1307,7 @@ encodeStreamRequest req =
         , ( "maxThinkingTokens", Encode.int maxThinkToks )
         , ( "enableThinking", Encode.bool req.settings.enableThinking )
         , ( "confirmWebTools", Encode.bool req.settings.confirmWebFetch )
+        , ( "privateMode", Encode.string req.settings.privateMode )
         , ( "maxOutputChars", Encode.int req.maxOutputChars )
         , ( "promptLanguage", Encode.string req.settings.promptLanguage )
         , ( "webSearchServices"

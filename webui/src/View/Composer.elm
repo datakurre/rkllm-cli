@@ -140,7 +140,13 @@ viewComposer model =
                         )
                         model.pendingPhotos
                 )
-        , div [ Attr.class "composer" ]
+        , div
+            [ Attr.classList
+                [ ( "composer", True )
+                , ( "is-private-bookmarks", model.settings.privateMode == "bookmarks" )
+                , ( "is-private-noweb", model.settings.privateMode == "no_web" )
+                ]
+            ]
             [ if hasStagedFiles || model.batchForm.uploading then
                 viewComposerStagedArea model
 
@@ -255,7 +261,53 @@ viewComposer model =
                         []
                     ]
                 , div [ Attr.class "composer-toolbar-right" ]
-                    [ select
+                    [ if caps.webFetch || caps.webSearch then
+                        let
+                            pmode =
+                                model.settings.privateMode
+
+                            pmodeActive =
+                                pmode /= "off"
+
+                            ( pmodeLabel, pmodeTip ) =
+                                case pmode of
+                                    "bookmarks" ->
+                                        ( t.privateModeBookmarksShort, t.privateModeBookmarksHint )
+
+                                    "no_web" ->
+                                        ( t.privateModeNoWebShort, t.privateModeNoWebHint )
+
+                                    _ ->
+                                        ( t.privateModeShort, t.privateModeOffHint )
+                        in
+                        button
+                            [ Attr.id "composer-private-toggle"
+                            , Attr.type_ "button"
+                            , Attr.classList
+                                [ ( "composer-private-btn", True )
+                                , ( "is-active", pmodeActive )
+                                , ( "is-bookmarks", pmode == "bookmarks" )
+                                , ( "is-noweb", pmode == "no_web" )
+                                ]
+                            , Attr.attribute "aria-pressed"
+                                (if pmodeActive then
+                                    "true"
+
+                                 else
+                                    "false"
+                                )
+                            , Attr.title (pmodeTip ++ " (" ++ t.privateModeCycleHint ++ ")")
+                            , Attr.attribute "aria-label" (t.privateModeTitle ++ ": " ++ pmodeLabel)
+                            , Attr.disabled (model.switchingModel /= Nothing || model.batchForm.uploading)
+                            , Events.onClick TogglePrivateMode
+                            ]
+                            [ Icons.lock 13
+                            , span [ Attr.class "composer-private-label" ] [ text pmodeLabel ]
+                            ]
+
+                      else
+                        text ""
+                    , select
                         [ Attr.id "composer-prompt-lang"
                         , Attr.classList
                             [ ( "composer-lang-select", True )
