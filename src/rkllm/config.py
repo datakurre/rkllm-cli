@@ -220,6 +220,8 @@ class ServeFileConfig:
     pyodide_cache: bool | None = None
     pyodide_cache_dir: str | None = None
     pyodide_max_cache_mb: int | None = None
+    server_pyodide: bool | None = None
+    chromium_idle_timeout_s: int | None = None
     auto_prompt_cache: bool | None = None
     prompt_cache_dir: str | None = None
     prompt_cache_max_mb: int | None = None
@@ -857,6 +859,16 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
         pyodide_max_cache_mb=(
             int(server_sec["pyodide_max_cache_mb"])
             if "pyodide_max_cache_mb" in server_sec
+            else None
+        ),
+        server_pyodide=(
+            bool(server_sec["server_pyodide"])
+            if "server_pyodide" in server_sec
+            else None
+        ),
+        chromium_idle_timeout_s=(
+            max(0, int(server_sec["chromium_idle_timeout_s"]))
+            if "chromium_idle_timeout_s" in server_sec
             else None
         ),
         auto_prompt_cache=(

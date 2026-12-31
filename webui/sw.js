@@ -1,4 +1,4 @@
-const CACHE_NAME = "rkllm-pwa-v28";
+const CACHE_NAME = "rkllm-pwa-v29";
 const CORE_STATIC_ASSETS = [
   "/",
   "/index.html",
@@ -15,8 +15,6 @@ const CORE_STATIC_ASSETS = [
   "/icon-maskable-512.png"
 ];
 const OPTIONAL_VENDOR_ASSETS = [
-  "/vendor/quickjs/quickjs.js",
-  "/vendor/quickjs/emscripten-module.wasm",
   "/vendor/docs/docs-parser.js"
 ];
 const ALLOWED_STATIC_PATHS = new Set([

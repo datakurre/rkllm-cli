@@ -746,10 +746,8 @@
         crypto.getRandomValues(buf);
         return Array.from(buf, (n) => n.toString(16).padStart(8, "0")).join("-");
       }
-      let cachedQuickJS = null;
       let cachedPyodideCore = null;
       let cachedDocsBundle = null;
-      let quickjsWorkerInitialized = false;
       let pyodideWorkerInitialized = false;
       let docsWorkerInitialized = false;
       const binaryAttachments = new Map();
@@ -777,7 +775,6 @@
         }
 
         if (msg.type === "sandbox-worker-reset") {
-          if (msg.kind === "js") quickjsWorkerInitialized = false;
           if (msg.kind === "python") pyodideWorkerInitialized = false;
           if (msg.kind === "docs") docsWorkerInitialized = false;
           return;
@@ -871,29 +868,6 @@
       }
       sandboxIframe.addEventListener("load", pingSandbox);
       pingSandbox();
-
-      async function loadQuickJSAssets() {
-        if (cachedQuickJS) return cachedQuickJS;
-        const t0 = performance.now();
-        const [bundleResp, wasmResp] = await Promise.all([
-          fetch("/vendor/quickjs/quickjs.js"),
-          fetch("/vendor/quickjs/emscripten-module.wasm")
-        ]);
-        if (!bundleResp.ok || !wasmResp.ok) {
-          throw new Error("QuickJS WASM assets unavailable on server");
-        }
-        const [bundleText, wasmBytes] = await Promise.all([
-          bundleResp.text(),
-          wasmResp.arrayBuffer()
-        ]);
-        log("quickjs assets loaded", {
-          bundleChars: bundleText.length,
-          wasmBytes: wasmBytes.byteLength,
-          ms: Math.round(performance.now() - t0)
-        });
-        cachedQuickJS = { bundleText, wasmBytes };
-        return cachedQuickJS;
-      }
 
       async function loadPyodideCoreAssets(apiKey) {
         if (cachedPyodideCore) return cachedPyodideCore;
@@ -1836,7 +1810,6 @@
           const caps = [];
           if (h.webFetch) caps.push(h.webFetchBrowser ? "web_fetch(browser)" : "web_fetch");
           if (h.webSearch) caps.push("web_search(" + (h.webSearchBackend || "ddg") + ")");
-          if (h.quickjs) caps.push("quickjs");
           if (h.pyodide) caps.push("pyodide");
           if (h.docs) caps.push("docs");
           if (h.vision) caps.push("vision");
@@ -1848,7 +1821,6 @@
           const webTools = (h && h.webFetchBrowser) ? "web_fetch, web_browse" : "web_fetch";
           enabledTools.push(webTools + " (" + approveLabel + ")");
         }
-        if (s.enableJsSandbox) enabledTools.push("run_js");
         if (s.enablePySandbox) enabledTools.push("run_python", "create_pdf");
         lines.push(
           "- **" + (L.settings || "Settings") + ":** thinking=" + Boolean(s.enableThinking) +
@@ -2875,30 +2847,6 @@
               return;
             }
 
-            if (name === "run_js") {
-              const code = coerceCode(parsedArgs.code);
-              const payload = {
-                type: "run-js",
-                code,
-                files: files || {},
-                timeoutMs: 10000,
-                memoryLimitBytes: 32 * 1024 * 1024,
-                maxOutputChars: sandboxMaxChars
-              };
-              const transfer = [];
-              if (!quickjsWorkerInitialized) {
-                const qjs = await loadQuickJSAssets();
-                const wasmCopy = qjs.wasmBytes.slice(0);
-                payload.bundleText = qjs.bundleText;
-                payload.wasmBytes = wasmCopy;
-                transfer.push(wasmCopy);
-                quickjsWorkerInitialized = true;
-              }
-              const res = await runInSandbox(payload, transfer);
-              sendToolResult(Boolean(res.ok), formatSandboxOutput(res, sandboxMaxChars), []);
-              return;
-            }
-
             async function runPyodideSandbox({ code, filesIn, includeBinaryFiles, packages, optionalPackages, timeoutMs }) {
               const binaryFilesPayload = {};
               const transfer = [];
@@ -3001,6 +2949,53 @@
                 formatSandboxOutput(res, sandboxMaxChars),
                 res.images || [],
                 res.files || []
+              );
+              return;
+            }
+
+            if (name === "render_pdf") {
+              const rawContent = parsedArgs.content !== undefined
+                ? parsedArgs.content
+                : (parsedArgs.html !== undefined ? parsedArgs.html : parsedArgs.markdown);
+              const content = typeof rawContent === "string" ? rawContent : "";
+              if (!content.trim()) {
+                sendToolResult(false, "render_pdf requires non-empty HTML or Markdown 'content'.", []);
+                return;
+              }
+              const title = typeof parsedArgs.title === "string" && parsedArgs.title.trim()
+                ? parsedArgs.title.trim()
+                : "Document";
+              let outName = typeof parsedArgs.filename === "string" && parsedArgs.filename.trim()
+                ? parsedArgs.filename.trim().replace(/[\\/]/g, "_")
+                : (title.replace(/[^\w.-]+/g, "_") + ".pdf");
+              if (!outName.toLowerCase().endsWith(".pdf")) outName += ".pdf";
+              const resp = await fetchWithHarnessAuth("/v1/tools/render-pdf", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ content, title })
+              }, apiKey);
+              if (!resp.ok) {
+                let errMsg = "HTTP " + resp.status;
+                try {
+                  const errJson = await resp.json();
+                  if (errJson && errJson.error && errJson.error.message) errMsg = errJson.error.message;
+                } catch (_) {}
+                sendToolResult(false, "render_pdf failed: " + errMsg, []);
+                return;
+              }
+              const buf = await resp.arrayBuffer();
+              const u8 = new Uint8Array(buf);
+              const b64 = uint8ToBase64(u8);
+              sendToolResult(
+                true,
+                "Rendered PDF: " + outName + " (" + u8.byteLength + " bytes, engine=chromium-sandbox)",
+                [],
+                [{
+                  name: outName,
+                  mime: "application/pdf",
+                  size: u8.byteLength,
+                  dataUrl: "data:application/pdf;base64," + b64
+                }]
               );
               return;
             }
@@ -3284,7 +3279,9 @@
               ok: r && r.ok !== undefined ? Boolean(r.ok) : true,
               output: String((r && r.output) || ""),
               renderedWith: String((r && r.rendered_with) || ""),
-              elapsedMs: Math.max(0, Math.round(Number(r && r.elapsed_ms) || 0))
+              elapsedMs: Math.max(0, Math.round(Number(r && r.elapsed_ms) || 0)),
+              images: Array.isArray(r && r.images) ? r.images.filter((x) => typeof x === "string") : [],
+              files: Array.isArray(r && r.files) ? r.files : []
             }))
           : [];
         return {
@@ -3521,6 +3518,15 @@
         }
       }
 
+      function uint8ToBase64(bytes) {
+        const chunkSize = 0x8000;
+        const parts = [];
+        for (let i = 0; i < bytes.length; i += chunkSize) {
+          parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize)));
+        }
+        return btoa(parts.join(""));
+      }
+
       if (app.ports.submitAsyncJob) {
         app.ports.submitAsyncJob.subscribe(async (payload) => {
           const { convId, messageId, clientRequestId, request: req } = payload;
@@ -3529,9 +3535,21 @@
             ...authHeaders(req && req.apiKey)
           };
           const reqTools = req && Array.isArray(req.tools) ? req.tools : [];
-          const hasServerWebTool = reqTools.some((t) => {
+          const hasServerAutoTool = reqTools.some((t) => {
             const fnName = (t && t.function && t.function.name) || (t && t.name) || "";
-            return fnName === "web_search" || fnName === "web_fetch" || fnName === "web_browse";
+            return (
+              fnName === "web_search" ||
+              fnName === "web_fetch" ||
+              fnName === "web_browse" ||
+              fnName === "render_pdf" ||
+              fnName === "run_python" ||
+              fnName === "read_document" ||
+              fnName === "search_document"
+            );
+          });
+          const needsAttachments = reqTools.some((t) => {
+            const fnName = (t && t.function && t.function.name) || (t && t.name) || "";
+            return fnName === "run_python" || fnName === "read_document" || fnName === "search_document";
           });
           const body = {
             model: (req && req.model) || "rkllm",
@@ -3539,13 +3557,44 @@
             enable_thinking: Boolean(req && req.enableThinking),
             chat_template_kwargs: { enable_thinking: Boolean(req && req.enableThinking) },
             client_request_id: clientRequestId,
-            server_auto_tools: hasServerWebTool,
+            server_auto_tools: hasServerAutoTool,
             confirm_web_tools: Boolean(req && req.confirmWebTools),
             max_tool_rounds: 5,
             tool_max_chars: (req && typeof req.maxOutputChars === "number" && req.maxOutputChars >= 500)
               ? Math.floor(req.maxOutputChars)
               : 12000
           };
+          if (needsAttachments) {
+            const attachments = [];
+            const maxAttachmentBytes = 20 * 1024 * 1024;
+            let totalAttBytes = 0;
+            const seenNames = new Set();
+            if (Array.isArray(req && req.attachedTextFiles)) {
+              for (const f of req.attachedTextFiles) {
+                if (!f || typeof f.name !== "string" || typeof f.content !== "string") continue;
+                const byteLen = new TextEncoder().encode(f.content).length;
+                if (attachments.length >= 16 || totalAttBytes + byteLen > maxAttachmentBytes) break;
+                attachments.push({ name: f.name, content: f.content });
+                totalAttBytes += byteLen;
+                seenNames.add(f.name);
+              }
+            }
+            if (Array.isArray(req && req.attachedFileNames)) {
+              for (const fname of req.attachedFileNames) {
+                if (typeof fname !== "string" || seenNames.has(fname)) continue;
+                const buf = binaryAttachments.get(fname);
+                if (!buf) continue;
+                const u8 = new Uint8Array(buf);
+                if (attachments.length >= 16 || totalAttBytes + u8.byteLength > maxAttachmentBytes) break;
+                attachments.push({ name: fname, data_base64: uint8ToBase64(u8) });
+                totalAttBytes += u8.byteLength;
+                seenNames.add(fname);
+              }
+            }
+            if (attachments.length > 0) {
+              body.attachments = attachments;
+            }
+          }
           if (req && typeof req.promptLanguage === "string" && req.promptLanguage && req.promptLanguage !== "auto") {
             body.prompt_language = req.promptLanguage;
           }
@@ -3572,7 +3621,7 @@
           });
           try {
             const drainRes = await withOutboxDrainLock(async () => {
-              const resp = hasServerWebTool
+              const resp = hasServerAutoTool
                 ? await fetchWithHarnessAuth("/v1/chat/jobs", {
                     method: "POST",
                     headers,

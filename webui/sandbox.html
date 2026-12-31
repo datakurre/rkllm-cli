@@ -97,180 +97,6 @@
     return safe;
   }
 
-  const QUICKJS_WORKER_SRC = `
-    "use strict";
-    let qjsModule = null;
-    const MAX_LOG_CHARS = ${MAX_OUTPUT_CHARS};
-
-    function safeStringify(val, space) {
-      if (typeof val === "string") return val;
-      if (typeof val === "bigint") return val.toString() + "n";
-      const seen = new WeakSet();
-      try {
-        return JSON.stringify(val, (_k, v) => {
-          if (typeof v === "bigint") return v.toString() + "n";
-          if (typeof v === "object" && v !== null) {
-            if (seen.has(v)) return "[Circular]";
-            seen.add(v);
-          }
-          return v;
-        }, space);
-      } catch (_) {
-        return String(val);
-      }
-    }
-
-    function appendBounded(buf, line) {
-      if (buf.truncated) return;
-      const piece = buf.text.length > 0 ? ("\\n" + line) : line;
-      if (buf.text.length + piece.length > MAX_LOG_CHARS) {
-        const avail = Math.max(0, MAX_LOG_CHARS - buf.text.length);
-        buf.text += piece.slice(0, avail) + "\\n...[truncated]";
-        buf.truncated = true;
-      } else {
-        buf.text += piece;
-      }
-    }
-
-    self.onmessage = async (event) => {
-      const msg = event.data;
-      if (!msg || msg.type !== "exec") return;
-      const { id, code, files, timeoutMs, memoryLimitBytes, bundleText, wasmBytes } = msg;
-      try {
-        if (!qjsModule) {
-          if (!bundleText || !wasmBytes) {
-            throw new Error("QuickJS WASM assets missing for worker initialization");
-          }
-          const bUrl = URL.createObjectURL(new Blob([bundleText], { type: "application/javascript" }));
-          importScripts(bUrl);
-          URL.revokeObjectURL(bUrl);
-          qjsModule = await self.QuickJSBundle.createQuickJSFromWasmBytes(wasmBytes);
-        }
-
-        const runtime = qjsModule.newRuntime();
-        runtime.setMemoryLimit(memoryLimitBytes || 32 * 1024 * 1024);
-        runtime.setMaxStackSize(512 * 1024);
-        const deadline = Date.now() + (timeoutMs || 10000);
-        runtime.setInterruptHandler(() => Date.now() > deadline);
-
-        const vm = runtime.newContext();
-        const stdoutBuf = { text: "", truncated: false };
-        const stderrBuf = { text: "", truncated: false };
-
-        try {
-          // Provide read-only console.log / console.error with bounded output
-          const consoleObj = vm.newObject();
-          const logFn = vm.newFunction("log", (...args) => {
-            if (stdoutBuf.truncated) return;
-            const line = args.map((a) => safeStringify(vm.dump(a))).join(" ");
-            appendBounded(stdoutBuf, line);
-          });
-          const errFn = vm.newFunction("error", (...args) => {
-            if (stderrBuf.truncated) return;
-            const line = args.map((a) => safeStringify(vm.dump(a))).join(" ");
-            appendBounded(stderrBuf, line);
-          });
-          vm.setProp(consoleObj, "log", logFn);
-          vm.setProp(consoleObj, "info", logFn);
-          vm.setProp(consoleObj, "warn", errFn);
-          vm.setProp(consoleObj, "error", errFn);
-          vm.setProp(vm.global, "console", consoleObj);
-          logFn.dispose();
-          errFn.dispose();
-          consoleObj.dispose();
-
-          // Inject read-only FILES map from attached browser files
-          const filesJson = JSON.stringify(files || {});
-          const initFiles = vm.evalCode(
-            "globalThis.FILES = Object.freeze(" + filesJson + ");"
-          );
-          if (initFiles.error) {
-            const initErr = safeStringify(vm.dump(initFiles.error));
-            initFiles.error.dispose();
-            self.postMessage({
-              id,
-              ok: false,
-              stdout: "",
-              stderr: "",
-              error: "Failed to mount attached FILES in sandbox: " + initErr,
-              images: []
-            });
-            return;
-          }
-          initFiles.value.dispose();
-
-          const codeStr = typeof code === "string" ? code : String(code ?? "");
-          let result = vm.evalCode(codeStr, "sandbox.js");
-          if (result.error) {
-            const firstErr = vm.dump(result.error);
-            result.error.dispose();
-            if (
-              firstErr &&
-              firstErr.name === "SyntaxError" &&
-              typeof firstErr.message === "string" &&
-              firstErr.message.includes("return")
-            ) {
-              result = vm.evalCode("(function(){" + codeStr + "\\n})()", "sandbox.js");
-            } else {
-              self.postMessage({
-                id,
-                ok: false,
-                stdout: stdoutBuf.text,
-                stderr: stderrBuf.text,
-                error: safeStringify(firstErr),
-                images: []
-              });
-              return;
-            }
-          }
-          if (result.error) {
-            const errVal = vm.dump(result.error);
-            result.error.dispose();
-            self.postMessage({
-              id,
-              ok: false,
-              stdout: stdoutBuf.text,
-              stderr: stderrBuf.text,
-              error: safeStringify(errVal),
-              images: []
-            });
-            return;
-          }
-
-          const dumped = vm.dump(result.value);
-          result.value.dispose();
-          let valueText = "";
-          if (dumped !== undefined) {
-            valueText = safeStringify(dumped, 2);
-            if (valueText.length > MAX_LOG_CHARS) {
-              valueText = valueText.slice(0, MAX_LOG_CHARS) + "\\n...[truncated]";
-            }
-          }
-          self.postMessage({
-            id,
-            ok: true,
-            stdout: stdoutBuf.text,
-            stderr: stderrBuf.text,
-            result: valueText,
-            images: []
-          });
-        } finally {
-          vm.dispose();
-          runtime.dispose();
-        }
-      } catch (err) {
-        self.postMessage({
-          id,
-          ok: false,
-          stdout: "",
-          stderr: "",
-          error: (err && err.message) ? err.message : String(err),
-          images: []
-        });
-      }
-    };
-  `;
-
   const PY_PDF_HELPER_LINES = /* RKLLM_PDF_HELPER_START */ [
     "import importlib.util as _ilu",
     "import pathlib as _pl",
@@ -1045,7 +871,6 @@
   const slog = (...args) => console.info("[rkllm-sandbox]", ...args);
   const swarn = (...args) => console.warn("[rkllm-sandbox]", ...args);
 
-  let quickjsWorker = null;
   let pyodideWorker = null;
   let docsWorker = null;
   const activeJobs = new Map();
@@ -1061,11 +886,7 @@
   }
 
   function resetWorker(kind, failMessage) {
-    if (kind === "js" && quickjsWorker) {
-      quickjsWorker.terminate();
-      quickjsWorker = null;
-      window.parent.postMessage({ type: "sandbox-worker-reset", kind: "js" }, "*");
-    } else if (kind === "python" && pyodideWorker) {
+    if (kind === "python" && pyodideWorker) {
       pyodideWorker.terminate();
       pyodideWorker = null;
       pendingPyAssetProxy.clear();
@@ -1137,34 +958,6 @@
       if (job.kind === "python") return job;
     }
     return null;
-  }
-
-  function ensureQuickJSWorker() {
-    if (quickjsWorker) return quickjsWorker;
-    quickjsWorker = makeWorker(QUICKJS_WORKER_SRC);
-    quickjsWorker.onmessage = (ev) => {
-      const data = ev.data;
-      if (!data || (typeof data.id !== "number" && typeof data.id !== "string")) return;
-      const job = activeJobs.get(data.id);
-      if (!job || job.kind !== "js") return;
-      clearTimeout(job.timer);
-      activeJobs.delete(data.id);
-      slog("run-js done", { id: data.id, ok: Boolean(data.ok), ms: Math.round(performance.now() - job.t0) });
-      window.parent.postMessage({
-        type: "sandbox-result",
-        id: data.id,
-        ok: Boolean(data.ok),
-        stdout: capText(data.stdout, job.maxOutputChars),
-        stderr: capText(data.stderr, job.maxOutputChars),
-        result: capText(data.result, job.maxOutputChars),
-        error: capText(data.error, job.maxOutputChars),
-        images: []
-      }, "*");
-    };
-    quickjsWorker.onerror = (err) => {
-      resetWorker("js", (err && err.message) || "QuickJS worker error");
-    };
-    return quickjsWorker;
   }
 
   function ensurePyodideWorker() {
@@ -1264,32 +1057,6 @@
         ok: msg.ok,
         bytes: msg.bytes,
         error: msg.error
-      }, transfer);
-      return;
-    }
-
-    if (msg.type === "run-js") {
-      const worker = ensureQuickJSWorker();
-      const timeoutMs = msg.timeoutMs || 10000;
-      const t0 = performance.now();
-      const codeStr = typeof msg.code === "string" ? msg.code : String(msg.code ?? "");
-      slog("run-js start", { id: msg.id, codeChars: codeStr.length, timeoutMs });
-      const timer = setTimeout(() => {
-        if (!activeJobs.has(msg.id)) return;
-        swarn("run-js timeout, terminating worker", { id: msg.id, timeoutMs });
-        resetWorker("js", "Execution timed out after " + timeoutMs + "ms (worker terminated).");
-      }, timeoutMs + 500);
-      activeJobs.set(msg.id, { kind: "js", timer, t0, maxOutputChars: msg.maxOutputChars });
-      const transfer = (msg.wasmBytes instanceof ArrayBuffer) ? [msg.wasmBytes] : [];
-      worker.postMessage({
-        type: "exec",
-        id: msg.id,
-        code: codeStr,
-        files: msg.files || {},
-        timeoutMs,
-        memoryLimitBytes: msg.memoryLimitBytes || 32 * 1024 * 1024,
-        bundleText: msg.bundleText,
-        wasmBytes: msg.wasmBytes
       }, transfer);
       return;
     }

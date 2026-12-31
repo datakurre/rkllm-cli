@@ -5,6 +5,7 @@
 
 import { createRequire } from "node:module";
 import path from "node:path";
+import readline from "node:readline";
 
 const require = createRequire(import.meta.url);
 
@@ -77,12 +78,17 @@ async function launchChromium(chromium, opts) {
     handleSIGINT: false,
     handleSIGTERM: false,
     handleSIGHUP: false,
-    proxy: {
-      server: opts.proxy_server,
-      username: opts.proxy_username,
-      password: opts.proxy_password,
-      bypass: "<-loopback>",
-    },
+    proxy: opts.proxy_server
+      ? {
+          server: opts.proxy_server,
+          username: opts.proxy_username,
+          password: opts.proxy_password,
+          bypass: "<-loopback>",
+        }
+      : {
+          server: "http://127.0.0.1:9",
+          bypass: "<-loopback>",
+        },
     args: forceNoSandbox ? [...baseArgs, "--no-sandbox"] : baseArgs,
     timeout: opts.launchTimeoutMs,
   };
@@ -407,34 +413,25 @@ async function runDeclarativeActions(page, actions, deadline, allowedSiteHost) {
   }
 }
 
-async function run() {
-  let browser = null;
+async function performFetch(req, sharedBrowser = null) {
+  let ownBrowser = null;
+  let context = null;
   try {
-    const req = await readStdinJson();
     const url = String(req.url || "").trim();
     if (!url) {
-      emit({ ok: false, status_code: 400, error: "Missing url." }, 1);
-      return;
+      return { ok: false, status_code: 400, error: "Missing url." };
     }
     if (!req.proxy_server) {
-      emit(
-        { ok: false, status_code: 500, error: "Missing mandatory proxy_server." },
-        1
-      );
-      return;
+      return { ok: false, status_code: 500, error: "Missing mandatory proxy_server." };
     }
 
     const parsedInit = new URL(url);
     if (parsedInit.protocol !== "http:" && parsedInit.protocol !== "https:") {
-      emit(
-        {
-          ok: false,
-          status_code: 400,
-          error: `Blocked URL scheme '${parsedInit.protocol}'.`,
-        },
-        1
-      );
-      return;
+      return {
+        ok: false,
+        status_code: 400,
+        error: `Blocked URL scheme '${parsedInit.protocol}'.`,
+      };
     }
 
     const totalTimeoutMs = Math.max(
@@ -474,20 +471,34 @@ async function run() {
     const remainingMs = () => Math.max(250, deadline - Date.now());
 
     const { chromium } = loadPlaywrightCore();
-    browser = await launchChromium(chromium, {
-      proxy_server: String(req.proxy_server),
-      proxy_username: req.proxy_username ? String(req.proxy_username) : undefined,
-      proxy_password: req.proxy_password ? String(req.proxy_password) : undefined,
-      launchTimeoutMs: Math.min(10000, remainingMs()),
-    });
+    let activeBrowser = sharedBrowser;
+    if (!activeBrowser) {
+      ownBrowser = await launchChromium(chromium, {
+        proxy_server: String(req.proxy_server),
+        proxy_username: req.proxy_username ? String(req.proxy_username) : undefined,
+        proxy_password: req.proxy_password ? String(req.proxy_password) : undefined,
+        launchTimeoutMs: Math.min(10000, remainingMs()),
+      });
+      activeBrowser = ownBrowser;
+    }
 
-    const context = await browser.newContext({
+    context = await activeBrowser.newContext({
       serviceWorkers: "block",
       javaScriptEnabled: true,
       bypassCSP: false,
       ignoreHTTPSErrors: false,
       acceptDownloads: false,
       viewport: { width: 1280, height: 800 },
+      ...(sharedBrowser
+        ? {
+            proxy: {
+              server: String(req.proxy_server),
+              username: req.proxy_username ? String(req.proxy_username) : undefined,
+              password: req.proxy_password ? String(req.proxy_password) : undefined,
+              bypass: "<-loopback>",
+            },
+          }
+        : {}),
       ...(userAgent ? { userAgent } : {}),
     });
 
@@ -652,15 +663,11 @@ async function run() {
     });
 
     if (!response) {
-      emit(
-        {
-          ok: false,
-          status_code: 502,
-          error: "Browser navigation returned no HTTP response.",
-        },
-        1
-      );
-      return;
+      return {
+        ok: false,
+        status_code: 502,
+        error: "Browser navigation returned no HTTP response.",
+      };
     }
 
     const status = response.status();
@@ -669,16 +676,12 @@ async function run() {
     const mime = contentType.split(";")[0].trim().toLowerCase();
 
     if (status >= 400) {
-      emit(
-        {
-          ok: false,
-          status_code: 502,
-          upstream_status: status,
-          error: `Upstream returned HTTP ${status} for ${page.url() || url}.`,
-        },
-        1
-      );
-      return;
+      return {
+        ok: false,
+        status_code: 502,
+        upstream_status: status,
+        error: `Upstream returned HTTP ${status} for ${page.url() || url}.`,
+      };
     }
 
     // Wait briefly for SPA hydration / XHR bursts without stalling on long-polls.
@@ -729,7 +732,7 @@ async function run() {
       if (Buffer.byteLength(bodyText, "utf8") > maxHtmlBytes) {
         bodyText = bodyText.slice(0, maxHtmlBytes);
       }
-      emit({
+      return {
         ok: true,
         final_url: finalUrl,
         status,
@@ -738,8 +741,7 @@ async function run() {
         html: "",
         inner_text: bodyText,
         interactive_elements: [],
-      });
-      return;
+      };
     }
 
     const extracted = await page.evaluate(
@@ -1147,7 +1149,7 @@ async function run() {
           (extracted.postBodySample || "") !== preActionBodySample
         : undefined;
 
-    emit({
+    return {
       ok: true,
       final_url: finalUrl,
       status,
@@ -1160,24 +1162,99 @@ async function run() {
       ...(actionsChangedPage !== undefined
         ? { actions_changed_page: actionsChangedPage }
         : {}),
-    });
+    };
   } catch (err) {
     const msg = err && err.message ? String(err.message) : String(err);
     const isTimeout =
       err?.name === "TimeoutError" || /timeout/i.test(msg);
-    emit(
-      {
-        ok: false,
-        status_code: isTimeout ? 504 : 502,
-        error: msg,
-      },
-      1
-    );
+    return {
+      ok: false,
+      status_code: isTimeout ? 504 : 502,
+      error: msg,
+    };
   } finally {
-    if (browser) {
-      await browser.close().catch(() => {});
+    if (context) {
+      await context.close().catch(() => {});
+    }
+    if (ownBrowser) {
+      await ownBrowser.close().catch(() => {});
     }
   }
 }
 
-run();
+async function runDaemon() {
+  const { chromium } = loadPlaywrightCore();
+  const browser = await launchChromium(chromium, { launchTimeoutMs: 15000 });
+  const idleMs = Math.max(0, Number(process.env.RKLLM_WEB_IDLE_MS ?? 300000) || 0);
+  let idleTimer = null;
+  let closing = false;
+
+  async function shutdownAndExit(code = 0) {
+    if (closing) return;
+    closing = true;
+    if (idleTimer) clearTimeout(idleTimer);
+    await browser.close().catch(() => {});
+    process.exit(code);
+  }
+
+  function resetIdleTimer() {
+    if (idleTimer) clearTimeout(idleTimer);
+    if (idleMs > 0) {
+      idleTimer = setTimeout(() => {
+        shutdownAndExit(0);
+      }, idleMs);
+      idleTimer.unref();
+    }
+  }
+
+  resetIdleTimer();
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  for await (const line of rl) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    resetIdleTimer();
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch {
+      process.stdout.write(`${JSON.stringify({ id: null, ok: false, status_code: 400, error: "Invalid JSON request" })}\n`);
+      continue;
+    }
+    const reqId = msg.id ?? null;
+    if (msg.op === "ping") {
+      process.stdout.write(`${JSON.stringify({ id: reqId, ok: true, pong: true })}\n`);
+      resetIdleTimer();
+      continue;
+    }
+    if (msg.op === "shutdown") {
+      process.stdout.write(`${JSON.stringify({ id: reqId, ok: true })}\n`);
+      await shutdownAndExit(0);
+      return;
+    }
+    const res = await performFetch(msg, browser);
+    process.stdout.write(`${JSON.stringify({ id: reqId, ...res })}\n`);
+    resetIdleTimer();
+  }
+  await shutdownAndExit(0);
+}
+
+async function runOneShot() {
+  try {
+    const req = await readStdinJson();
+    const res = await performFetch(req, null);
+    emit(res, res.ok ? 0 : 1);
+  } catch (err) {
+    const msg = err && err.message ? String(err.message) : String(err);
+    emit({ ok: false, status_code: 502, error: msg }, 1);
+  }
+}
+
+if (process.argv.includes("--daemon")) {
+  runDaemon().catch((err) => {
+    const msg = err && err.message ? String(err.message) : String(err);
+    process.stderr.write(`[rkllm-playwright-fetch] daemon fatal: ${msg}\n`);
+    process.exit(1);
+  });
+} else {
+  runOneShot();
+}

@@ -84,7 +84,7 @@ def test_async_job_completes_while_client_offline_with_thinking_and_tools(tmp_pa
             [
                 b"step 1</think>",
                 b"Checking now.",
-                b"<tool_call><function=run_js><parameter=code>1+1</parameter></function></tool_call>",
+                b"<tool_call><function=run_python><parameter=code>print(1+1)</parameter></function></tool_call>",
             ]
         ],
         chunk_delay=0.01,
@@ -103,7 +103,7 @@ def test_async_job_completes_while_client_offline_with_thinking_and_tools(tmp_pa
                     {
                         "type": "function",
                         "function": {
-                            "name": "run_js",
+                            "name": "run_python",
                             "parameters": {"type": "object"},
                         },
                     }
@@ -135,7 +135,7 @@ def test_async_job_completes_while_client_offline_with_thinking_and_tools(tmp_pa
         assert done["reasoning_content"] == "step 1"
         assert done["content"] == "Checking now."
         assert len(done["tool_calls"]) == 1
-        assert done["tool_calls"][0]["function"]["name"] == "run_js"
+        assert done["tool_calls"][0]["function"]["name"] == "run_python"
         assert done["finish_reason"] == "tool_calls"
         assert done["usage"]["completion_tokens"] > 0
         assert len(lib.runs) == 1  # idempotent duplicate did not re-run

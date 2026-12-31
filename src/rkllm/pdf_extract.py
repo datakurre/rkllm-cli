@@ -894,16 +894,37 @@ def extract_pdf_from_bytes(
     end_page: int | None = None,
     max_chars: int = DEFAULT_MAX_CHARS,
     backend: str = "auto",
+    sandbox_extractor=None,
 ) -> PdfExtractResult:
     """Extract text from raw PDF bytes with bounded output."""
     _validate_pdf_bytes(raw)
-    eff_backend = resolve_pdf_backend(backend)
+    req_backend = (backend or "auto").strip().lower()
+    eff_backend = resolve_pdf_backend(req_backend)
     clamped_chars = max(500, min(100_000, int(max_chars)))
 
     if eff_backend == "pdftotext":
         total_pages, pages = _extract_pages_pdftotext(
             raw, start_page=start_page, end_page=end_page
         )
+    elif req_backend == "auto" and eff_backend == "builtin" and sandbox_extractor is not None:
+        try:
+            sb_res = sandbox_extractor(
+                raw, start_page=start_page, end_page=end_page, max_chars=clamped_chars
+            )
+            if isinstance(sb_res, PdfExtractResult):
+                return sb_res
+            if isinstance(sb_res, dict) and sb_res.get("pages"):
+                pages = list(sb_res["pages"])
+                total_pages = int(sb_res.get("page_count") or len(pages))
+                eff_backend = str(sb_res.get("backend") or "unpdf")
+            else:
+                total_pages, pages = _extract_pages_builtin(
+                    raw, start_page=start_page, end_page=end_page, max_chars=clamped_chars
+                )
+        except Exception:
+            total_pages, pages = _extract_pages_builtin(
+                raw, start_page=start_page, end_page=end_page, max_chars=clamped_chars
+            )
     else:
         total_pages, pages = _extract_pages_builtin(
             raw, start_page=start_page, end_page=end_page, max_chars=clamped_chars
@@ -945,6 +966,7 @@ def safe_pdf_extract(
     offline: bool = False,
     resolver=socket.getaddrinfo,
     connection_factory=None,
+    sandbox_extractor=None,
 ) -> PdfExtractResult:
     """Extract text from a base64 PDF payload or an SSRF-checked public PDF URL."""
     has_b64 = bool(data_base64 and data_base64.strip())
@@ -964,6 +986,7 @@ def safe_pdf_extract(
             end_page=end_page,
             max_chars=max_chars,
             backend=backend,
+            sandbox_extractor=sandbox_extractor,
         )
 
     assert url is not None
@@ -993,4 +1016,5 @@ def safe_pdf_extract(
         end_page=end_page,
         max_chars=max_chars,
         backend=backend,
+        sandbox_extractor=sandbox_extractor,
     )

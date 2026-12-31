@@ -285,7 +285,6 @@ type alias Settings =
     , apiKey : String
     , rememberApiKey : Bool
     , enableWebFetch : Bool
-    , enableJsSandbox : Bool
     , enablePySandbox : Bool
     , confirmWebFetch : Bool
     , autoTrimContext : Bool
@@ -613,9 +612,9 @@ type alias HealthInfo =
     , webSearchBackend : String
     , bookmarks : Bool
     , bookmarksCount : Int
-    , quickjs : Bool
     , pyodide : Bool
     , pyodideCacheMode : String
+    , serverPyodide : Bool
     , docs : Bool
     , vision : Bool
     , audio : Bool
@@ -764,7 +763,6 @@ defaultSettings =
     , apiKey = ""
     , rememberApiKey = False
     , enableWebFetch = True
-    , enableJsSandbox = False
     , enablePySandbox = True
     , confirmWebFetch = True
     , autoTrimContext = True
@@ -1130,7 +1128,6 @@ type Msg
     | ToggleSettingHelp String
     | ToggleThinking
     | ToggleWebFetch
-    | ToggleJsSandbox
     | TogglePySandbox
     | ToggleConfirmWebFetch
     | ToggleAutoTrimContext
@@ -4041,9 +4038,6 @@ update msg model =
         ToggleWebFetch ->
             updateSettings (\s -> { s | enableWebFetch = not s.enableWebFetch }) model
 
-        ToggleJsSandbox ->
-            updateSettings (\s -> { s | enableJsSandbox = not s.enableJsSandbox }) model
-
         TogglePySandbox ->
             updateSettings (\s -> { s | enablePySandbox = not s.enablePySandbox }) model
 
@@ -4101,9 +4095,6 @@ update msg model =
 
         ToggleAllowAllTools ->
             let
-                caps =
-                    serverCaps model
-
                 enableAll =
                     not (isAllowAllTools model)
 
@@ -4113,7 +4104,6 @@ update msg model =
                             if enableAll then
                                 { s
                                     | enableWebFetch = True
-                                    , enableJsSandbox = s.enableJsSandbox || not caps.pyodide
                                     , enablePySandbox = True
                                     , confirmWebFetch = False
                                 }
@@ -4121,7 +4111,6 @@ update msg model =
                             else
                                 { s
                                     | enableWebFetch = False
-                                    , enableJsSandbox = False
                                     , enablePySandbox = False
                                     , confirmWebFetch = True
                                 }
@@ -5534,7 +5523,7 @@ estimatePromptOverhead model =
 
         filesNote =
             attachedFilesSummary
-                (model.settings.enableJsSandbox || model.settings.enablePySandbox)
+                model.settings.enablePySandbox
                 model.attachedFiles
 
         fullSys =
@@ -5932,8 +5921,14 @@ applyServerToolTurn convId seq turn model =
                             , toolOk = res.ok
                             , toolRenderedWith = res.renderedWith
                             , toolElapsedMs = res.elapsedMs
-                            , images = []
-                            , generatedFiles = []
+                            , images = List.filter isSafePngDataUrl res.images
+                            , generatedFiles =
+                                List.filter
+                                    (\f ->
+                                        isSafeDataFileUrl f.dataUrl
+                                            && not (String.isEmpty (sanitizeDownloadFilename f.name))
+                                    )
+                                    res.generatedFiles
                             , photoRefs = []
                             , batchId = Nothing
                             , cancelled = False
@@ -6757,9 +6752,6 @@ processNextToolCall model =
                         else if nextCall.name == "search_document" then
                             t.searchingAttachedDoc
 
-                        else if nextCall.name == "run_js" then
-                            t.runningJsSandbox
-
                         else
                             t.runningGenericTool nextCall.name
 
@@ -6865,16 +6857,16 @@ buildEnabledToolNames model =
                     { fetch = h.webFetch && not h.offline
                     , browser = h.webFetchBrowser && not h.offline
                     , search = h.webSearch && not h.offline
-                    , qjs = h.quickjs
                     , py = h.pyodide
+                    , serverPy = h.serverPyodide
                     }
 
                 _ ->
                     { fetch = True
                     , browser = False
                     , search = True
-                    , qjs = True
                     , py = True
+                    , serverPy = False
                     }
     in
     (if model.settings.enableWebFetch && srv.search then
@@ -6895,14 +6887,14 @@ buildEnabledToolNames model =
             else
                 []
            )
-        ++ (if model.settings.enableJsSandbox && srv.qjs then
-                [ "run_js" ]
+        ++ (if model.settings.enablePySandbox && srv.py then
+                [ "run_python", "create_pdf" ]
 
             else
                 []
            )
-        ++ (if model.settings.enablePySandbox && srv.py then
-                [ "run_python", "create_pdf" ]
+        ++ (if model.settings.enablePySandbox && srv.serverPy then
+                [ "render_pdf" ]
 
             else
                 []
@@ -7268,16 +7260,16 @@ buildEnabledTools model =
                     { fetch = h.webFetch && not h.offline
                     , browser = h.webFetchBrowser && not h.offline
                     , search = h.webSearch && not h.offline
-                    , qjs = h.quickjs
                     , py = h.pyodide
+                    , serverPy = h.serverPyodide
                     }
 
                 _ ->
                     { fetch = True
                     , browser = False
                     , search = True
-                    , qjs = True
                     , py = True
+                    , serverPy = False
                     }
 
         webSearchTool =
@@ -7421,38 +7413,6 @@ buildEnabledTools model =
             else
                 []
 
-        jsTool =
-            if model.settings.enableJsSandbox && srv.qjs then
-                [ Encode.object
-                    [ ( "type", Encode.string "function" )
-                    , ( "function"
-                      , Encode.object
-                            [ ( "name", Encode.string "run_js" )
-                            , ( "description", Encode.string "Run JavaScript inside an isolated QuickJS WebAssembly sandbox (no network/DOM). Use console.log() or return a value. Any user-attached files are available read-only in global FILES[filename]." )
-                            , ( "parameters"
-                              , Encode.object
-                                    [ ( "type", Encode.string "object" )
-                                    , ( "properties"
-                                      , Encode.object
-                                            [ ( "code"
-                                              , Encode.object
-                                                    [ ( "type", Encode.string "string" )
-                                                    , ( "description", Encode.string "JavaScript code to execute." )
-                                                    ]
-                                              )
-                                            ]
-                                      )
-                                    , ( "required", Encode.list Encode.string [ "code" ] )
-                                    ]
-                              )
-                            ]
-                      )
-                    ]
-                ]
-
-            else
-                []
-
         isCacheOnly =
             case model.health of
                 HealthOk h ->
@@ -7555,6 +7515,51 @@ buildEnabledTools model =
 
             else
                 []
+
+        renderPdfTools =
+            if model.settings.enablePySandbox && srv.serverPy then
+                [ Encode.object
+                    [ ( "type", Encode.string "function" )
+                    , ( "function"
+                      , Encode.object
+                            [ ( "name", Encode.string "render_pdf" )
+                            , ( "description", Encode.string "Render self-contained HTML or Markdown content into a downloadable high-fidelity PDF via headless Chromium on the server. Ideal for formatted reports, tables, CSS-styled layouts, and printable documents." )
+                            , ( "parameters"
+                              , Encode.object
+                                    [ ( "type", Encode.string "object" )
+                                    , ( "properties"
+                                      , Encode.object
+                                            [ ( "content"
+                                              , Encode.object
+                                                    [ ( "type", Encode.string "string" )
+                                                    , ( "description", Encode.string "HTML or Markdown content to render into a PDF." )
+                                                    ]
+                                              )
+                                            , ( "title"
+                                              , Encode.object
+                                                    [ ( "type", Encode.string "string" )
+                                                    , ( "description", Encode.string "Optional PDF document title." )
+                                                    ]
+                                              )
+                                            , ( "filename"
+                                              , Encode.object
+                                                    [ ( "type", Encode.string "string" )
+                                                    , ( "description", Encode.string "Optional output filename ending in .pdf (default 'document.pdf')." )
+                                                    ]
+                                              )
+                                            ]
+                                      )
+                                    , ( "required", Encode.list Encode.string [ "content" ] )
+                                    ]
+                              )
+                            ]
+                      )
+                    ]
+                ]
+
+            else
+                []
+
         docTools =
             if not (List.isEmpty model.attachedFiles) then
                 [ Encode.object
@@ -7636,7 +7641,7 @@ buildEnabledTools model =
             else
                 []
     in
-    docTools ++ webSearchTool ++ webFetchTool ++ webBrowseTool ++ jsTool ++ pyTool
+    docTools ++ webSearchTool ++ webFetchTool ++ webBrowseTool ++ pyTool ++ renderPdfTools
 
 
 
@@ -7905,9 +7910,9 @@ type alias ServerCaps =
     , webFetchBrowser : Bool
     , webSearch : Bool
     , webSearchBackend : String
-    , quickjs : Bool
     , pyodide : Bool
     , pyodideCacheMode : String
+    , serverPyodide : Bool
     , docs : Bool
     , vision : Bool
     , anyVision : Bool
@@ -7926,9 +7931,9 @@ serverCaps model =
             , webFetchBrowser = h.webFetchBrowser
             , webSearch = h.webSearch
             , webSearchBackend = h.webSearchBackend
-            , quickjs = h.quickjs
             , pyodide = h.pyodide
             , pyodideCacheMode = h.pyodideCacheMode
+            , serverPyodide = h.serverPyodide
             , docs = h.docs
             , vision = h.vision
             , anyVision = preferredVisionModel model /= Nothing
@@ -7943,9 +7948,9 @@ serverCaps model =
             , webFetchBrowser = False
             , webSearch = True
             , webSearchBackend = "ddg"
-            , quickjs = True
             , pyodide = True
             , pyodideCacheMode = "disabled"
+            , serverPyodide = False
             , docs = False
             , vision = False
             , anyVision = False
@@ -7963,7 +7968,6 @@ hasActiveCapabilities model =
     in
     model.settings.enableThinking
         || (model.settings.enableWebFetch && (caps.webFetch || caps.webSearch))
-        || (model.settings.enableJsSandbox && caps.quickjs)
         || (model.settings.enablePySandbox && caps.pyodide)
 
 
@@ -7980,11 +7984,10 @@ isAllowAllTools model =
             caps.webFetch || caps.webSearch
 
         hasAnyTool =
-            hasWeb || caps.quickjs || caps.pyodide
+            hasWeb || caps.pyodide
     in
     hasAnyTool
         && (not hasWeb || (s.enableWebFetch && not s.confirmWebFetch))
-        && (caps.pyodide || not caps.quickjs || s.enableJsSandbox)
         && (not caps.pyodide || s.enablePySandbox)
 
 
@@ -8428,7 +8431,7 @@ viewDrawerSettings model caps =
             activeTranslations model
 
         hasAnyTool =
-            caps.webFetch || caps.quickjs || caps.pyodide
+            caps.webFetch || caps.pyodide
     in
     div
         [ Attr.id "drawer-tabpanel-settings"
@@ -8592,28 +8595,6 @@ viewDrawerSettings model caps =
                                 , viewSettingHelpButton model "confirmWebFetch" t.confirmWebFetch
                                 ]
                             , viewSettingHelpBox model "confirmWebFetch" t.helpConfirmWebFetch
-                            ]
-
-                      else
-                        text ""
-                    , if caps.quickjs then
-                        div [ Attr.class "field" ]
-                            [ div [ Attr.class "field-header" ]
-                                [ label
-                                    [ Attr.class "toggle-pill"
-                                    , Attr.title t.jsTooltip
-                                    ]
-                                    [ input
-                                        [ Attr.type_ "checkbox"
-                                        , Attr.checked model.settings.enableJsSandbox
-                                        , Events.onClick ToggleJsSandbox
-                                        ]
-                                        []
-                                    , span [] [ text t.enableJsSandboxLabel ]
-                                    ]
-                                , viewSettingHelpButton model "enableJsSandbox" t.enableJsSandboxLabel
-                                ]
-                            , viewSettingHelpBox model "enableJsSandbox" t.helpEnableJsSandbox
                             ]
 
                       else
@@ -10182,11 +10163,6 @@ viewEmptyState model =
                     [ span [ Attr.class "chip" ] [ text (t.ctxChip h.maxContextLen) ]
                     , if h.webFetch then
                         span [ Attr.class "chip" ] [ Icons.globe 12, text t.web ]
-
-                      else
-                        text ""
-                    , if h.quickjs then
-                        span [ Attr.class "chip" ] [ Icons.code 12, text t.jsLabel ]
 
                       else
                         text ""
@@ -12899,7 +12875,6 @@ settingsDecoder =
         |> andMap (optionalField "apiKey" Decode.string defaultSettings.apiKey)
         |> andMap (optionalField "rememberApiKey" Decode.bool defaultSettings.rememberApiKey)
         |> andMap (optionalField "enableWebFetch" Decode.bool defaultSettings.enableWebFetch)
-        |> andMap (optionalField "enableJsSandbox" Decode.bool defaultSettings.enableJsSandbox)
         |> andMap (optionalField "enablePySandbox" Decode.bool defaultSettings.enablePySandbox)
         |> andMap (optionalField "confirmWebFetch" Decode.bool defaultSettings.confirmWebFetch)
         |> andMap (optionalField "autoTrimContext" Decode.bool defaultSettings.autoTrimContext)
@@ -13135,9 +13110,9 @@ healthDecoder =
         |> andMap (optionalField "web_search_backend" Decode.string "ddg")
         |> andMap (optionalField "bookmarks" Decode.bool False)
         |> andMap (optionalField "bookmarks_count" Decode.int 0)
-        |> andMap (optionalField "quickjs" Decode.bool False)
         |> andMap (optionalField "pyodide" Decode.bool False)
         |> andMap (optionalField "pyodide_cache_mode" Decode.string "disabled")
+        |> andMap (optionalField "server_pyodide" Decode.bool False)
         |> andMap (optionalField "docs" Decode.bool False)
         |> andMap (optionalField "vision" Decode.bool False)
         |> andMap (optionalField "audio" Decode.bool False)
@@ -13172,6 +13147,8 @@ type alias JobToolResult =
     , output : String
     , renderedWith : String
     , elapsedMs : Int
+    , images : List String
+    , generatedFiles : List GeneratedFile
     }
 
 
@@ -13254,22 +13231,15 @@ type JobEvent
 
 jobToolResultDecoder : Decoder JobToolResult
 jobToolResultDecoder =
-    Decode.map6
-        (\callId name ok output renderedWith elapsedMs ->
-            { callId = callId
-            , name = name
-            , ok = ok
-            , output = output
-            , renderedWith = renderedWith
-            , elapsedMs = elapsedMs
-            }
-        )
-        (optionalField "callId" Decode.string "")
-        (optionalField "name" Decode.string "")
-        (optionalField "ok" Decode.bool True)
-        (optionalField "output" Decode.string "")
-        (optionalField "renderedWith" Decode.string "")
-        (optionalField "elapsedMs" Decode.int 0)
+    Decode.succeed JobToolResult
+        |> andMap (optionalField "callId" Decode.string "")
+        |> andMap (optionalField "name" Decode.string "")
+        |> andMap (optionalField "ok" Decode.bool True)
+        |> andMap (optionalField "output" Decode.string "")
+        |> andMap (optionalField "renderedWith" Decode.string "")
+        |> andMap (optionalField "elapsedMs" Decode.int 0)
+        |> andMap (optionalField "images" (Decode.list Decode.string) [])
+        |> andMap (optionalField "files" (Decode.list generatedFileDecoder) [])
 
 
 jobTurnDecoder : Decoder JobTurn
@@ -13596,7 +13566,6 @@ encodeSettings s =
         , ( "apiKey", Encode.string s.apiKey )
         , ( "rememberApiKey", Encode.bool s.rememberApiKey )
         , ( "enableWebFetch", Encode.bool s.enableWebFetch )
-        , ( "enableJsSandbox", Encode.bool s.enableJsSandbox )
         , ( "enablePySandbox", Encode.bool s.enablePySandbox )
         , ( "confirmWebFetch", Encode.bool s.confirmWebFetch )
         , ( "autoTrimContext", Encode.bool s.autoTrimContext )
@@ -13681,7 +13650,6 @@ encodeTranscriptExport fmt model =
                         , ( "webFetchBrowser", Encode.bool h.webFetchBrowser )
                         , ( "webSearch", Encode.bool h.webSearch )
                         , ( "webSearchBackend", Encode.string h.webSearchBackend )
-                        , ( "quickjs", Encode.bool h.quickjs )
                         , ( "pyodide", Encode.bool h.pyodide )
                         , ( "docs", Encode.bool h.docs )
                         , ( "vision", Encode.bool h.vision )
@@ -13773,7 +13741,6 @@ encodeTranscriptExport fmt model =
                 , ( "maxTokens", Encode.string s.maxTokens )
                 , ( "promptLanguage", Encode.string s.promptLanguage )
                 , ( "enableWebFetch", Encode.bool s.enableWebFetch )
-                , ( "enableJsSandbox", Encode.bool s.enableJsSandbox )
                 , ( "enablePySandbox", Encode.bool s.enablePySandbox )
                 , ( "confirmWebFetch", Encode.bool s.confirmWebFetch )
                 ]
@@ -14034,7 +14001,7 @@ encodeStreamRequest req =
 
         filesNote =
             attachedFilesSummary
-                (req.settings.enableJsSandbox || req.settings.enablePySandbox)
+                req.settings.enablePySandbox
                 req.attachedFiles
 
         fullSystem =
@@ -14183,6 +14150,19 @@ encodeStreamRequest req =
         , ( "promptLanguage", Encode.string req.settings.promptLanguage )
         , ( "messages", Encode.list identity (systemMessages ++ historyMessages) )
         , ( "tools", Encode.list identity req.tools )
+        , ( "attachedTextFiles"
+          , Encode.list
+                (\f ->
+                    Encode.object
+                        [ ( "name", Encode.string f.name )
+                        , ( "content", Encode.string f.content )
+                        ]
+                )
+                (List.filter (\f -> not f.isBinary && not (String.isEmpty f.content)) req.attachedFiles)
+          )
+        , ( "attachedFileNames"
+          , Encode.list (\f -> Encode.string f.name) req.attachedFiles
+          )
         ]
 
 
@@ -15724,9 +15704,6 @@ shortcutCapabilitySupported caps maybeCap =
 
         Just "pyodide" ->
             caps.pyodide
-
-        Just "quickjs" ->
-            caps.quickjs
 
         Just "docs" ->
             caps.docs

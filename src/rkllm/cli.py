@@ -770,6 +770,22 @@ def serve(
             help="Maximum disk quota (MiB) for the Pyodide pull-through cache.",
         ),
     ] = 500,
+    server_pyodide: Annotated[
+        bool,
+        typer.Option(
+            "--server-pyodide/--no-server-pyodide",
+            envvar="RKLLM_SERVER_PYODIDE",
+            help="Allow server-side air-gapped Playwright Chromium execution of Pyodide/document tools when browsers disconnect or headless API callers omit tools.",
+        ),
+    ] = True,
+    chromium_idle_timeout_s: Annotated[
+        int,
+        typer.Option(
+            "--chromium-idle-timeout",
+            envvar="RKLLM_CHROMIUM_IDLE_TIMEOUT",
+            help="Idle timeout in seconds before warm Chromium worker processes exit to free RAM (0 disables idle exit).",
+        ),
+    ] = 300,
     jobs_dir: Annotated[
         str | None,
         typer.Option(
@@ -1254,6 +1270,19 @@ def serve(
             )
             else file_cfg.pyodide_max_cache_mb
         )
+        eff_server_pyodide = (
+            server_pyodide
+            if (_from_cli("server_pyodide") or file_cfg.server_pyodide is None)
+            else file_cfg.server_pyodide
+        )
+        eff_chromium_idle_timeout_s = (
+            chromium_idle_timeout_s
+            if (
+                _from_cli("chromium_idle_timeout_s")
+                or file_cfg.chromium_idle_timeout_s is None
+            )
+            else file_cfg.chromium_idle_timeout_s
+        )
         eff_auto_prompt_cache = (
             auto_prompt_cache
             if (_from_cli("auto_prompt_cache") or file_cfg.auto_prompt_cache is None)
@@ -1584,6 +1613,8 @@ def serve(
             enable_pyodide_cache=eff_pyodide_cache,
             pyodide_cache_dir=eff_pyodide_cache_dir,
             pyodide_max_cache_mb=eff_pyodide_max_cache_mb,
+            enable_server_pyodide=eff_server_pyodide,
+            chromium_idle_timeout_s=eff_chromium_idle_timeout_s,
             jobs_dir=eff_jobs_dir,
             jobs_max_count=eff_jobs_max_count,
             jobs_ttl_seconds=eff_jobs_ttl_seconds,
@@ -1746,6 +1777,8 @@ def serve(
             enable_pyodide_cache=pyodide_cache,
             pyodide_cache_dir=pyodide_cache_dir,
             pyodide_max_cache_mb=pyodide_max_cache_mb,
+            enable_server_pyodide=server_pyodide,
+            chromium_idle_timeout_s=chromium_idle_timeout_s,
             jobs_dir=jobs_dir,
             jobs_max_count=jobs_max_count,
             jobs_ttl_seconds=jobs_ttl_seconds,
@@ -1873,6 +1906,8 @@ def serve(
         enable_pyodide_cache=pyodide_cache,
         pyodide_cache_dir=pyodide_cache_dir,
         pyodide_max_cache_mb=pyodide_max_cache_mb,
+        enable_server_pyodide=server_pyodide,
+        chromium_idle_timeout_s=chromium_idle_timeout_s,
         jobs_dir=jobs_dir,
         jobs_max_count=jobs_max_count,
         jobs_ttl_seconds=jobs_ttl_seconds,

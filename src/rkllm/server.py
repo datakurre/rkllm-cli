@@ -59,6 +59,12 @@ from rkllm.chat import OutputStreamParser
 from rkllm.chat import prepare_chat_prompt
 from rkllm.chat import prepare_prompt_prefix
 from rkllm.chat import resolve_chat_template
+from rkllm.chromium_sandbox import ChromiumSandboxError
+from rkllm.chromium_sandbox import ChromiumSandboxManager
+from rkllm.chromium_sandbox import DEFAULT_CHROMIUM_IDLE_TIMEOUT_S
+from rkllm.chromium_sandbox import execute_read_document
+from rkllm.chromium_sandbox import execute_search_document
+from rkllm.chromium_sandbox import sanitize_sandbox_filename
 from rkllm.config import enable_hf_offline_env
 from rkllm.config import ModelProfile
 from rkllm.config import resolve_checkpoint_enabled
@@ -117,6 +123,7 @@ from rkllm.vision import RKNNImageEncoder
 from rkllm.vision import RKNNVisionModelSpec
 from rkllm.vision import RKNNVisionPool
 from rkllm.vision import VisionError
+from rkllm.web_fetch import configure_warm_web_browser
 from rkllm.web_fetch import DEFAULT_MAX_CHARS
 from rkllm.web_fetch import DEFAULT_SEARCH_MAX_RESULTS
 from rkllm.web_fetch import find_playwright_fetch_binary
@@ -127,6 +134,7 @@ from rkllm.web_fetch import resolve_web_search_backend
 from rkllm.web_fetch import safe_web_fetch
 from rkllm.web_fetch import safe_web_search
 from rkllm.web_fetch import sanitize_untrusted_text
+from rkllm.web_fetch import shutdown_warm_web_browser
 from rkllm.web_fetch import WebFetchError
 from rkllm.web_fetch import WebSearchItem
 from rkllm.web_fetch import WebSearchResult
@@ -136,6 +144,7 @@ from urllib.parse import quote
 from urllib.parse import urlparse
 import asyncio
 import base64
+import hashlib
 import hmac
 import html
 import inspect
@@ -245,6 +254,8 @@ class ServerConfig:
     enable_pyodide_cache: bool = True
     pyodide_cache_dir: str | None = None
     pyodide_max_cache_mb: int = 500
+    enable_server_pyodide: bool = True
+    chromium_idle_timeout_s: int = DEFAULT_CHROMIUM_IDLE_TIMEOUT_S
     jobs_dir: str | None = None
     jobs_max_count: int = DEFAULT_JOBS_MAX_COUNT
     jobs_ttl_seconds: int = DEFAULT_JOBS_TTL_SECONDS
@@ -362,6 +373,8 @@ class ChatCompletionRequest(BaseModel):
     max_tool_rounds: int = 5
     tool_max_chars: int = 12000
     prompt_language: str = ""
+    attachments: list[dict[str, Any]] | None = None
+    client_failover_grace_s: float = 5.0
 
 
 class ToolResultItem(BaseModel):
@@ -496,6 +509,13 @@ class PdfExtractRequest(BaseModel):
     end_page: int | None = Field(default=None, ge=1)
     max_chars: int = DEFAULT_MAX_CHARS
     backend: str = "auto"
+
+
+class RenderPdfRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    content: str
+    title: str = "Document"
 
 
 class SelectModelRequest(BaseModel):
@@ -776,6 +796,7 @@ class RKLLMServerEngine:
         job_manager: ChatJobManager | None = None,
         batch_manager: BatchQueueManager | None = None,
         bookmark_store: BookmarkStore | None = None,
+        chromium_sandbox: ChromiumSandboxManager | None = None,
     ):
         self.config = config
         if self.config.offline:
@@ -875,6 +896,16 @@ class RKLLMServerEngine:
         self.bookmark_store: BookmarkStore = bookmark_store or BookmarkStore(
             bookmarks_dir=config.bookmarks_dir,
             persist_to_disk=config.persist_bookmarks,
+        )
+        self.chromium_sandbox: ChromiumSandboxManager = (
+            chromium_sandbox
+            if chromium_sandbox is not None
+            else ChromiumSandboxManager(
+                enabled=config.enable_server_pyodide,
+                webui_dir=config.webui_dir,
+                pyodide_cache_dir=config.pyodide_cache_dir,
+                idle_timeout_s=config.chromium_idle_timeout_s,
+            )
         )
         self._batch_worker_task: asyncio.Task[Any] | None = None
         self._batch_reaper_task: asyncio.Task[Any] | None = None
@@ -1172,6 +1203,10 @@ class RKLLMServerEngine:
     @property
     def has_tts(self) -> bool:
         return self.effective_tts_backend_name != "none"
+
+    @property
+    def server_pyodide_available(self) -> bool:
+        return bool(self.chromium_sandbox.is_available)
 
     def _get_tts_semaphore(self) -> asyncio.Semaphore:
         loop = asyncio.get_running_loop()
@@ -4488,6 +4523,14 @@ def create_app(
         await engine.start_asr()
         await engine.start_tts()
         engine.start_batch_worker()
+        configure_warm_web_browser(
+            enabled=(
+                engine.config.enable_web_fetch
+                and engine.config.web_fetch_backend != "http"
+                and find_playwright_fetch_binary() is not None
+            ),
+            idle_timeout_s=engine.config.chromium_idle_timeout_s,
+        )
         try:
             yield
         finally:
@@ -4495,6 +4538,8 @@ def create_app(
             await engine.shutdown_jobs()
             await engine.shutdown_radio_jobs()
             engine.stop()
+            engine.chromium_sandbox.shutdown()
+            shutdown_warm_web_browser()
 
     app = FastAPI(
         title="RKLLM OpenAI-Compatible Server",
@@ -4591,6 +4636,7 @@ def create_app(
                 "/v1/models/select",
                 "/v1/tools/search",
                 "/v1/tools/fetch",
+                "/v1/tools/render-pdf",
                 "/v1/kv_cache/clear",
                 "/v1/prompt_cache/clear",
                 "/v1/audio/stream/ticket",
@@ -4867,15 +4913,17 @@ def create_app(
             offline=engine.config.offline,
         )
 
-    quickjs_available = (
-        webui_root is not None
-        and (webui_root / "vendor" / "quickjs" / "quickjs.js").is_file()
-        and (webui_root / "vendor" / "quickjs" / "emscripten-module.wasm").is_file()
-    )
     docs_available = (
         webui_root is not None
         and (webui_root / "vendor" / "docs" / "docs-parser.js").is_file()
     )
+    if (
+        resolved_pyodide_cache is not None
+        and engine.chromium_sandbox.pyodide_cache_dir is None
+    ):
+        engine.chromium_sandbox.pyodide_cache_dir = resolved_pyodide_cache.cache_dir
+    if webui_root is not None and engine.chromium_sandbox.webui_dir is None:
+        engine.chromium_sandbox.webui_dir = webui_root
 
     def _health_payload() -> dict[str, Any]:
         cache_summary = engine.prompt_cache_manager.stats_summary(include_paths=False)
@@ -4931,14 +4979,15 @@ def create_app(
             "bookmarks": True,
             "bookmarks_count": engine.bookmark_store.count(),
             "pdf_extract": engine.config.enable_pdf_extract,
-            "quickjs": quickjs_available,
             "pyodide": resolved_pyodide_cache is not None,
             "pyodide_cache_mode": (
                 resolved_pyodide_cache.mode
                 if resolved_pyodide_cache is not None
                 else "disabled"
             ),
+            "server_pyodide": engine.server_pyodide_available,
             "docs": docs_available,
+            "server_docs": True,
             "vision": engine.has_vision,
             "audio": engine.has_audio,
             "asr": engine.has_asr,
@@ -6394,20 +6443,72 @@ def create_app(
                 "In-process builtin PDF backend is disabled when sandboxed pdftotext is available.",
             )
         try:
-            async with pdf_extract_sem:
-                result = await asyncio.to_thread(
-                    pdf_extractor,
-                    data_base64=req.data_base64,
-                    url=req.url,
-                    start_page=req.start_page,
-                    end_page=req.end_page,
-                    max_chars=req.max_chars,
-                    backend=req.backend,
-                    offline=engine.config.offline,
+            pdf_kwargs: dict[str, Any] = {
+                "data_base64": req.data_base64,
+                "url": req.url,
+                "start_page": req.start_page,
+                "end_page": req.end_page,
+                "max_chars": req.max_chars,
+                "backend": req.backend,
+                "offline": engine.config.offline,
+            }
+            try:
+                sig = inspect.signature(pdf_extractor)
+                has_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
                 )
+                if engine.server_pyodide_available and (
+                    has_var_kw or "sandbox_extractor" in sig.parameters
+                ):
+                    pdf_kwargs["sandbox_extractor"] = (
+                        engine.chromium_sandbox.extract_pdf_bytes_fallback
+                    )
+            except (TypeError, ValueError):
+                pass
+            async with pdf_extract_sem:
+                result = await asyncio.to_thread(pdf_extractor, **pdf_kwargs)
         except PdfExtractError as exc:
             return _openai_error(exc.status_code, exc.message)
         return result.to_dict()
+
+    @app.post(
+        "/v1/tools/render-pdf",
+        dependencies=[Depends(verify_harness_auth)],
+    )
+    async def tools_render_pdf(req: RenderPdfRequest):
+        if not engine.server_pyodide_available:
+            return _openai_error(
+                503,
+                "Sandboxed Chromium PDF renderer is unavailable on this server.",
+            )
+        raw_content = str(req.content or "")
+        if not raw_content.strip():
+            return _openai_error(400, "Provide non-empty HTML or Markdown 'content'.")
+        if len(raw_content) > 512_000:
+            return _openai_error(
+                400, "Content exceeds maximum 512,000 characters for PDF rendering."
+            )
+        title = (req.title or "Document").strip()[:120] or "Document"
+        try:
+            pdf_bytes = await asyncio.to_thread(
+                engine.chromium_sandbox.render_pdf,
+                raw_content,
+                title=title,
+            )
+        except ChromiumSandboxError as exc:
+            return _openai_error(exc.status_code, exc.message)
+        dl_name = _content_disposition_attachment(f"{title}.pdf", "document.pdf")
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": dl_name,
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'; sandbox",
+                "Cache-Control": "no-store",
+            },
+        )
 
     @app.post(
         "/v1/tools/embed-image-metadata",
@@ -6662,7 +6763,19 @@ def create_app(
             queue_depth=engine.queued,
         )
 
-    _SERVER_SIDE_TOOLS = frozenset({"web_search", "web_fetch", "web_browse"})
+    _CLIENT_FAILOVER_TOOLS = frozenset(
+        {"run_python", "read_document", "search_document"}
+    )
+    _SERVER_SIDE_TOOLS = (
+        frozenset({"web_search", "web_fetch", "web_browse", "render_pdf"})
+        | _CLIENT_FAILOVER_TOOLS
+    )
+    _failover_tasks: dict[str, asyncio.Task[Any]] = {}
+
+    def _cancel_failover_task(job_id: str) -> None:
+        task = _failover_tasks.pop(job_id, None)
+        if task is not None and not task.done():
+            task.cancel()
 
     def _prompt_contains_exact_url(target_url: str, prompt: str) -> bool:
         trimmed = target_url.strip()
@@ -6717,6 +6830,37 @@ def create_app(
             return f"web_browse:{u}::{act_str}"
         if norm == "web_search":
             return f"web_search:{str(args.get('query') or '').strip().lower()}"
+        if norm == "run_python":
+            code = str(args.get("code") or "")
+            pkgs = json.dumps(args.get("packages") or [], sort_keys=True)
+            digest = hashlib.sha256(f"{pkgs}\n{code}".encode("utf-8")).hexdigest()[:16]
+            return f"run_python:{digest}"
+        if norm == "read_document":
+            fn = str(args.get("file") or args.get("filename") or "").strip().lower()
+            sec = str(
+                args.get("section")
+                if args.get("section") is not None
+                else (args.get("page") if args.get("page") is not None else args.get("sheet") or "")
+            ).strip()
+            sl = str(args.get("start_line") or 1)
+            ml = str(args.get("max_lines") or 160)
+            return f"read_document:{fn}:{sec}:{sl}:{ml}"
+        if norm == "search_document":
+            fn = str(args.get("file") or args.get("filename") or "").strip().lower()
+            q = str(args.get("query") or args.get("term") or "").strip().lower()
+            return f"search_document:{fn}:{q}"
+        if norm == "render_pdf":
+            title = str(args.get("title") or "").strip()
+            fname = str(args.get("filename") or "").strip()
+            content = str(
+                args.get("content")
+                if args.get("content") is not None
+                else (args.get("markdown") or args.get("html") or "")
+            )
+            digest = hashlib.sha256(
+                f"{title}\n{fname}\n{content}".encode("utf-8")
+            ).hexdigest()[:16]
+            return f"render_pdf:{digest}"
         return f"{norm}:{str(raw_args or '').strip()}"
 
     def _can_auto_execute_tool_calls(
@@ -6724,6 +6868,8 @@ def create_app(
         *,
         req: ChatCompletionRequest,
         latest_user_prompt: str,
+        job: ChatJob | None = None,
+        force_server_client_tools: bool = False,
     ) -> bool:
         if not req.server_auto_tools or not tool_calls:
             return False
@@ -6735,6 +6881,11 @@ def create_app(
             fn_spec = req.tool_choice.get("function")
             if isinstance(fn_spec, dict) and isinstance(fn_spec.get("name"), str):
                 forced_fn = fn_spec["name"].strip()
+        client_connected = (
+            False
+            if (force_server_client_tools or job is None)
+            else engine.job_manager.subscriber_count(job) > 0
+        )
         for tc in tool_calls:
             fn = tc.get("function") or {}
             name = str(fn.get("name") or "").strip()
@@ -6764,6 +6915,15 @@ def create_app(
                     or req.confirm_web_tools
                 ):
                     return False
+            elif name == "run_python":
+                if not engine.server_pyodide_available or client_connected:
+                    return False
+            elif name in ("read_document", "search_document"):
+                if client_connected:
+                    return False
+            elif name == "render_pdf":
+                if not engine.server_pyodide_available:
+                    return False
         return True
 
     async def _execute_server_tool_call(
@@ -6771,7 +6931,8 @@ def create_app(
         *,
         req: ChatCompletionRequest,
         prior_signatures: set[str],
-    ) -> tuple[bool, str, str]:
+        job_id: str | None = None,
+    ) -> tuple[bool, str, str, list[str], list[dict[str, Any]]]:
         fn = tc.get("function") or {}
         name = str(fn.get("name") or "").strip()
         raw_args = fn.get("arguments")
@@ -6783,23 +6944,31 @@ def create_app(
                     False,
                     f"Duplicate web_fetch blocked: you already fetched '{args.get('url', '')}' in this turn (see result above). Copy a different URL verbatim from web_search, use web_browse to interact with page elements, or answer with the data you already have.",
                     "",
+                    [],
+                    [],
                 )
             if name == "web_browse":
                 return (
                     False,
                     f"Duplicate web_browse blocked: you already browsed '{args.get('url', '')}' with the same actions in this turn (see result above). Add or change 'actions' or answer with the data you already have.",
                     "",
+                    [],
+                    [],
                 )
             if name == "web_search":
                 return (
                     False,
                     f"Duplicate web_search blocked: you already searched for \"{args.get('query', '')}\" in this turn (see results above). Refine the query or call web_fetch on one of the returned URLs verbatim.",
                     "",
+                    [],
+                    [],
                 )
             return (
                 False,
                 f"Duplicate tool call blocked: you already ran '{name}' with identical arguments in this turn.",
                 "",
+                [],
+                [],
             )
         prior_signatures.add(sig_key)
 
@@ -6822,11 +6991,13 @@ def create_app(
                     True,
                     str(data.get("wrapped_content") or "(no results)"),
                     str(data.get("backend") or ""),
+                    [],
+                    [],
                 )
             except WebFetchError as exc:
-                return (False, f"web_search error: {exc.message}", "")
+                return (False, f"web_search error: {exc.message}", "", [], [])
             except Exception as exc:
-                return (False, f"web_search error: {exc}", "")
+                return (False, f"web_search error: {exc}", "", [], [])
 
         if name in ("web_fetch", "web_browse"):
             is_browse = name == "web_browse"
@@ -6881,13 +7052,180 @@ def create_app(
                         or "(empty response)"
                     ),
                     str(data.get("rendered_with") or ""),
+                    [],
+                    [],
                 )
             except WebFetchError as exc:
-                return (False, f"{name} error: {exc.message}", "")
+                return (False, f"{name} error: {exc.message}", "", [], [])
             except Exception as exc:
-                return (False, f"{name} error: {exc}", "")
+                return (False, f"{name} error: {exc}", "", [], [])
 
-        return (False, f"Tool '{name}' cannot be executed on the server.", "")
+        out_limit = max(500, min(int(req.tool_max_chars or 12000), 64000))
+        if name == "run_python":
+            if not engine.server_pyodide_available:
+                return (
+                    False,
+                    "run_python is unavailable on this host (chromium-sandbox disabled or missing OS isolation).",
+                    "",
+                    [],
+                    [],
+                )
+            code = str(args.get("code") or "")
+            raw_pkgs = args.get("packages")
+            raw_opt_pkgs = args.get("optional_packages")
+            pkgs: list[str] = []
+            for seq in (raw_pkgs, raw_opt_pkgs):
+                if isinstance(seq, list):
+                    for p in seq:
+                        ps = str(p or "").strip()
+                        if ps and ps not in pkgs:
+                            pkgs.append(ps)
+            text_files, binary_files = (
+                engine.job_manager.load_job_attachments(job_id)
+                if job_id
+                else ({}, {})
+            )
+            try:
+                res = await asyncio.to_thread(
+                    engine.chromium_sandbox.run_python,
+                    code,
+                    files=text_files,
+                    binary_files=binary_files,
+                    packages=pkgs,
+                    max_output_chars=out_limit,
+                )
+                return (
+                    bool(res.get("ok")),
+                    str(res.get("output") or "(no output)"),
+                    "chromium-sandbox",
+                    list(res.get("images") or []),
+                    list(res.get("files") or []),
+                )
+            except ChromiumSandboxError as exc:
+                return (
+                    False,
+                    f"run_python error: {exc.message}",
+                    "chromium-sandbox",
+                    [],
+                    [],
+                )
+            except Exception as exc:
+                return (
+                    False,
+                    f"run_python error: {exc}",
+                    "chromium-sandbox",
+                    [],
+                    [],
+                )
+
+        if name in ("read_document", "search_document"):
+            text_files, binary_files = (
+                engine.job_manager.load_job_attachments(job_id)
+                if job_id
+                else ({}, {})
+            )
+            sb = engine.chromium_sandbox if engine.server_pyodide_available else None
+            rendered = "chromium-sandbox" if (sb is not None and binary_files) else "native"
+            try:
+                fn_exec = (
+                    execute_read_document
+                    if name == "read_document"
+                    else execute_search_document
+                )
+                ok, output = await asyncio.to_thread(
+                    fn_exec,
+                    args,
+                    text_files=text_files,
+                    binary_files=binary_files,
+                    sandbox_manager=sb,
+                    max_output_chars=out_limit,
+                )
+                return (ok, output, rendered, [], [])
+            except Exception as exc:
+                return (False, f"{name} error: {exc}", rendered, [], [])
+
+        if name == "render_pdf":
+            if not engine.server_pyodide_available:
+                return (
+                    False,
+                    "render_pdf is unavailable on this host (chromium-sandbox disabled or missing OS isolation).",
+                    "",
+                    [],
+                    [],
+                )
+            raw_content = (
+                args.get("content")
+                if args.get("content") is not None
+                else (
+                    args.get("html")
+                    if args.get("html") is not None
+                    else args.get("markdown")
+                )
+            )
+            content = str(raw_content or "")
+            if not content.strip():
+                return (
+                    False,
+                    "render_pdf error: provide non-empty HTML or Markdown 'content'.",
+                    "chromium-sandbox",
+                    [],
+                    [],
+                )
+            if len(content) > 512_000:
+                return (
+                    False,
+                    "render_pdf error: content exceeds maximum 512,000 characters.",
+                    "chromium-sandbox",
+                    [],
+                    [],
+                )
+            title = str(args.get("title") or "Document").strip()[:120] or "Document"
+            raw_fname = str(args.get("filename") or f"{title}.pdf").strip()
+            safe_fname = sanitize_sandbox_filename(raw_fname) or "document.pdf"
+            if not safe_fname.lower().endswith(".pdf"):
+                safe_fname = f"{safe_fname}.pdf"
+            try:
+                pdf_bytes = await asyncio.to_thread(
+                    engine.chromium_sandbox.render_pdf,
+                    content,
+                    title=title,
+                )
+                data_url = (
+                    "data:application/pdf;base64,"
+                    + base64.b64encode(pdf_bytes).decode("ascii")
+                )
+                return (
+                    True,
+                    f"Rendered PDF: {safe_fname} ({len(pdf_bytes)} bytes, engine=chromium-sandbox)",
+                    "chromium-sandbox",
+                    [],
+                    [
+                        {
+                            "name": safe_fname,
+                            "mime": "application/pdf",
+                            "size": len(pdf_bytes),
+                            "dataUrl": data_url,
+                        }
+                    ],
+                )
+            except ChromiumSandboxError as exc:
+                return (
+                    False,
+                    f"render_pdf error: {exc.message}",
+                    "chromium-sandbox",
+                    [],
+                    [],
+                )
+            except Exception as exc:
+                return (
+                    False,
+                    f"render_pdf error: {exc}",
+                    "chromium-sandbox",
+                    [],
+                    [],
+                )
+
+        return (False, f"Tool '{name}' cannot be executed on the server.", "", [], [])
 
     async def _run_chat_job(
         job: ChatJob,
@@ -7344,6 +7682,7 @@ def create_app(
                             job.tool_calls,
                             req=req,
                             latest_user_prompt=latest_user_prompt,
+                            job=job,
                         )
                     )
                     if not should_auto_exec:
@@ -7395,6 +7734,8 @@ def create_app(
                     tc_name = str(fn.get("name") or "")
                     tc_id = str(tc.get("id") or "")
                     tool_t0 = time.monotonic()
+                    tc_images: list[str] = []
+                    tc_files: list[dict[str, Any]] = []
                     if tc_idx >= max_calls_per_round:
                         ok = False
                         output = (
@@ -7403,8 +7744,13 @@ def create_app(
                         )
                         rendered_with = ""
                     else:
-                        ok, output, rendered_with = await _execute_server_tool_call(
-                            tc, req=req, prior_signatures=prior_signatures
+                        ok, output, rendered_with, tc_images, tc_files = (
+                            await _execute_server_tool_call(
+                                tc,
+                                req=req,
+                                prior_signatures=prior_signatures,
+                                job_id=job.job_id,
+                            )
                         )
                     tool_elapsed_ms = max(
                         0, int(round((time.monotonic() - tool_t0) * 1000.0))
@@ -7420,16 +7766,19 @@ def create_app(
                         last_tool_error = None
                         consecutive_same_err = 0
 
-                    tool_results.append(
-                        {
-                            "tool_call_id": tc_id,
-                            "name": tc_name,
-                            "ok": ok,
-                            "output": output,
-                            "rendered_with": rendered_with,
-                            "elapsed_ms": tool_elapsed_ms,
-                        }
-                    )
+                    tool_result_entry: dict[str, Any] = {
+                        "tool_call_id": tc_id,
+                        "name": tc_name,
+                        "ok": ok,
+                        "output": output,
+                        "rendered_with": rendered_with,
+                        "elapsed_ms": tool_elapsed_ms,
+                    }
+                    if tc_images:
+                        tool_result_entry["images"] = tc_images
+                    if tc_files:
+                        tool_result_entry["files"] = tc_files
+                    tool_results.append(tool_result_entry)
                     tool_msg: dict[str, Any] = {
                         "role": "tool",
                         "content": output,
@@ -7492,7 +7841,9 @@ def create_app(
                 model=target_model,
                 client_request_id=req.client_request_id,
                 has_images=bool(raw_images),
-                request_payload=req.model_dump(exclude_none=True),
+                request_payload=req.model_dump(
+                    exclude_none=True, exclude={"attachments"}
+                ),
             )
         except JobQueueFullError as exc:
             return _openai_error(
@@ -7500,6 +7851,23 @@ def create_app(
             )
 
         if created_new:
+            if req.attachments:
+                try:
+                    engine.job_manager.save_job_attachments(
+                        job.job_id, req.attachments
+                    )
+                except ValueError as exc:
+                    engine.job_manager.finish_failed(
+                        job,
+                        message=str(exc),
+                        error_type="invalid_request_error",
+                        code=400,
+                    )
+                    try:
+                        engine.job_manager.delete(job.job_id)
+                    except ValueError:
+                        pass
+                    return _openai_error(400, str(exc))
             job._task = asyncio.create_task(
                 _run_chat_job(
                     job,
@@ -7570,6 +7938,159 @@ def create_app(
             return _openai_error(404, f"Job '{job_id}' not found")
         return _job_public_payload(job)
 
+    def _schedule_disconnect_failover(job: ChatJob) -> None:
+        if (
+            job.is_terminal
+            or job._cancel_requested
+            or job.status != "awaiting_client_tool"
+            or engine.job_manager.subscriber_count(job) > 0
+            or not isinstance(job.request_payload, dict)
+            or not job.request_payload.get("server_auto_tools")
+            or not job.tool_calls
+        ):
+            return
+        existing = _failover_tasks.get(job.job_id)
+        if existing is not None and not existing.done():
+            return
+
+        async def _failover_worker() -> None:
+            try:
+                payload_snap = dict(job.request_payload or {})
+                try:
+                    grace = max(
+                        0.0,
+                        min(float(payload_snap.get("client_failover_grace_s", 5.0)), 30.0),
+                    )
+                except (TypeError, ValueError):
+                    grace = 5.0
+                if grace > 0:
+                    await asyncio.sleep(grace)
+                if (
+                    job.is_terminal
+                    or job._cancel_requested
+                    or job.status != "awaiting_client_tool"
+                    or engine.job_manager.subscriber_count(job) > 0
+                    or not isinstance(job.request_payload, dict)
+                    or not job.tool_calls
+                ):
+                    return
+                updated_payload = dict(job.request_payload)
+                try:
+                    cont_req = ChatCompletionRequest.model_validate(updated_payload)
+                except Exception:
+                    return
+                msgs = list(updated_payload.get("messages") or [])
+                latest_prompt = _latest_user_prompt_text(msgs)
+                pending_tcs = list(job.tool_calls)
+                if not _can_auto_execute_tool_calls(
+                    pending_tcs,
+                    req=cont_req,
+                    latest_user_prompt=latest_prompt,
+                    job=job,
+                    force_server_client_tools=True,
+                ):
+                    return
+
+                prior_sigs: set[str] = set()
+                assistant_msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": job.content or "",
+                    "tool_calls": pending_tcs,
+                }
+                msgs.append(assistant_msg)
+                tool_results: list[dict[str, Any]] = []
+                for tc in pending_tcs[:4]:
+                    if job._cancel_requested:
+                        return
+                    fn = tc.get("function") or {}
+                    tc_name = str(fn.get("name") or "")
+                    tc_id = str(tc.get("id") or "")
+                    t0 = time.monotonic()
+                    ok, output, rendered_with, tc_images, tc_files = (
+                        await _execute_server_tool_call(
+                            tc,
+                            req=cont_req,
+                            prior_signatures=prior_sigs,
+                            job_id=job.job_id,
+                        )
+                    )
+                    res_entry: dict[str, Any] = {
+                        "tool_call_id": tc_id,
+                        "name": tc_name,
+                        "ok": ok,
+                        "output": output,
+                        "rendered_with": rendered_with,
+                        "elapsed_ms": max(0, int(round((time.monotonic() - t0) * 1000.0))),
+                    }
+                    if tc_images:
+                        res_entry["images"] = tc_images
+                    if tc_files:
+                        res_entry["files"] = tc_files
+                    tool_results.append(res_entry)
+                    tmsg: dict[str, Any] = {"role": "tool", "content": output}
+                    if tc_id:
+                        tmsg["tool_call_id"] = tc_id
+                    if tc_name:
+                        tmsg["name"] = tc_name
+                    msgs.append(tmsg)
+
+                if (
+                    job.is_terminal
+                    or job._cancel_requested
+                    or job.status != "awaiting_client_tool"
+                ):
+                    return
+                updated_payload["messages"] = msgs
+                try:
+                    cont_req = ChatCompletionRequest.model_validate(updated_payload)
+                except Exception:
+                    return
+                validated = _validate_chat_request(cont_req)
+                if isinstance(validated, JSONResponse):
+                    return
+                (
+                    target_model,
+                    raw_messages,
+                    raw_images,
+                    max_new_tokens,
+                    stop_sequences,
+                    parse_tools,
+                    eff_repeat_penalty,
+                ) = validated
+
+                job.request_payload = updated_payload
+                engine.job_manager.commit_server_tool_turn(
+                    job,
+                    tool_results=tool_results,
+                    usage=job.usage,
+                    elapsed_ms=0,
+                )
+                engine.job_manager.resume_from_tool(job)
+                job._task = asyncio.create_task(
+                    _run_chat_job(
+                        job,
+                        cont_req,
+                        target_model=target_model,
+                        raw_messages=raw_messages,
+                        raw_images=raw_images,
+                        max_new_tokens=max_new_tokens,
+                        stop_sequences=stop_sequences,
+                        parse_tools=parse_tools,
+                        eff_repeat_penalty=eff_repeat_penalty,
+                    ),
+                    name=f"rkllm-{job.job_id}-failover",
+                )
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                logger.exception("Disconnect failover failed for job %s", job.job_id)
+            finally:
+                _failover_tasks.pop(job.job_id, None)
+
+        _failover_tasks[job.job_id] = asyncio.create_task(
+            _failover_worker(), name=f"rkllm-{job.job_id}-grace"
+        )
+
     @app.get(
         "/v1/chat/jobs/{job_id}/events",
         dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
@@ -7592,6 +8113,7 @@ def create_app(
                 eff_after = 0
 
         # Subscribe BEFORE planning replay so no deltas can slip between snapshot and stream.
+        _cancel_failover_task(job.job_id)
         try:
             sub_q = engine.job_manager.subscribe(job)
         except JobSubscriberLimitError as exc:
@@ -7690,6 +8212,7 @@ def create_app(
                         return
             finally:
                 engine.job_manager.unsubscribe(job, sub_q)
+                _schedule_disconnect_failover(job)
 
         return StreamingResponse(
             job_event_stream(),
@@ -7711,6 +8234,7 @@ def create_app(
             return _openai_error(404, f"Job '{job_id}' not found")
         if job.is_terminal:
             return _job_public_payload(job)
+        _cancel_failover_task(job.job_id)
         job._cancel_requested = True
         if job.status == "awaiting_client_tool":
             engine.job_manager.finish_cancelled(job)
@@ -7759,6 +8283,7 @@ def create_app(
                 f"Job '{job_id}' is '{job.status}', not 'awaiting_client_tool'.",
                 code="invalid_job_state",
             )
+        _cancel_failover_task(job.job_id)
         if not isinstance(job.request_payload, dict):
             return _openai_error(
                 409,
@@ -9159,10 +9684,6 @@ def create_app(
                 {"Cache-Control": "public, max-age=86400"},
             ),
         }
-        _quickjs_assets: dict[str, str] = {
-            "quickjs.js": "application/javascript; charset=utf-8",
-            "emscripten-module.wasm": "application/wasm",
-        }
         _docs_assets: dict[str, str] = {
             "docs-parser.js": "application/javascript; charset=utf-8",
         }
@@ -9269,24 +9790,6 @@ def create_app(
         @app.get("/icon-maskable-512.png", include_in_schema=False)
         async def webui_icon_maskable_512():
             return _serve_asset("icon-maskable-512.png")
-
-        @app.get("/vendor/quickjs/{filename}", include_in_schema=False)
-        async def vendor_quickjs_asset(filename: str):
-            media_type = _quickjs_assets.get(filename)
-            if media_type is None:
-                raise HTTPException(
-                    status_code=404, detail=f"QuickJS asset '{filename}' not found"
-                )
-            asset_path = webui_root / "vendor" / "quickjs" / filename
-            if not asset_path.is_file():
-                raise HTTPException(
-                    status_code=404, detail=f"QuickJS asset '{filename}' not found"
-                )
-            return FileResponse(
-                asset_path,
-                media_type=media_type,
-                headers={"Cache-Control": "no-cache"},
-            )
 
         @app.get("/vendor/docs/{filename}", include_in_schema=False)
         async def vendor_docs_asset(filename: str):

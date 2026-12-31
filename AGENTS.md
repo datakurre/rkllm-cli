@@ -10,7 +10,7 @@ Agent-driven development guide, architecture reference, verification rules, and 
 
 - **CLI entry point (`rkllm` → `rkllm.cli:main`)** provides six subcommands:
   - `rkllm repl`: interactive terminal chat over `.rkllm` models (local file or Hugging Face repo).
-  - `rkllm serve`: OpenAI-compatible FastAPI/Uvicorn server (`/v1/chat/completions`, `/v1/chat/jobs/*`, `/v1/completions`, `/v1/models`, `/v1/models/select`, `/v1/audio/transcriptions`, `WS /v1/audio/stream`, `/v1/batches/*`, `/v1/kv_cache/clear`, `/v1/prompt_cache/*`, `/v1/tools/search`, `/v1/tools/fetch`, `/v1/tools/pdf`, `/health`) plus the built-in Elm PWA at `/`.
+  - `rkllm serve`: OpenAI-compatible FastAPI/Uvicorn server (`/v1/chat/completions`, `/v1/chat/jobs/*`, `/v1/completions`, `/v1/models`, `/v1/models/select`, `/v1/audio/transcriptions`, `WS /v1/audio/stream`, `/v1/audio/speech`, `/v1/audio/radio*`, `/v1/batches/*`, `/v1/kv_cache/clear`, `/v1/prompt_cache/*`, `/v1/tools/search`, `/v1/tools/fetch`, `/v1/tools/pdf`, `/v1/tools/render-pdf`, `/health`) plus the built-in Elm PWA at `/`.
   - `rkllm describe`: script-friendly vision client calling `/v1/chat/completions` to describe images in multiple formats (`text`, `json`, `jsonl`, `csv`, `tsv`, `markdown`, `xmp`), sidecars, and pixel-lossless EXIF (`exiftool` or built-in JPEG/PNG/WebP writer).
   - `rkllm cache`: build (`save`), `list`, `inspect`, `delete`, and `clear` RKLLM `.bin` disk prompt caches.
   - `rkllm prefetch`: pre-download Hugging Face models/tokenizers and Pyodide wheels for `--offline` deployment.
@@ -28,17 +28,24 @@ src/rkllm/
   RKLLM.py          # Safe Python wrapper over librkllmrt.so (lifecycle, run, KV cache, LoRA, multimodal image/audio)
   vision.py         # RKNN v2.0.0 ctypes wrapper (librknnrt.so), image preprocessing, LRU cache
   audio.py          # Parakeet TDT 0.6B v3 (sherpa-onnx + Silero VAD), RKNNAudioEncoder, ExternalCommandASRBackend, WAV/ffmpeg decode
+  tts.py            # Gradium Phonon CPU TTS backend (ptts), auto language detection, WAV/OGG/MP3 encoding
+  radio.py          # 1950s-60s AM retro radio script planner, procedural audio effects, ffmpeg AM mastering
   batches.py        # Offline-resilient NVMe directory-per-batch queue, crash recovery, TTL/quota reaper, exports, doc extractors
-  jobs.py           # Persistent background chat job queue (/v1/chat/jobs/*) with SSE replay & offline resilience
+  bookmarks.py      # Server-side JSON bookmark store & keyword search merger for web_search
+  jobs.py           # Persistent background chat job queue (/v1/chat/jobs/*) with SSE replay, per-job attachments & offline resilience
   chat.py           # Chat templates (chatml, gemma4, hf, runtime) & OutputStreamParser
   config.py         # TOML/JSON multi-model serve config loader (ModelProfile, ServeFileConfig, models-dir discovery)
   prompt_cache.py   # Bounded LRU disk prompt cache manager & longest-prefix matcher
-  server.py         # RKLLMServerEngine (FIFO NPU lock, CPU ASR semaphore, batch worker, model switching) & FastAPI app/routes
-  web_fetch.py      # Hybrid SSRF-hardened HTTP(S) + interactive Playwright Chromium fetcher (DNS-pinned proxy), web_search (DDG/SearXNG/Brave), HTML-to-Markdown extractor
+  server.py         # RKLLMServerEngine (FIFO NPU lock, CPU ASR/TTS semaphores, batch worker, model switching) & FastAPI app/routes
+  chromium_sandbox.py # Warm fail-closed bwrap/firejail Playwright Chromium sandbox (Pyodide run_python, docs-parser, unpdf, render_pdf)
+  web_fetch.py      # Hybrid SSRF-hardened HTTP(S) + warm Playwright Chromium web fetcher (DNS-pinned proxy), web_search, HTML-to-Markdown
   file_convert.py   # Tiered bwrap/firejail/tini/rlimit sandbox runner, magic-byte sniffer, hardened ImageMagick & LibreOffice converters
-  pdf_extract.py    # Server-side PDF text extractor (pdftotext or pure-Python fallback + SSRF-checked URL fetch)
+  pdf_extract.py    # Server-side PDF text extractor (pdftotext, chromium-sandbox unpdf fallback, or pure-Python + SSRF URL fetch)
   pyodide_cache.py  # SHA-256 verified /vendor/pyodide/* pull-through disk cache & offline prefetch
   monitor.py        # rkllm top collectors (/proc, /sys/kernel/debug/rknpu, devfreq, thermal)
+scripts/
+  playwright-fetch.mjs   # Node Playwright helper (`chromium-web` role: one-shot stdin & warm --daemon NDJSON)
+  playwright-sandbox.mjs # Air-gapped Node Playwright daemon (`chromium-sandbox` role: Pyodide + docs-parser + render_pdf)
 src/tonttu/         # Lightweight remote client CLI (cli.py, client.py, config.py, tasks.py)
 extensions/
   rkllm-local.ts    # Pi coding-agent extension tuned for Qwen3.5-4B on Mind2/RKLLM
@@ -46,30 +53,32 @@ webui/
   src/Main.elm      # Elm 0.19.2 PWA (Chat + Batches views, interactive model gating, voice input, tool-call loop, persistence)
   src/Icons.elm     # Inline SVG icon library (including mic, camera, paperclip, contextRing, etc.)
   index.html        # App shell, CSS, Elm JS port bridge, SSE/batch/audio/sandbox/file/photo glue, IndexedDB + localStorage
-  sandbox.html      # Null-origin iframe hosting QuickJS, Pyodide, and document parser Web Workers
-  quickjs-entry.mjs # esbuild entry bundling quickjs-emscripten-core + sync WASM loader
+  sandbox.html      # Null-origin iframe hosting Pyodide and document parser Web Workers
   docs-entry.mjs    # esbuild entry bundling fflate + txml + unpdf (PDF & Office XML parsers)
   sw.js             # Offline-shell service worker (bypasses /v1/*, /health, Authorization)
   elm.json, elm-srcs.nix, registry.dat  # Elm dependencies and Nix lock metadata
 pkgs/
-  playwright-fetch.nix # Nix-packaged Node + playwright-driver + chromium-headless-shell helper (`rkllm-playwright-fetch`)
-  webui.nix         # Reproducible Nix build of Elm PWA + QuickJS/Docs bundles + PWA icons + pyodide-lock.json
+  playwright-fetch.nix # Nix-packaged Node + playwright-driver + chromium-headless-shell (`rkllm-playwright-fetch` & `rkllm-playwright-sandbox`)
+  webui.nix         # Reproducible Nix build of Elm PWA + Docs bundle + PWA icons + pyodide-lock.json
   tonttu.nix        # Lightweight client CLI package (x86_64 + aarch64)
   librkllmrt.nix    # Pinned RKLLM Runtime v2.0.0 aarch64 shared library
   librknnrt.nix     # Pinned RKNN Runtime v2.0.0 aarch64 shared library
 tests/
-  test_rkllm_v2.py      # RKLLM ctypes struct layout, wrapper, CPU affinity, REPL callbacks
-  test_server.py        # Chat templates, stream/tool parser, OpenAI endpoints, FIFO lock, abort, static/PWA routes
-  test_config.py        # TOML/JSON config parsing, validation, dynamic model switching, TLS & webui_title
-  test_prompt_cache.py  # In-memory prefix cache, LRU disk cache, /v1/prompt_cache/*, rkllm cache CLI
-  test_jobs.py          # Persistent async chat jobs (/v1/chat/jobs/*) & offline SSE replay
-  test_batches_asr.py   # Interactive model gating, Parakeet TDT + Silero VAD, WS /v1/audio/stream, RKNN/CLI ASR, NVMe batches
-  test_tools.py         # SSRF web_fetch, Pyodide SHA-256 cache, offline mode, sandbox CSP, RKNN vision encoder
-  test_file_convert.py  # Magic-byte sniffing, tini/process-group cleanup, hardened ImageMagick & LibreOffice conversion
-  test_pdf_extract.py   # Server-side PDF text extraction (/v1/tools/pdf) & SSRF URL guards
-  test_describe.py      # rkllm describe client, formats, XMP sidecars, lossless JPEG/PNG/WebP EXIF & CLI
-  test_tonttu.py        # tonttu client CLI subcommands & config handling
-  test_monitor.py       # /proc and /sys parsers and rkllm top dashboard rendering
+  test_rkllm_v2.py           # RKLLM ctypes struct layout, wrapper, CPU affinity, REPL callbacks
+  test_server.py             # Chat templates, stream/tool parser, OpenAI endpoints, FIFO lock, abort, static/PWA routes
+  test_config.py             # TOML/JSON config parsing, validation, dynamic model switching, TLS & webui_title
+  test_prompt_cache.py       # In-memory prefix cache, LRU disk cache, /v1/prompt_cache/*, rkllm cache CLI
+  test_jobs.py               # Persistent async chat jobs (/v1/chat/jobs/*) & offline SSE replay
+  test_batches_asr.py        # Interactive model gating, Parakeet TDT + Silero VAD, WS /v1/audio/stream, RKNN/CLI ASR, NVMe batches
+  test_tts.py                # Gradium Phonon CPU TTS, language routing, /v1/audio/speech
+  test_radio.py              # Retro AM radio script planner, procedural audio stitching & /v1/audio/radio*
+  test_chromium_sandbox.py   # QuickJS removal, two-role Chromium isolation/eviction, host Pyodide/docs failover, /v1/tools/render-pdf
+  test_tools.py              # SSRF web_fetch, Pyodide SHA-256 cache, offline mode, sandbox CSP, RKNN vision encoder
+  test_file_convert.py       # Magic-byte sniffing, tini/process-group cleanup, hardened ImageMagick & LibreOffice conversion
+  test_pdf_extract.py        # Server-side PDF text extraction (/v1/tools/pdf) & SSRF URL guards
+  test_describe.py           # rkllm describe client, formats, XMP sidecars, lossless JPEG/PNG/WebP EXIF & CLI
+  test_tonttu.py             # tonttu client CLI subcommands & config handling
+  test_monitor.py            # /proc and /sys parsers and rkllm top dashboard rendering
 flake.nix           # Flake outputs: webui, tonttu (x86_64 + aarch64), rkllm-cli / rkllm-cli-offline (aarch64 + runtimeTools PATH), nixosModules.default
 devenv.nix          # Dev shell combining uv2nix editable venv + airockchip libs + ffmpeg-headless/poppler-utils/exiftool + nixfmt hook
 pyproject.toml      # Python 3.12 dependencies (incl. sherpa-onnx, websockets), hatchling build, isort config
@@ -86,6 +95,7 @@ overrides.nix       # uv2nix package build overrides (torch/cuda/hatchling/trans
   - **`ParakeetASRBackend` (recommended default when `--asr-model-dir` is configured)**: runs **NVIDIA Parakeet TDT 0.6B v3 (`sherpa-onnx`, `model_type="nemo_transducer"`)** on Cortex-A76 CPU cores (`num_threads=4`) so the RK3588 NPU stays 100% free for RKLLM. Loads `OfflineRecognizer` once as a singleton, creates a **fresh per-request / per-WebSocket `VoiceActivityDetector`** (`silero_vad.onnx`, `vad.front` property, always calls `vad.flush()` at EOF) for audio `> 25s` and `WS /v1/audio/stream`, and reconstructs SentencePiece (`▁`) word-level timestamps (`tokens_to_words`).
   - **`RKNNAudioEncoder`**: lazy-loaded RKNN v2.0.0 audio encoder supporting 2-input Gemma 4 float16+mask and 1-input Whisper/Qwen3-ASR log-mel encoders with SHA-256 LRU cache.
   - **`ExternalCommandASRBackend`**: safe `shlex.split` CLI runner (no shell interpolation) with `{input}`, `{input_wav}`, `{output_dir}`, `{language}`, `{prompt}` placeholders.
+  - **`PhononTTSBackend` & Retro AM Radio (`tts.py`, `radio.py`)**: lazy-loaded CPU Text-to-Speech via `ptts` (Gradium Phonon) on Cortex-A76 cores (`POST /v1/audio/speech`), plus 1950s–60s AM retro radio broadcasts (`POST /v1/audio/radio*`) with LLM/fallback script planning, procedural pips/tuning sounds, and `ffmpeg` AM bandpass mastering. Runs behind a dedicated CPU TTS semaphore without blocking the NPU lock.
   - **Audio normalization**: built-in 16 kHz mono WAV reader/resampler + pipe-first `ffmpeg` (`-i pipe:0 -ac 1 -ar 16000 -f f32le pipe:1`, temp-file fallback for seekable containers) run via `run_isolated_subprocess`; `flake.nix` bundles `bubblewrap`, `tini`, `ffmpeg-headless`, `poppler-utils`, `exiftool`, `imagemagick`, and `libreoffice` in `propagatedBuildInputs` and wrapped `PATH`.
 - **RK3588 NPU domain isolation**: when a profile includes a `.rknn` vision or audio encoder, `RKLLMServerEngine` automatically sets `base_domain_id = 1` (unless overridden in config) so RKLLM and RKNN do not collide on NPU domain 0.
 
@@ -100,32 +110,34 @@ overrides.nix       # uv2nix package build overrides (torch/cuda/hatchling/trans
 
 - **Strict FIFO NPU serialization**: `RKLLMServerEngine` guards the single active NPU handle behind a fair FIFO waiter queue (`acquire_slot()`) and executes blocking C calls on a single-worker `ThreadPoolExecutor(max_workers=1)`. Concurrent HTTP requests queue cleanly without colliding on the NPU. Parakeet CPU ASR runs behind its own `asyncio.Semaphore(asr_max_concurrent)` so speech transcription never contends with the NPU lock.
 - **Streaming & cancellation invariant**: the C result callback pushes UTF-8-assembled `("text", ...)` / `("error", ...)` / `("done", stats)` events into an `asyncio.Queue` via `loop.call_soon_threadsafe`. On client disconnect or stop-sequence match, `engine.abort_current()` invokes `rkllm_abort()`. The `finally` block *always* runs `await asyncio.shield(future)` before releasing the NPU slot so the NPU worker thread has fully exited before the next queued request begins.
-- **Async chat jobs (`jobs.py`, `/v1/chat/jobs/*`)**: persists active/recent chat generation events on disk so mobile browsers can disconnect and resume mid-generation via SSE replay (`after_seq`).
+- **Async chat jobs (`jobs.py`, `/v1/chat/jobs/*`) & Host ↔ Browser parity**: persists active/recent chat generation events on disk so mobile browsers can disconnect and resume mid-generation via SSE replay (`after_seq`), stores per-job text/binary attachments (`MAX_ATTACHMENTS_PER_JOB = 16`, `25 MiB` cap, scrubbed on job completion/eviction), and automatically executes `run_python`, `read_document`, and `search_document` server-side when `subscriber_count(job) == 0` (headless API callers or mid-task/mid-wait browser disconnects after `client_failover_grace_s`). When a browser SSE stream is connected (`subscriber_count > 0`), client tools run locally in the browser's Pyodide/docs workers.
 - **Offline-resilient NVMe batch queue (`batches.py`, `/v1/batches/*`)**: directory-per-batch file storage (`manifest.json`, `items/{idx}_input.bin|meta.json|result.json`, `reduce_result.json`) with two-phase upload → start (`client_item_id` idempotency), startup crash recovery (`recover_on_startup` resets `running` → `queued`), background worker yielding to interactive waiters between items, periodic TTL/orphan/FIFO-quota reaper (`batches_max_gb`, `batches_ttl_hours`, `batches_upload_ttl_hours`), exports (`json`, `jsonl`, `csv`, `markdown`, `xmp-zip`), and 6 presets (`describe_images`, `summarize_docs`, `extract_table`, `url_digest`, `transcribe_audio`, `custom`) with optional final Reduce synthesis.
 - **KV cache, prefix reuse, checkpointing & disk prompt cache**: every HTTP request runs statelessly (`keep_history=False`). With `--prefix-cache` (default `True`), live KV cache is preserved across text turns so full-attention models reuse prefixes automatically; with `--checkpoint`, RKLLM v2.0.0 in-memory prefix checkpointing (`checkpoint_start_pos`, `checkpoint_interval`, `checkpoint_max_count`, `checkpoint_tail_overwrite`) reuses prefixes on Qwen3.5 / Ornith-1.5 linear-attention models. `PromptCacheManager` (`prompt_cache.py`) layers a bounded LRU disk `.bin` cache on top: inline saves on qualifying requests (with `prompt_cache_key` deduplication), longest-prefix matching when RAM misses (interleaved requests, images, model switches, restarts), automatic eviction of corrupt/incompatible cache files, and explicit pinning via `rkllm cache save` / `POST /v1/prompt_cache/save`. OpenAI responses report `usage.prompt_tokens_details.cached_tokens`. Multimodal turns always clear KV cache and bypass checkpoints/disk caches.
 - **Dynamic model switching & interactive gating**: `--config <rkllm.toml|json>` defines `[server]`, `[defaults]`, and `[models.<id>]` (or `[[models]]`). Relative file paths resolve against the config file's parent directory, and explicit CLI flags override `[server]` keys. Setting `interactive = false` on a model profile advertises `interactive: false` in `/health` (`models_info`) and `/v1/models` so the WebUI hides it from the interactive Chat dropdown while keeping it selectable in Batches / API. Because RK3588 shares unified RAM with the NPU, only one model stays resident: switching (via `POST /v1/models/select` or requesting another configured `"model"` ID) acquires the FIFO lock, destroys the active `.rkllm` + `.rknn` encoders, and loads the target profile.
 - **Security boundaries**:
-  - Optional Bearer token (`--api-key` / `RKLLM_API_KEY`, constant-time `hmac.compare_digest`) enforced on `/v1/*`, `WS /v1/audio/stream`, and `/vendor/pyodide/*`. When `--api-key` is unset, privileged browser harness endpoints (`/v1/tools/search`, `/v1/tools/fetch`, `/v1/tools/pdf`, `/vendor/pyodide/*`) require the per-boot `X-RKLLM-Harness-Token` injected into `index.html`.
-  - `verify_same_origin` rejects `Sec-Fetch-Site: cross-site`/`same-site`, `Origin: null`, and cross-origin `Origin` headers on `/v1/models/select`, `/v1/tools/search`, `/v1/tools/fetch`, `/v1/tools/pdf`, `/v1/audio/transcriptions`, `WS /v1/audio/stream`, `/v1/batches/*`, `/v1/chat/jobs/*`, `/v1/prompt_cache/*`, and `/vendor/pyodide/*`.
+  - When `--api-key` is unset, privileged browser harness endpoints (`/v1/tools/search`, `/v1/tools/fetch`, `/v1/tools/pdf`, `/v1/tools/render-pdf`, `/vendor/pyodide/*`) require the per-boot `X-RKLLM-Harness-Token` injected into `index.html`.
+  - `verify_same_origin` rejects `Sec-Fetch-Site: cross-site`/`same-site`, `Origin: null`, and cross-origin `Origin` headers on `/v1/models/select`, `/v1/tools/search`, `/v1/tools/fetch`, `/v1/tools/pdf`, `/v1/tools/render-pdf`, `/v1/audio/transcriptions`, `WS /v1/audio/stream`, `/v1/audio/speech`, `/v1/audio/radio*`, `/v1/batches/*`, `/v1/chat/jobs/*`, `/v1/prompt_cache/*`, and `/vendor/pyodide/*`.
   - Strict `Content-Security-Policy` headers are served on `/` (`index.html`) and `/sandbox.html`.
 
 ### 4. Server-Side Tools & Asset Caching (`web_fetch.py`, `pdf_extract.py`, `pyodide_cache.py`)
 
-- **`web_fetch.py` (`POST /v1/tools/fetch`, `POST /v1/tools/search`)**:
-  - **`web_fetch`**: requires a valid public DNS domain name (rejecting direct IPv4/IPv6 literals, decimal/hex/octal/shorthand IPs, single-label hostnames, `localhost`, `.local`, `.lan`, `.home.arpa`, `.internal`, `.corp`, `.arpa`, `.ts.net`, cloud metadata), blocks non-HTTP(S) schemes, embedded credentials, ports other than 80/443, and any resolved non-global IP (unwrapping IPv4-mapped IPv6 and explicitly blocking Tailscale CGNAT `100.64.0.0/10` and ULA `fd7a:115c:a1e0::/48`). Connects via DNS-pinned sockets with TLS SNI hostname verification, re-validates every redirect hop (max 4), enforces a total wall-clock deadline and 1.5 MB wire/decompressed gzip cap, extracts HTML to Markdown, and wraps output in `<untrusted_web_content url="...">` (escaping closing tags). Supports hybrid `auto` (default), `http` (hard ceiling disallowing browser mode/actions), and `browser` modes (`--web-fetch-backend` / per-request `mode`): when rendering JS/SPA shells or running declarative `actions` (`fill`, `click`, `press`, `select`, `wait`, max 6 steps, blocking `password`/`file` inputs) with `rkllm-playwright-fetch` (`scripts/playwright-fetch.mjs` + `pkgs/playwright-fetch.nix`, omitted from `rkllm-cli-offline`), Chromium is serialized behind `_BROWSER_FETCH_SEMAPHORE`, run under `tini` with scrubbed env, returns a compact `[Interactive elements]` summary, blocks WebSockets/beacons/cross-origin iframes and non-GET/HEAD methods (allowing same-site `POST` only when `actions` are active), and routes all traffic through `_SSRFGuardProxy`.
+- **`chromium_sandbox.py` (`chromium-sandbox` role, `POST /v1/tools/render-pdf`) & Warm Two-Role Chromium Coordination**:
+  - **`ChromiumSandboxManager`**: drives `rkllm-playwright-sandbox` (`scripts/playwright-sandbox.mjs`) as a persistent warm NDJSON daemon inside fail-closed OS isolation (`bwrap --unshare-all` or `firejail --net=none`, refusing to start if unavailable, disabled on `rkllm-cli-offline` where Playwright is omitted) with idle auto-shutdown (`--chromium-idle-timeout`). Serves host `run_python` (Pyodide 314.0.8 + local wheel cache), `docs-parser.js` structured document extraction (`execute_read_document` / `execute_search_document` with native Python OOXML/PDF/text fallback), `unpdf` PDF extraction fallback, and offline HTML/Markdown → PDF rendering (`POST /v1/tools/render-pdf` + LLM `render_pdf` chat tool).
+  - **Mutual exclusion**: `register_chromium_evictor` / `evict_other_chromium_roles` guarantees that launching `chromium-sandbox` shuts down `chromium-web` (`WarmPlaywrightWebManager`) and vice versa so at most one headless Chromium process occupies RAM on Mind2.
+- **`web_fetch.py` (`POST /v1/tools/fetch`, `POST /v1/tools/search`, `chromium-web` role)**:
+  - **`web_fetch`**: requires a valid public DNS domain name (rejecting direct IPv4/IPv6 literals, decimal/hex/octal/shorthand IPs, single-label hostnames, `localhost`, `.local`, `.lan`, `.home.arpa`, `.internal`, `.corp`, `.arpa`, `.ts.net`, cloud metadata), blocks non-HTTP(S) schemes, embedded credentials, ports other than 80/443, and any resolved non-global IP (unwrapping IPv4-mapped IPv6 and explicitly blocking Tailscale CGNAT `100.64.0.0/10` and ULA `fd7a:115c:a1e0::/48`). Connects via DNS-pinned sockets with TLS SNI hostname verification, re-validates every redirect hop (max 4), enforces a total wall-clock deadline and 1.5 MB wire/decompressed gzip cap, extracts HTML to Markdown, and wraps output in `<untrusted_web_content url="...">` (escaping closing tags). Supports hybrid `auto` (default), `http` (hard ceiling disallowing browser mode/actions), and `browser` modes (`--web-fetch-backend` / per-request `mode`): when rendering JS/SPA shells or running declarative `actions` (`fill`, `click`, `press`, `select`, `wait`, max 6 steps, blocking `password`/`file` inputs) with warm `rkllm-playwright-fetch --daemon` (`scripts/playwright-fetch.mjs` + `pkgs/playwright-fetch.nix`, omitted from `rkllm-cli-offline`), Chromium is serialized behind `_BROWSER_FETCH_SEMAPHORE`, run under `tini` with scrubbed env, returns a compact `[Interactive elements]` summary, blocks WebSockets/beacons/cross-origin iframes and non-GET/HEAD methods (allowing same-site `POST` only when `actions` are active), and routes all traffic through `_SSRFGuardProxy`.
   - **`web_search`**: supports `auto` (operator-configured SearXNG > Brave Search API > DuckDuckGo HTML/Lite fallback), `ddg`, `searxng`, and `brave` (`--web-search*` / `RKLLM_WEB_SEARCH_*` / `RKLLM_BRAVE_API_KEY`, disabled in `--offline`), returning `<untrusted_web_search>`-wrapped ranked titles, URLs, and snippets.
-- **`pdf_extract.py` (`POST /v1/tools/pdf`)**: extracts text from base64 PDFs or SSRF-checked public HTTP(S) PDF URLs (via `fetch_public_bytes`, blocked in `--offline` mode) with page range selection using `pdftotext` when available or a pure-Python fallback.
+- **`pdf_extract.py` (`POST /v1/tools/pdf`)**: extracts text from base64 PDFs or SSRF-checked public HTTP(S) PDF URLs (via `fetch_public_bytes`, blocked in `--offline` mode) with page range selection using `pdftotext` when available, `unpdf` inside `chromium-sandbox` as an optional fallback, or the built-in pure-Python fallback.
 - **`pyodide_cache.py` (`/vendor/pyodide/{filename}`)**: pull-through disk cache for pinned Pyodide `314.0.8` (cache-only in `--offline` mode). Every core asset is checked against hardcoded `PYODIDE_CORE_SHA256`, and every wheel is checked against the verified `pyodide-lock.json` manifest (preferring the Nix-bundled lockfile in `webui/vendor/pyodide/`). Uses per-file locks, atomic temp-file renames, and mtime-based eviction under `--pyodide-max-cache-mb` (default 500 MiB, preserving core files).
 
 ### 5. Elm PWA & Null-Origin WASM Sandbox (`webui/`, `pkgs/webui.nix`)
 
-- **Elm ↔ JS architecture**: `webui/src/Main.elm` owns Chat + **Batches** views, interactive model filtering (`models_info`), settings (including `webFetchMode` and opt-in QuickJS `run_js` under Advanced Settings, leaving `Thinking`, `Web`, and `Python` in the main drawer), IndexedDB + `localStorage` persistence, multi-round tool orchestration (`maxToolRounds = 5`), and click-to-approve confirmation cards for `web_search` queries and `web_fetch` URLs/actions (with one-click `Allow (Browser)` and `rendered_with` backend badges). Side effects (SSE/job/batch streaming, voice recording & WAV encoding, tool execution, file/photo pickers, clipboard, transcript export, sandbox messaging) cross explicit Elm ports wired in `webui/index.html`.
-- **Null-origin sandbox (`webui/sandbox.html`)**: loaded in `<iframe sandbox="allow-scripts">` with `CSP: default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src blob:; connect-src 'none'; frame-ancestors 'self';`. Spawns three isolated Blob-URL Web Workers on demand:
-  - **QuickJS-WASM (`run_js`)**: assets fetched by the host page from `/vendor/quickjs/*` and transferred once; 32 MB memory cap, 512 KB stack, 10s interrupt timeout + watchdog worker termination, read-only `globalThis.FILES`.
+- **Elm ↔ JS architecture**: `webui/src/Main.elm` owns Chat + **Batches** views, interactive model filtering (`models_info`), settings (including `webFetchMode`, `Thinking`, `Web`, and `Python`), IndexedDB + `localStorage` persistence, multi-round tool orchestration (`maxToolRounds = 5`), server/browser `tool_turn` rendering (including chart `images` and `generatedFiles`), and click-to-approve confirmation cards for `web_search` queries and `web_fetch` URLs/actions (with one-click `Allow (Browser)` and `rendered_with` backend badges). Side effects (SSE/job/batch streaming, voice recording & WAV encoding, TTS/radio playback, tool execution, file/photo pickers, clipboard, transcript export, sandbox messaging) cross explicit Elm ports wired in `webui/app.js`.
+- **Null-origin sandbox (`webui/sandbox.html`)**: loaded in `<iframe sandbox="allow-scripts">` with `CSP: default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src blob:; connect-src 'none'; frame-ancestors 'self';`. Spawns two isolated Blob-URL Web Workers on demand (QuickJS was removed in favor of Pyodide standardization):
   - **Pyodide (`run_python`)**: overrides `self.fetch` inside the worker to accept only `https://pyodide.local/<safe-filename>` and proxies missing wheels through `postMessage` to the host page's same-origin `/vendor/pyodide/*` endpoint (capped at 64 asset requests per job, zero third-party CDN traffic from the browser). Mounts text and raw binary attachments under `/files/<name>`, runs with `MPLBACKEND=Agg`, and sanitizes up to 4 inline `data:image/png;base64,...` figures.
   - **Document parser (`parse-doc`)**: uses Nix-bundled `fflate` + `txml` + `unpdf` (`/vendor/docs/docs-parser.js`) with zip-entry/size caps (500 entries, 25 MB uncompressed XML) to extract structured sections/sheets/slides/pages from PDF, DOCX, PPTX, XLSX, ODT, ODS, and ODP in browser memory. Exposed to the model via `read_document` and `search_document` (plus raw binary `/files/<name>` for `.xls`/`.xlsx` in Python WASM).
 - **Photos (`+ Photo`) & Voice (`Icons.mic`)**: photo input is enabled when `/health` reports `vision: true` (camera/file picker + clipboard paste, max 896px JPEG base64 `image_url`); voice input is enabled when `/health` reports `asr: true` (browser `MediaRecorder` + client-side 16 kHz mono PCM WAV encoding via Web Audio API, file-picker fallback, posting to `POST /v1/audio/transcriptions`).
-- **Service Worker (`webui/sw.js`)**: caches core shell + QuickJS/docs assets, serves versioned `.whl` files cache-first, uses network-first for other same-origin GETs, and strictly bypasses `/v1/*`, `/health`, and requests with `Authorization`.
+- **Service Worker (`webui/sw.js`)**: caches core shell + docs assets, serves versioned `.whl` files cache-first, uses network-first for other same-origin GETs, and strictly bypasses `/v1/*`, `/health`, and requests with `Authorization`.
 
 ## Agent Development Workflow & Invariants
 
@@ -139,7 +151,7 @@ Run the relevant checks before completing any change:
   # or, if already inside the dev venv:
   pytest -v
   ```
-- **WebUI changes (`webui/`, `pkgs/webui.nix`)**: verify the reproducible Nix build compiles Elm (`--optimize`) and bundles QuickJS + Docs parsers cleanly:
+- **WebUI changes (`webui/`, `pkgs/webui.nix`)**: verify the reproducible Nix build compiles Elm (`--optimize`) and bundles the Docs parser cleanly:
   ```sh
   nix build .#webui -L
   ```
@@ -220,11 +232,11 @@ When verifying a live `rkllm serve` WebUI over CDP (`http://127.0.0.1:9222`):
   - `[rkllm-webui] init` / `sandbox iframe ready`
   - `[rkllm-webui] stream start` / `stream done` / `stream aborted` / `stream error`
   - `[rkllm-webui] tool start` / `tool done` / `web_fetch rejected/failed`
-  - `[rkllm-webui] quickjs assets loaded` / `pyodide core loaded` / `pyodide asset fetched`
-  - `[rkllm-sandbox] ready` / `run-js start|done|timeout` / `run-python start|done|timeout` / `parse-doc start|done|timeout`
+  - `[rkllm-webui] pyodide core loaded` / `pyodide asset fetched`
+  - `[rkllm-sandbox] ready` / `run-python start|done|timeout` / `parse-doc start|done|timeout`
 - Verify:
-  1. `GET /health` shows `webui: true`, `web_fetch: true`, `quickjs: true`, `pyodide: true`, `docs: true` (and `vision: true` when `--vision-model` is active).
+  1. `GET /health` shows `webui: true`, `web_fetch: true`, `pyodide: true`, `docs: true`, `server_docs: true` (and `vision: true` when `--vision-model` is active).
   2. `GET /sandbox.html` serves `Content-Security-Policy` containing `default-src 'none'` and `connect-src 'none'`.
-  3. Attaching a local CSV/JSON/Office/PDF file + enabling **JS WASM** executes `run_js` cleanly inside the null-origin iframe with `typeof fetch === "undefined"`.
+  3. Attaching a local CSV/JSON/Office/PDF file triggers `read_document`/`search_document` cleanly inside the isolated document parser.
   4. Enabling **Web Fetch** triggers the click-to-approve URL card for model-generated URLs and blocks SSRF targets (`127.0.0.1`, `100.64.0.1`) with HTTP 403.
   5. Enabling **Python WASM** loads Pyodide core/wheels exclusively via same-origin `/vendor/pyodide/*` (zero third-party CDN requests from the browser).

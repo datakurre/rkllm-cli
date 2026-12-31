@@ -2,12 +2,15 @@ from collections import deque
 from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
+from rkllm.chromium_sandbox import sanitize_sandbox_filename
 from typing import Any
 import asyncio
+import base64
 import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
 import threading
 import time
@@ -22,6 +25,8 @@ DEFAULT_MAX_QUEUED_JOBS = 16
 DEFAULT_MAX_QUEUED_MULTIMODAL_JOBS = 4
 MAX_BUFFERED_EVENTS_PER_JOB = 4096
 MAX_SUBSCRIBERS_PER_JOB = 16
+MAX_ATTACHMENTS_PER_JOB = 16
+MAX_JOB_ATTACHMENTS_TOTAL_BYTES = 25 * 1024 * 1024
 _JOB_ID_RE = re.compile(r"^job_[a-f0-9]{12,64}$")
 
 TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
@@ -289,6 +294,7 @@ class ChatJobManager:
         self._lock = threading.RLock()
         self._jobs: dict[str, ChatJob] = {}
         self._by_client_req_id: dict[str, str] = {}
+        self._mem_attachments: dict[str, tuple[dict[str, str], dict[str, bytes]]] = {}
         self._db: sqlite3.Connection | None = None
 
         if self.persist_to_disk:
@@ -468,6 +474,7 @@ class ChatJobManager:
             )
 
     def _unlink_job_locked(self, job_id: str) -> None:
+        self._delete_job_attachments_locked(job_id)
         if not self.persist_to_disk:
             return
         if self._db is not None:
@@ -712,6 +719,158 @@ class ChatJobManager:
     def unsubscribe(self, job: ChatJob, q: asyncio.Queue[dict[str, Any]]) -> None:
         with self._lock:
             job._subscribers.discard(q)
+
+    def subscriber_count(self, job: ChatJob) -> int:
+        with self._lock:
+            return len(job._subscribers)
+
+    def _attachments_dir_for(self, job_id: str) -> Path:
+        if not _JOB_ID_RE.match(job_id):
+            raise ValueError(f"Invalid job_id for attachment path: '{job_id}'")
+        return self.jobs_dir / "attachments" / job_id
+
+    def _delete_job_attachments_locked(self, job_id: str) -> None:
+        self._mem_attachments.pop(job_id, None)
+        if self.persist_to_disk and _JOB_ID_RE.match(job_id):
+            att_dir = self.jobs_dir / "attachments" / job_id
+            if att_dir.exists():
+                shutil.rmtree(att_dir, ignore_errors=True)
+
+    def delete_job_attachments(self, job_id: str) -> None:
+        with self._lock:
+            self._delete_job_attachments_locked(job_id)
+
+    def save_job_attachments(
+        self, job_id: str, attachments: list[dict[str, Any]]
+    ) -> list[str]:
+        """Validate and persist per-job text/binary attachments safely."""
+        if not isinstance(attachments, list):
+            raise ValueError("attachments must be a list of file objects.")
+        if len(attachments) > MAX_ATTACHMENTS_PER_JOB:
+            raise ValueError(
+                f"Too many attachments ({len(attachments)}); maximum is {MAX_ATTACHMENTS_PER_JOB} per job."
+            )
+
+        text_files: dict[str, str] = {}
+        binary_files: dict[str, bytes] = {}
+        total_bytes = 0
+        stored_names: list[str] = []
+
+        for item in attachments:
+            if not isinstance(item, dict):
+                continue
+            name = sanitize_sandbox_filename(item.get("name"))
+            if not name:
+                continue
+            raw_b64 = item.get("data_base64")
+            raw_text = item.get("content")
+            if isinstance(raw_b64, str) and raw_b64.strip():
+                b64_payload = raw_b64.strip()
+                if b64_payload.startswith("data:") and ";base64," in b64_payload[:128]:
+                    b64_payload = b64_payload.split(";base64,", 1)[1]
+                try:
+                    raw_bytes = base64.b64decode(b64_payload, validate=True)
+                except Exception as exc:
+                    raise ValueError(
+                        f"Invalid base64 attachment data for '{name}': {exc}"
+                    ) from exc
+                total_bytes += len(raw_bytes)
+                if total_bytes > MAX_JOB_ATTACHMENTS_TOTAL_BYTES:
+                    raise ValueError(
+                        f"Total attachment size exceeds limit ({MAX_JOB_ATTACHMENTS_TOTAL_BYTES // (1024 * 1024)} MiB)."
+                    )
+                binary_files[name] = raw_bytes
+                stored_names.append(name)
+            elif isinstance(raw_text, str):
+                encoded = raw_text.encode("utf-8", errors="replace")
+                total_bytes += len(encoded)
+                if total_bytes > MAX_JOB_ATTACHMENTS_TOTAL_BYTES:
+                    raise ValueError(
+                        f"Total attachment size exceeds limit ({MAX_JOB_ATTACHMENTS_TOTAL_BYTES // (1024 * 1024)} MiB)."
+                    )
+                text_files[name] = raw_text
+                stored_names.append(name)
+
+        with self._lock:
+            self._delete_job_attachments_locked(job_id)
+            if not text_files and not binary_files:
+                return []
+            if self.persist_to_disk:
+                base_dir = self.jobs_dir / "attachments"
+                _ensure_private_dir(base_dir)
+                att_dir = self._attachments_dir_for(job_id)
+                _ensure_private_dir(att_dir)
+                manifest_text: list[dict[str, str]] = []
+                manifest_binary: list[dict[str, str]] = []
+                idx = 0
+                for fname, content in text_files.items():
+                    rel = f"t_{idx:02d}.txt"
+                    idx += 1
+                    fpath = att_dir / rel
+                    fpath.write_text(content, encoding="utf-8")
+                    _chmod_private_file(fpath)
+                    manifest_text.append({"name": fname, "file": rel})
+                for fname, raw_bytes in binary_files.items():
+                    rel = f"b_{idx:02d}.bin"
+                    idx += 1
+                    fpath = att_dir / rel
+                    fpath.write_bytes(raw_bytes)
+                    _chmod_private_file(fpath)
+                    manifest_binary.append({"name": fname, "file": rel})
+                manifest_path = att_dir / "manifest.json"
+                manifest_path.write_text(
+                    json.dumps(
+                        {"text": manifest_text, "binary": manifest_binary},
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                _chmod_private_file(manifest_path)
+            else:
+                self._mem_attachments[job_id] = (dict(text_files), dict(binary_files))
+        return stored_names
+
+    def load_job_attachments(
+        self, job_id: str
+    ) -> tuple[dict[str, str], dict[str, bytes]]:
+        """Load stored text and binary attachments for a job."""
+        with self._lock:
+            mem = self._mem_attachments.get(job_id)
+            if mem is not None:
+                return dict(mem[0]), dict(mem[1])
+            if not self.persist_to_disk or not _JOB_ID_RE.match(job_id):
+                return {}, {}
+            att_dir = self.jobs_dir / "attachments" / job_id
+            manifest_path = att_dir / "manifest.json"
+            if not manifest_path.is_file():
+                return {}, {}
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except Exception:
+                return {}, {}
+            text_files: dict[str, str] = {}
+            binary_files: dict[str, bytes] = {}
+            for entry in manifest.get("text") or []:
+                if not isinstance(entry, dict):
+                    continue
+                fname = sanitize_sandbox_filename(entry.get("name"))
+                rel = str(entry.get("file") or "")
+                if not fname or not re.fullmatch(r"t_\d{2,4}\.txt", rel):
+                    continue
+                fpath = att_dir / rel
+                if fpath.is_file():
+                    text_files[fname] = fpath.read_text(encoding="utf-8", errors="replace")
+            for entry in manifest.get("binary") or []:
+                if not isinstance(entry, dict):
+                    continue
+                fname = sanitize_sandbox_filename(entry.get("name"))
+                rel = str(entry.get("file") or "")
+                if not fname or not re.fullmatch(r"b_\d{2,4}\.bin", rel):
+                    continue
+                fpath = att_dir / rel
+                if fpath.is_file():
+                    binary_files[fname] = fpath.read_bytes()
+            return text_files, binary_files
 
     def _broadcast_locked(self, job: ChatJob, event: dict[str, Any]) -> None:
         dead: list[asyncio.Queue[dict[str, Any]]] = []
@@ -999,7 +1158,8 @@ class ChatJobManager:
             )
 
     def _scrub_finished_locked(self, job: ChatJob) -> None:
-        """Drop prompt payloads and replay events once a job reaches a terminal state."""
+        """Drop prompt payloads, attachments, and replay events once a job reaches a terminal state."""
+        self._delete_job_attachments_locked(job.job_id)
         job.request_payload = None
         if self.persist_to_disk and self._db is not None:
             try:

@@ -51,10 +51,6 @@ type alias Translations =
     , webTooltipBrowser : String
     , webTooltipSearch : String
     , webTooltipSearchBrowser : String
-    , jsLabel : String
-    , jsTooltip : String
-    , enableJsSandboxLabel : String
-    , helpEnableJsSandbox : String
     , pythonLabel : String
     , pythonTooltip : String
     , docsChip : String
@@ -317,7 +313,6 @@ type alias Translations =
     , creatingPdf : String
     , readingAttachedDoc : String
     , searchingAttachedDoc : String
-    , runningJsSandbox : String
     , runningGenericTool : String -> String
     , attachedLocalFiles : Int -> String
     , skippedAttachments : List String -> String

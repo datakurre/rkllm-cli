@@ -24,9 +24,11 @@ import select
 import shutil
 import socket
 import ssl
+import subprocess
 import tempfile
 import threading
 import time
+import uuid
 import zlib
 
 
@@ -131,6 +133,8 @@ BROWSER_USER_AGENT = (
 )
 
 _BROWSER_FETCH_SEMAPHORE = threading.Semaphore(1)
+_CHROMIUM_ROLE_LOCK = threading.Lock()
+_CHROMIUM_EVICTORS: dict[str, Any] = {}
 _PROXY_HEADER_MAX_BYTES = 65_536
 _PROXY_MAX_CONNECTIONS = 64
 _SENSITIVE_FORWARD_HEADERS = frozenset(
@@ -358,6 +362,28 @@ def _hosts_share_site(host_a: str, host_b: str) -> bool:
     ):
         return len(parts_a) >= 3 and len(parts_b) >= 3 and parts_a[-3:] == parts_b[-3:]
     return parts_a[-2:] == parts_b[-2:]
+
+
+def register_chromium_evictor(role: str, evictor) -> None:
+    """Register an idle/process shutdown callback for a Chromium worker role."""
+    with _CHROMIUM_ROLE_LOCK:
+        if evictor is None:
+            _CHROMIUM_EVICTORS.pop(role, None)
+        else:
+            _CHROMIUM_EVICTORS[role] = evictor
+
+
+def evict_other_chromium_roles(active_role: str) -> None:
+    """Stop any other active Chromium worker role before starting `active_role`."""
+    with _CHROMIUM_ROLE_LOCK:
+        targets = [
+            fn for r, fn in _CHROMIUM_EVICTORS.items() if r != active_role and fn
+        ]
+    for fn in targets:
+        try:
+            fn()
+        except Exception:
+            pass
 
 
 def find_playwright_fetch_binary() -> str | None:
@@ -1934,45 +1960,67 @@ def fetch_with_playwright(
                     "manifest",
                 ],
             }
-            try:
-                proc = run_isolated_subprocess(
-                    [helper_bin],
-                    input_bytes=json.dumps(req_payload).encode("utf-8"),
-                    timeout=remaining + 2.0,
-                    env=extra_env,
-                    cwd=work_dir,
-                    isolation_mode="tini",
-                    use_tini=True,
-                    max_fsize_bytes=64 * 1024 * 1024,
-                    max_nofile=4096,
-                    memory_limit_bytes=None,
-                    max_stdout_bytes=6 * 1024 * 1024,
-                )
-            except FileConvertError as exc:
-                raise WebFetchError(exc.message, status_code=exc.status_code) from exc
+            parsed: dict | None = None
+            used_warm_daemon = False
+            if (
+                _WARM_WEB_ENABLED
+                and _WARM_WEB_MANAGER is not None
+                and playwright_bin is None
+            ):
+                try:
+                    parsed = _WARM_WEB_MANAGER.request(
+                        {"op": "fetch", **req_payload},
+                        timeout=remaining + 2.0,
+                        playwright_bin=helper_bin,
+                    )
+                    used_warm_daemon = True
+                except Exception as exc:
+                    logger.debug(
+                        "Warm chromium-web request failed (%s); falling back to one-shot subprocess.",
+                        exc,
+                    )
+                    parsed = None
+
+            if not used_warm_daemon:
+                try:
+                    proc = run_isolated_subprocess(
+                        [helper_bin],
+                        input_bytes=json.dumps(req_payload).encode("utf-8"),
+                        timeout=remaining + 2.0,
+                        env=extra_env,
+                        cwd=work_dir,
+                        isolation_mode="tini",
+                        use_tini=True,
+                        max_fsize_bytes=64 * 1024 * 1024,
+                        max_nofile=4096,
+                        memory_limit_bytes=None,
+                        max_stdout_bytes=6 * 1024 * 1024,
+                    )
+                except FileConvertError as exc:
+                    raise WebFetchError(exc.message, status_code=exc.status_code) from exc
+
+                blocked = proxy.blocked_errors
+                if proc.timed_out:
+                    if blocked:
+                        code, msg = blocked[0]
+                        raise WebFetchError(msg, status_code=code)
+                    raise WebFetchError(
+                        f"Timed out rendering '{clean_url}' in headless browser.",
+                        status_code=504,
+                    )
+
+                raw_out = proc.stdout.decode("utf-8", errors="replace").strip()
+                if raw_out:
+                    for line in reversed(raw_out.splitlines()):
+                        line = line.strip()
+                        if line.startswith("{") and line.endswith("}"):
+                            try:
+                                parsed = json.loads(line)
+                                break
+                            except json.JSONDecodeError:
+                                continue
 
             blocked = proxy.blocked_errors
-            if proc.timed_out:
-                if blocked:
-                    code, msg = blocked[0]
-                    raise WebFetchError(msg, status_code=code)
-                raise WebFetchError(
-                    f"Timed out rendering '{clean_url}' in headless browser.",
-                    status_code=504,
-                )
-
-            raw_out = proc.stdout.decode("utf-8", errors="replace").strip()
-            parsed: dict | None = None
-            if raw_out:
-                for line in reversed(raw_out.splitlines()):
-                    line = line.strip()
-                    if line.startswith("{") and line.endswith("}"):
-                        try:
-                            parsed = json.loads(line)
-                            break
-                        except json.JSONDecodeError:
-                            continue
-
             if not parsed or not parsed.get("ok"):
                 if blocked:
                     for code, msg in blocked:
@@ -1983,11 +2031,8 @@ def fetch_with_playwright(
                 if parsed and parsed.get("error"):
                     err_code = int(parsed.get("status_code") or 502)
                     raise WebFetchError(str(parsed["error"]), status_code=err_code)
-                stderr_snip = proc.stderr.decode("utf-8", errors="replace").strip()[
-                    :400
-                ]
                 raise WebFetchError(
-                    f"Headless browser fetch failed (exit {proc.returncode}): {stderr_snip or 'unknown error'}",
+                    "Headless browser fetch failed.",
                     status_code=502,
                 )
 
@@ -2138,6 +2183,180 @@ def fetch_with_playwright(
             )
     finally:
         _BROWSER_FETCH_SEMAPHORE.release()
+
+
+class WarmPlaywrightWebManager:
+    """Manages a persistent warm `rkllm-playwright-fetch --daemon` (chromium-web role)."""
+
+    def __init__(
+        self,
+        *,
+        playwright_bin: str | None = None,
+        idle_timeout_s: int = 300,
+    ) -> None:
+        self._playwright_bin = playwright_bin
+        self.idle_timeout_s = max(0, int(idle_timeout_s))
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._work_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._last_used_at: float = 0.0
+        register_chromium_evictor("web", self.shutdown)
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._proc is not None and self._proc.poll() is None
+
+    def _close_proc_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.write(b'{"id":"_stop","op":"shutdown"}\n')
+                        proc.stdin.flush()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
+        wdir = self._work_dir
+        self._work_dir = None
+        if wdir is not None:
+            try:
+                wdir.cleanup()
+            except Exception:
+                pass
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._close_proc_locked()
+
+    def _ensure_proc_locked(self, helper_bin: str) -> subprocess.Popen[bytes]:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        evict_other_chromium_roles("web")
+        wdir_obj = tempfile.TemporaryDirectory(prefix="rkllm-web-daemon-")
+        wdir = wdir_obj.name
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": wdir,
+            "XDG_CONFIG_HOME": os.path.join(wdir, "config"),
+            "XDG_CACHE_HOME": os.path.join(wdir, "cache"),
+            "TMPDIR": wdir,
+            "RKLLM_WEB_IDLE_MS": str(self.idle_timeout_s * 1000),
+        }
+        for key in (
+            "RKLLM_PLAYWRIGHT_CORE_PATH",
+            "PLAYWRIGHT_BROWSERS_PATH",
+            "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD",
+            "RKLLM_CHROMIUM_NO_SANDBOX",
+            "FONTCONFIG_FILE",
+            "LD_LIBRARY_PATH",
+        ):
+            val = os.environ.get(key)
+            if val is not None:
+                env[key] = val
+        try:
+            proc = subprocess.Popen(
+                [helper_bin, "--daemon"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=wdir,
+                env=env,
+                start_new_session=True,
+            )
+        except Exception:
+            wdir_obj.cleanup()
+            raise
+        self._work_dir = wdir_obj
+        self._proc = proc
+        self._last_used_at = time.monotonic()
+        return proc
+
+    def request(
+        self,
+        payload: dict[str, Any],
+        *,
+        timeout: float,
+        playwright_bin: str | None = None,
+    ) -> dict[str, Any]:
+        helper_bin = playwright_bin or self._playwright_bin or find_playwright_fetch_binary()
+        if not helper_bin:
+            raise WebFetchError(
+                "Headless browser backend ('rkllm-playwright-fetch') is not available on this server.",
+                status_code=503,
+            )
+        req_id = uuid.uuid4().hex[:12]
+        wire = json.dumps({"id": req_id, **payload}, ensure_ascii=False).encode("utf-8") + b"\n"
+        deadline = time.monotonic() + max(2.0, float(timeout))
+        with self._lock:
+            proc = self._ensure_proc_locked(helper_bin)
+            assert proc.stdin is not None and proc.stdout is not None
+            try:
+                proc.stdin.write(wire)
+                proc.stdin.flush()
+                while True:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError("Warm web browser timed out.")
+                    rdy, _, _ = select.select([proc.stdout], [], [], min(1.0, rem))
+                    if not rdy:
+                        if proc.poll() is not None:
+                            raise RuntimeError("Warm web browser exited unexpectedly.")
+                        continue
+                    line = proc.stdout.readline()
+                    if not line:
+                        raise RuntimeError("Warm web browser closed stdout.")
+                    text_line = line.decode("utf-8", errors="replace").strip()
+                    if not text_line:
+                        continue
+                    parsed = json.loads(text_line)
+                    if parsed.get("id") == req_id:
+                        self._last_used_at = time.monotonic()
+                        return parsed
+            except Exception:
+                self._close_proc_locked()
+                raise
+
+
+_WARM_WEB_MANAGER: WarmPlaywrightWebManager | None = None
+_WARM_WEB_ENABLED: bool = False
+
+
+def configure_warm_web_browser(*, enabled: bool = True, idle_timeout_s: int = 300) -> WarmPlaywrightWebManager | None:
+    global _WARM_WEB_MANAGER, _WARM_WEB_ENABLED
+    _WARM_WEB_ENABLED = bool(enabled)
+    if not enabled:
+        shutdown_warm_web_browser()
+        _WARM_WEB_MANAGER = None
+        return None
+    if _WARM_WEB_MANAGER is None:
+        _WARM_WEB_MANAGER = WarmPlaywrightWebManager(idle_timeout_s=idle_timeout_s)
+    else:
+        _WARM_WEB_MANAGER.idle_timeout_s = max(0, int(idle_timeout_s))
+    return _WARM_WEB_MANAGER
+
+
+def shutdown_warm_web_browser() -> None:
+    if _WARM_WEB_MANAGER is not None:
+        _WARM_WEB_MANAGER.shutdown()
 
 
 def _invoke_browser_fetcher(

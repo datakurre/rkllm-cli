@@ -543,10 +543,6 @@ def test_pyodide_cache_pinned_extra_office_wheels(tmp_path):
 def test_server_tools_fetch_sandbox_csp_and_vendor_routes(tmp_path):
     (tmp_path / "index.html").write_text("<html>PWA</html>", encoding="utf-8")
     (tmp_path / "sandbox.html").write_text("<html>SANDBOX</html>", encoding="utf-8")
-    qjs_dir = tmp_path / "vendor" / "quickjs"
-    qjs_dir.mkdir(parents=True)
-    (qjs_dir / "quickjs.js").write_text("var QuickJSBundle={};", encoding="utf-8")
-    (qjs_dir / "emscripten-module.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00")
     docs_dir = tmp_path / "vendor" / "docs"
     docs_dir.mkdir(parents=True)
     (docs_dir / "docs-parser.js").write_text(
@@ -611,7 +607,7 @@ def test_server_tools_fetch_sandbox_csp_and_vendor_routes(tmp_path):
         assert h_h.get("access-control-allow-credentials") != "true"
         h = json.loads(b_h)
         assert h["web_fetch"] is True
-        assert h["quickjs"] is True
+        assert "quickjs" not in h
         assert h["pyodide"] is True
         assert h["docs"] is True
         assert h["vision"] is False
@@ -629,20 +625,14 @@ def test_server_tools_fetch_sandbox_csp_and_vendor_routes(tmp_path):
         assert "default-src 'none'" in h_sb["content-security-policy"]
         assert "frame-ancestors 'self'" in h_sb["content-security-policy"]
 
-        # QuickJS vendor assets served with proper MIME types and no-cache revalidation
-        s_qj, h_qj, _ = await asgi_request(app, "GET", "/vendor/quickjs/quickjs.js")
-        assert s_qj == 200
-        assert "application/javascript" in h_qj["content-type"]
-        assert h_qj["cache-control"] == "no-cache"
+        # QuickJS endpoints removed in favor of Pyodide standardization
+        s_qj, _, _ = await asgi_request(app, "GET", "/vendor/quickjs/quickjs.js")
+        assert s_qj == 404
 
-        s_qw, h_qw, _ = await asgi_request(
+        s_qw, _, _ = await asgi_request(
             app, "GET", "/vendor/quickjs/emscripten-module.wasm"
         )
-        assert s_qw == 200
-        assert "application/wasm" in h_qw["content-type"]
-
-        s_qbad, _, _ = await asgi_request(app, "GET", "/vendor/quickjs/secret.txt")
-        assert s_qbad == 404
+        assert s_qw == 404
 
         # Docs parser bundle served with no-cache and allowlist
         s_doc, h_doc, _ = await asgi_request(app, "GET", "/vendor/docs/docs-parser.js")

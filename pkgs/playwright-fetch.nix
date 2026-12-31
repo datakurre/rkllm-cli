@@ -39,9 +39,17 @@ stdenv.mkDerivation {
 
     mkdir -p $out/libexec $out/bin
     cp ${../scripts/playwright-fetch.mjs} $out/libexec/playwright-fetch.mjs
+    cp ${../scripts/playwright-sandbox.mjs} $out/libexec/playwright-sandbox.mjs
 
     makeWrapper ${lib.getExe nodejs} $out/bin/rkllm-playwright-fetch \
       --add-flags "$out/libexec/playwright-fetch.mjs" \
+      --set RKLLM_PLAYWRIGHT_CORE_PATH "${playwright-driver}" \
+      --set PLAYWRIGHT_BROWSERS_PATH "${playwrightBrowsers}" \
+      --set PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD "1" \
+      --set-default FONTCONFIG_FILE "${fontconfigFile}"
+
+    makeWrapper ${lib.getExe nodejs} $out/bin/rkllm-playwright-sandbox \
+      --add-flags "$out/libexec/playwright-sandbox.mjs" \
       --set RKLLM_PLAYWRIGHT_CORE_PATH "${playwright-driver}" \
       --set PLAYWRIGHT_BROWSERS_PATH "${playwrightBrowsers}" \
       --set PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD "1" \
