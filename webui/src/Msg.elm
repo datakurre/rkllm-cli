@@ -154,7 +154,7 @@ type Msg
     | ClearKvCache
     | GotClearKvCache (Result Http.Error ())
     | CopyCode String String
-    | DownloadTranscript String
+    | DownloadTranscript String String
     | DismissError
     | DismissNotice
     | BatchEventReceived Encode.Value

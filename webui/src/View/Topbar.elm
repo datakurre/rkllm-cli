@@ -1,4 +1,4 @@
-module View.Topbar exposing (viewContextBadge, viewContextWarningBanner, viewQueuePanel, viewScrollToBottomButton, viewTopbar, viewTopbarTab)
+module View.Topbar exposing (viewContextBadge, viewContextWarningBanner, viewModelPill, viewQueuePanel, viewQueuePill, viewScrollToBottomButton, viewTopbar, viewTopbarTab)
 
 import Context exposing (estimateConversationTokens, groupTurns)
 import Html exposing (Html, button, div, header, span, text)
@@ -9,6 +9,132 @@ import Icons
 import Msg exposing (Msg(..))
 import State exposing (activeConversation, activeLang, activeTranslations, allModelCapabilities, canSwitchChat, conversationById, conversationTitle, hasActiveCapabilities, hasPendingToolCalls, isBatchesEnabled, isBusy, serverCaps)
 import Types exposing (..)
+
+
+viewModelPill : Model -> Html Msg
+viewModelPill model =
+    let
+        t =
+            activeTranslations model
+    in
+    case model.health of
+        HealthOk h ->
+            let
+                shownModel =
+                    model.switchingModel
+                        |> Maybe.withDefault
+                            (h.switchingTo |> Maybe.withDefault h.model)
+
+                isSwitching =
+                    model.switchingModel /= Nothing || h.switchingTo /= Nothing
+            in
+            button
+                [ Attr.type_ "button"
+                , Attr.class "topbar-model-pill"
+                , Attr.title t.chooseModelTitle
+                , Attr.attribute "aria-label" (t.chooseModelTitle ++ ": " ++ shownModel)
+                , Attr.attribute "aria-haspopup" "dialog"
+                , Attr.attribute "aria-expanded"
+                    (if model.modelPickerOpen then
+                        "true"
+
+                     else
+                        "false"
+                    )
+                , Events.onClick ToggleModelPicker
+                ]
+                [ if isSwitching then
+                    span [ Attr.class "model-pill-switching-dot", Attr.attribute "aria-hidden" "true" ] []
+
+                  else
+                    text ""
+                , span [ Attr.class "topbar-model-name" ] [ text shownModel ]
+                , Icons.chevronDown 13
+                ]
+
+        _ ->
+            text ""
+
+
+viewQueuePill : Model -> Html Msg
+viewQueuePill model =
+    let
+        lang =
+            activeLang model
+
+        t =
+            I18n.translations lang
+    in
+    case model.health of
+        HealthOk h ->
+            let
+                qDepth =
+                    max h.queued h.queue.depth
+
+                showPill =
+                    qDepth > 0 || h.busy || h.queue.busy || model.queuePanelOpen
+
+                activeShort =
+                    case h.queue.active of
+                        Just act ->
+                            if act.phase == "generate" && act.completionTokens > 0 then
+                                t.queuePillTokens act.completionTokens
+
+                            else if act.phase == "prefill" then
+                                t.queuePillPrefill (I18n.formatDurationShort lang act.elapsedMs)
+
+                            else if act.phase == "vision" then
+                                t.queuePillVision
+
+                            else if act.phase == "switching_model" then
+                                t.queuePillLoading
+
+                            else
+                                t.queuePillBusy (I18n.formatDurationShort lang act.elapsedMs)
+
+                        Nothing ->
+                            if h.switchingTo /= Nothing then
+                                t.queuePillLoading
+
+                            else
+                                t.queuePillBusyShort
+
+                pillLabel =
+                    if qDepth > 0 then
+                        t.queuePillDepth qDepth activeShort
+
+                    else if h.busy || h.queue.busy then
+                        activeShort
+
+                    else
+                        t.queuePillEmpty
+            in
+            if showPill then
+                button
+                    [ Attr.type_ "button"
+                    , Attr.classList
+                        [ ( "queue-pill", True )
+                        , ( "has-queue", qDepth > 0 )
+                        , ( "open", model.queuePanelOpen )
+                        ]
+                    , Attr.title t.showQueueTooltip
+                    , Attr.attribute "aria-controls" "queue-panel"
+                    , Attr.attribute "aria-expanded"
+                        (if model.queuePanelOpen then
+                            "true"
+
+                         else
+                            "false"
+                        )
+                    , Events.onClick ToggleQueuePanel
+                    ]
+                    [ span [ Attr.class "queue-pill-text" ] [ text pillLabel ] ]
+
+            else
+                text ""
+
+        _ ->
+            text ""
 
 
 viewTopbar : Model -> Html Msg
@@ -27,117 +153,6 @@ viewTopbar model =
         tabBar =
             div [ Attr.class "chat-tabs", Attr.attribute "role" "tablist", Attr.attribute "aria-label" t.openChatsAria ]
                 (List.map (viewTopbarTab model) openTabs)
-
-        modelPill =
-            case model.health of
-                HealthOk h ->
-                    let
-                        shownModel =
-                            model.switchingModel
-                                |> Maybe.withDefault
-                                    (h.switchingTo |> Maybe.withDefault h.model)
-
-                        isSwitching =
-                            model.switchingModel /= Nothing || h.switchingTo /= Nothing
-                    in
-                    button
-                        [ Attr.type_ "button"
-                        , Attr.class "topbar-model-pill"
-                        , Attr.title t.chooseModelTitle
-                        , Attr.attribute "aria-label" (t.chooseModelTitle ++ ": " ++ shownModel)
-                        , Attr.attribute "aria-haspopup" "dialog"
-                        , Attr.attribute "aria-expanded"
-                            (if model.modelPickerOpen then
-                                "true"
-
-                             else
-                                "false"
-                            )
-                        , Events.onClick ToggleModelPicker
-                        ]
-                        [ if isSwitching then
-                            span [ Attr.class "model-pill-switching-dot", Attr.attribute "aria-hidden" "true" ] []
-
-                          else
-                            text ""
-                        , span [ Attr.class "topbar-model-name" ] [ text shownModel ]
-                        , Icons.chevronDown 13
-                        ]
-
-                _ ->
-                    text ""
-
-        queueBadge =
-            case model.health of
-                HealthOk h ->
-                    let
-                        qDepth =
-                            max h.queued h.queue.depth
-
-                        showPill =
-                            qDepth > 0 || h.busy || h.queue.busy || model.queuePanelOpen
-
-                        activeShort =
-                            case h.queue.active of
-                                Just act ->
-                                    if act.phase == "generate" && act.completionTokens > 0 then
-                                        t.queuePillTokens act.completionTokens
-
-                                    else if act.phase == "prefill" then
-                                        t.queuePillPrefill (I18n.formatDurationShort lang act.elapsedMs)
-
-                                    else if act.phase == "vision" then
-                                        t.queuePillVision
-
-                                    else if act.phase == "switching_model" then
-                                        t.queuePillLoading
-
-                                    else
-                                        t.queuePillBusy (I18n.formatDurationShort lang act.elapsedMs)
-
-                                Nothing ->
-                                    if h.switchingTo /= Nothing then
-                                        t.queuePillLoading
-
-                                    else
-                                        t.queuePillBusyShort
-
-                        pillLabel =
-                            if qDepth > 0 then
-                                t.queuePillDepth qDepth activeShort
-
-                            else if h.busy || h.queue.busy then
-                                activeShort
-
-                            else
-                                t.queuePillEmpty
-                    in
-                    if showPill then
-                        button
-                            [ Attr.type_ "button"
-                            , Attr.classList
-                                [ ( "queue-pill", True )
-                                , ( "has-queue", qDepth > 0 )
-                                , ( "open", model.queuePanelOpen )
-                                ]
-                            , Attr.title t.showQueueTooltip
-                            , Attr.attribute "aria-controls" "queue-panel"
-                            , Attr.attribute "aria-expanded"
-                                (if model.queuePanelOpen then
-                                    "true"
-
-                                 else
-                                    "false"
-                                )
-                            , Events.onClick ToggleQueuePanel
-                            ]
-                            [ span [ Attr.class "queue-pill-text" ] [ text pillLabel ] ]
-
-                    else
-                        text ""
-
-                _ ->
-                    text ""
     in
     header [ Attr.class "topbar" ]
         [ div [ Attr.class "topbar-left" ]
@@ -163,13 +178,10 @@ viewTopbar model =
                   else
                     text ""
                 ]
-            , modelPill
             , tabBar
-            , queueBadge
             ]
         , div [ Attr.class "topbar-right" ]
-            [ viewContextBadge model
-            , button
+            [ button
                 [ Attr.type_ "button"
                 , Attr.class "btn-icon"
                 , Attr.title t.newChat

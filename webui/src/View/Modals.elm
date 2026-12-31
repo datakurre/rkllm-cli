@@ -1126,6 +1126,9 @@ viewChatActionSheet model =
 
                         deleteDisabled =
                             not (canSwitchChat model) || conv.pendingJob /= Nothing
+
+                        exportDisabled =
+                            List.isEmpty conv.messages
                     in
                     div [ Attr.class "sheet-backdrop", Events.onClick CloseChatMenu ]
                         [ div
@@ -1172,6 +1175,28 @@ viewChatActionSheet model =
                                     ]
                                     [ Icons.pencil 16
                                     , span [] [ text t.renameChatBtn ]
+                                    ]
+                                , button
+                                    [ Attr.type_ "button"
+                                    , Attr.class "sheet-action-btn"
+                                    , Attr.title t.exportMarkdownTitle
+                                    , Attr.attribute "aria-label" t.exportMarkdownAria
+                                    , Attr.disabled exportDisabled
+                                    , Events.onClick (DownloadTranscript conv.id "md")
+                                    ]
+                                    [ Icons.download 16
+                                    , span [] [ text t.exportMarkdownAria ]
+                                    ]
+                                , button
+                                    [ Attr.type_ "button"
+                                    , Attr.class "sheet-action-btn"
+                                    , Attr.title t.exportJsonTitle
+                                    , Attr.attribute "aria-label" t.exportJsonAria
+                                    , Attr.disabled exportDisabled
+                                    , Events.onClick (DownloadTranscript conv.id "json")
+                                    ]
+                                    [ Icons.braces 16
+                                    , span [] [ text t.exportJsonAria ]
                                     ]
                                 , button
                                     [ Attr.type_ "button"

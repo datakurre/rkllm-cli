@@ -455,6 +455,7 @@
 }
 
 .sidebar-footer {
+  --topbar-control-height: 30px;
   padding: 8px 12px;
   border-top: 1px solid var(--border);
   font-size: 11.5px;
@@ -465,16 +466,15 @@
   flex-shrink: 0;
 }
 
-.drawer-actions {
+.sidebar-footer-pills {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }
 
-.drawer-action-btn {
-  flex: 1;
-  justify-content: center;
-  padding: 5px 8px;
+.sidebar-footer-pills .topbar-model-pill {
+  max-width: 100%;
 }
 
 .drawer-status {

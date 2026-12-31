@@ -12,6 +12,7 @@ import Set
 import State exposing (activeConversation, activeLang, activeTranslations, allModelCapabilities, canSwitchChat, conversationTitle, effectiveSearchServices, interactiveModelEntries, isAllowAllTools, isAnyConvPending, isApiKeyRequired, isBatchesEnabled, isBusy, serverCaps, sidebarBrandTitle)
 import Types exposing (..)
 import View.Batch exposing (viewDrawerBatches)
+import View.Topbar exposing (viewContextBadge, viewModelPill, viewQueuePill)
 
 
 viewStatusDotButton : Model -> Html Msg
@@ -41,12 +42,15 @@ viewStatusDotButton model =
 
                     else
                         ( "status-dot ok", t.readyDot h.model h.offline )
+
+        dotActionTitle =
+            dotTitle ++ " · " ++ t.refreshServerStatus
     in
     button
         [ Attr.type_ "button"
         , Attr.class "status-dot-btn"
-        , Attr.title dotTitle
-        , Attr.attribute "aria-label" dotTitle
+        , Attr.title dotActionTitle
+        , Attr.attribute "aria-label" dotActionTitle
         , Events.onClick RefreshHealth
         ]
         [ span [ Attr.class dotClass, Attr.attribute "aria-hidden" "true" ] [] ]
@@ -60,9 +64,6 @@ viewSidebar model =
 
         caps =
             serverCaps model
-
-        hasMessages =
-            not (List.isEmpty (activeConversation model).messages)
     in
     aside
         ([ Attr.id "sidebar-drawer"
@@ -252,6 +253,19 @@ viewSidebar model =
 
                       else
                         text ""
+                    , div [ Attr.class "field" ]
+                        [ button
+                            [ Attr.type_ "button"
+                            , Attr.class "btn btn-sm"
+                            , Attr.title t.clearKvTitle
+                            , Attr.attribute "aria-label" t.clearKvAria
+                            , Attr.disabled (isBusy model)
+                            , Events.onClick ClearKvCache
+                            ]
+                            [ Icons.rotateCcw 14
+                            , span [] [ text t.clearKvTitle ]
+                            ]
+                        ]
                     ]
 
               else
@@ -322,48 +336,10 @@ viewSidebar model =
             _ ->
                 text ""
         , div [ Attr.class "sidebar-footer" ]
-            [ div [ Attr.class "drawer-actions" ]
-                [ button
-                    [ Attr.type_ "button"
-                    , Attr.class "btn btn-sm drawer-action-btn"
-                    , Attr.title t.exportMarkdownTitle
-                    , Attr.attribute "aria-label" t.exportMarkdownAria
-                    , Attr.disabled (not hasMessages)
-                    , Events.onClick (DownloadTranscript "md")
-                    ]
-                    [ Icons.download 14
-                    , span [] [ text "MD" ]
-                    ]
-                , button
-                    [ Attr.type_ "button"
-                    , Attr.class "btn btn-sm drawer-action-btn"
-                    , Attr.title t.exportJsonTitle
-                    , Attr.attribute "aria-label" t.exportJsonAria
-                    , Attr.disabled (not hasMessages)
-                    , Events.onClick (DownloadTranscript "json")
-                    ]
-                    [ Icons.braces 14
-                    , span [] [ text "JSON" ]
-                    ]
-                , button
-                    [ Attr.type_ "button"
-                    , Attr.class "btn btn-sm drawer-action-btn"
-                    , Attr.title t.clearKvTitle
-                    , Attr.attribute "aria-label" t.clearKvAria
-                    , Attr.disabled (isBusy model)
-                    , Events.onClick ClearKvCache
-                    ]
-                    [ Icons.rotateCcw 14
-                    , span [] [ text "KV" ]
-                    ]
-                , button
-                    [ Attr.type_ "button"
-                    , Attr.class "btn-icon btn-icon-sm"
-                    , Attr.title t.refreshServerStatus
-                    , Attr.attribute "aria-label" t.refreshServerStatus
-                    , Events.onClick RefreshHealth
-                    ]
-                    [ Icons.refresh 14 ]
+            [ div [ Attr.class "sidebar-footer-pills" ]
+                [ viewModelPill model
+                , viewContextBadge model
+                , viewQueuePill model
                 ]
             , div [ Attr.class "drawer-status" ]
                 [ case model.health of
@@ -857,6 +833,19 @@ viewDrawerSettings model caps =
 
                       else
                         text ""
+                    , div [ Attr.class "field" ]
+                        [ button
+                            [ Attr.type_ "button"
+                            , Attr.class "btn btn-sm"
+                            , Attr.title t.clearKvTitle
+                            , Attr.attribute "aria-label" t.clearKvAria
+                            , Attr.disabled (isBusy model)
+                            , Events.onClick ClearKvCache
+                            ]
+                            [ Icons.rotateCcw 14
+                            , span [] [ text t.clearKvTitle ]
+                            ]
+                        ]
                     ]
 
               else

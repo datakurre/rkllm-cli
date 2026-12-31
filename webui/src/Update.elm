@@ -130,7 +130,21 @@ update msg model =
             ( model, Cmd.batch (fetchHealth (effectiveApiKey model) :: attachPendingJobsCmd model ++ attachActiveConversationBatchesCmd model) )
 
         ToggleQueuePanel ->
-            ( { model | queuePanelOpen = not model.queuePanelOpen, modelPickerOpen = False, openMsgMenuId = Nothing }
+            let
+                opening =
+                    not model.queuePanelOpen
+            in
+            ( { model
+                | queuePanelOpen = opening
+                , sidebarOpen =
+                    if opening then
+                        False
+
+                    else
+                        model.sidebarOpen
+                , modelPickerOpen = False
+                , openMsgMenuId = Nothing
+              }
             , fetchHealth (effectiveApiKey model)
             )
 
@@ -1412,14 +1426,22 @@ update msg model =
             in
             ( toastModel, Cmd.batch [ copyText content, toastCmd ] )
 
-        DownloadTranscript fmt ->
-            let
-                payload =
-                    encodeTranscriptExport fmt model
-            in
-            ( { model | statusNotice = Just (t.downloadedTranscript fmt) }
-            , downloadTranscript payload
-            )
+        DownloadTranscript convId fmt ->
+            case conversationById convId model of
+                Just conv ->
+                    let
+                        payload =
+                            encodeTranscriptExport fmt conv model
+                    in
+                    ( { model
+                        | openChatMenuId = Nothing
+                        , statusNotice = Just (t.downloadedTranscript fmt)
+                      }
+                    , downloadTranscript payload
+                    )
+
+                Nothing ->
+                    ( { model | openChatMenuId = Nothing }, Cmd.none )
 
         DismissError ->
             ( { model | errorBanner = Nothing }, Cmd.none )

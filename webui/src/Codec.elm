@@ -692,14 +692,11 @@ encodeSettings s =
         ]
 
 
-encodeTranscriptExport : String -> Model -> Encode.Value
-encodeTranscriptExport fmt model =
+encodeTranscriptExport : String -> Conversation -> Model -> Encode.Value
+encodeTranscriptExport fmt conv model =
     let
         t =
             activeTranslations model
-
-        conv =
-            activeConversation model
 
         s =
             model.settings
