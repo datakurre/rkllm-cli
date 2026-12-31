@@ -725,7 +725,10 @@ def test_webui_sandbox_playwright_extension_and_nixos_hardening(tmp_path):
     assert "ALLOWED_OUTPUT_EXT_MIME" in sandbox_html
     assert "MAX_PY_ASSET_REQS_PER_JOB" in sandbox_html
 
-    main_elm = (REPO_ROOT / "webui" / "src" / "Main.elm").read_text(encoding="utf-8")
+    main_elm = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in sorted((REPO_ROOT / "webui" / "src").rglob("*.elm"))
+    )
     assert "confirmWebFetch = True" in main_elm
     assert "rememberApiKey = False" in main_elm
     assert "approval-idn-warn" in main_elm

@@ -50,16 +50,18 @@ src/tonttu/         # Lightweight remote client CLI (cli.py, client.py, config.p
 extensions/
   rkllm-local.ts    # Pi coding-agent extension tuned for Qwen3.5-4B on Mind2/RKLLM
 webui/
-  src/Main.elm      # Elm 0.19.2 PWA (Chat + Batches views, interactive model gating, voice input, tool-call loop, persistence)
-  src/Icons.elm     # Inline SVG icon library (including mic, camera, paperclip, contextRing, etc.)
-  index.html        # App shell, CSS, Elm JS port bridge, SSE/batch/audio/sandbox/file/photo glue, IndexedDB + localStorage
+  src/              # Modular Elm 0.19.2 PWA (Main, Ports, Types, Msg, State, Codec, Context, Api, Markdown, Tools, Shortcuts, Update/*, View/*, Icons, I18n/*)
+  styles/           # Modular CSS partials (tokens, layout, topbar, messages, composer-settings, batches, responsive, etc.) built into style.css by Vite
+  vite.config.mjs, package.json, package-lock.json  # Vite CSS build config & npm lockfile
+  index.html        # App shell linking /style.css, /elm.js, and /app.js
+  app.js            # Elm JS port bridge, SSE/batch/audio/sandbox/file/photo glue, IndexedDB + localStorage
   sandbox.html      # Null-origin iframe hosting Pyodide and document parser Web Workers
   docs-entry.mjs    # esbuild entry bundling fflate + txml + unpdf (PDF & Office XML parsers)
   sw.js             # Offline-shell service worker (bypasses /v1/*, /health, Authorization)
   elm.json, elm-srcs.nix, registry.dat  # Elm dependencies and Nix lock metadata
 pkgs/
   playwright-fetch.nix # Nix-packaged Node + playwright-driver + chromium-headless-shell (`rkllm-playwright-fetch` & `rkllm-playwright-sandbox`)
-  webui.nix         # Reproducible Nix build of Elm PWA + Docs bundle + PWA icons + pyodide-lock.json
+  webui.nix         # Reproducible Nix build of Elm PWA + Vite CSS + Docs bundle + PWA icons + pyodide-lock.json
   tonttu.nix        # Lightweight client CLI package (x86_64 + aarch64)
   librkllmrt.nix    # Pinned RKLLM Runtime v2.0.0 aarch64 shared library
   librknnrt.nix     # Pinned RKNN Runtime v2.0.0 aarch64 shared library
@@ -132,7 +134,7 @@ overrides.nix       # uv2nix package build overrides (torch/cuda/hatchling/trans
 
 ### 5. Elm PWA & Null-Origin WASM Sandbox (`webui/`, `pkgs/webui.nix`)
 
-- **Elm ↔ JS architecture**: `webui/src/Main.elm` owns Chat + **Batches** views, interactive model filtering (`models_info`), settings (including `webFetchMode`, `Thinking`, `Web`, and `Python`), IndexedDB + `localStorage` persistence, multi-round tool orchestration (`maxToolRounds = 5`), server/browser `tool_turn` rendering (including chart `images` and `generatedFiles`), and click-to-approve confirmation cards for `web_search` queries and `web_fetch` URLs/actions (with one-click `Allow (Browser)` and `rendered_with` backend badges). Side effects (SSE/job/batch streaming, voice recording & WAV encoding, TTS/radio playback, tool execution, file/photo pickers, clipboard, transcript export, sandbox messaging) cross explicit Elm ports wired in `webui/app.js`.
+- **Elm ↔ JS architecture**: the modular Elm PWA under `webui/src/` (`Main.elm`, `Types.elm`, `State.elm`, `Codec.elm`, `Update/*`, `View/*`) owns Chat + **Batches** views, interactive model filtering (`models_info`), settings, IndexedDB + `localStorage` persistence, multi-round tool orchestration (`maxToolRounds = 5`), server/browser `tool_turn` rendering (including chart `images` and `generatedFiles`), and click-to-approve confirmation cards for `web_search` queries and `web_fetch` URLs/actions (with one-click `Allow (Browser)` and `rendered_with` backend badges). Side effects (SSE/job/batch streaming, voice recording & WAV encoding, TTS/radio playback, tool execution, file/photo pickers, clipboard, transcript export, sandbox messaging) cross explicit Elm ports (`webui/src/Ports.elm`) wired in `webui/app.js`.
 - **Null-origin sandbox (`webui/sandbox.html`)**: loaded in `<iframe sandbox="allow-scripts">` with `CSP: default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src blob:; connect-src 'none'; frame-ancestors 'self';`. Spawns two isolated Blob-URL Web Workers on demand (QuickJS was removed in favor of Pyodide standardization):
   - **Pyodide (`run_python`)**: overrides `self.fetch` inside the worker to accept only `https://pyodide.local/<safe-filename>` and proxies missing wheels through `postMessage` to the host page's same-origin `/vendor/pyodide/*` endpoint (capped at 64 asset requests per job, zero third-party CDN traffic from the browser). Mounts text and raw binary attachments under `/files/<name>`, runs with `MPLBACKEND=Agg`, and sanitizes up to 4 inline `data:image/png;base64,...` figures.
   - **Document parser (`parse-doc`)**: uses Nix-bundled `fflate` + `txml` + `unpdf` (`/vendor/docs/docs-parser.js`) with zip-entry/size caps (500 entries, 25 MB uncompressed XML) to extract structured sections/sheets/slides/pages from PDF, DOCX, PPTX, XLSX, ODT, ODS, and ODP in browser memory. Exposed to the model via `read_document` and `search_document` (plus raw binary `/files/<name>` for `.xls`/`.xlsx` in Python WASM).
@@ -168,9 +170,9 @@ Run the relevant checks before completing any change:
 When modifying one side of these boundaries, update all coupled files together:
 
 - **Adding/changing `rkllm serve` options**: update `src/rkllm/cli.py`, `src/rkllm/config.py` (`ModelProfile` / `ServeFileConfig`), `src/rkllm/server.py` (`ServerConfig`, `_profile_from_server_config`, `_apply_profile_metadata`), and tests (`tests/test_config.py`, `tests/test_server.py`, `tests/test_tools.py`).
-- **Changing `/health` or capability flags**: keep `server.py` (`_health_payload`), `webui/src/Main.elm` (health decoder & UI toggles), and `src/rkllm/monitor.py` in sync.
-- **Changing Elm ports or sandbox messages**: keep `webui/src/Main.elm` (`port` declarations), `webui/index.html` (JS port bridge), and `webui/sandbox.html` (`postMessage` handlers) in sync.
-- **Adding/renaming WebUI static or vendor assets**: update `pkgs/webui.nix`, `server.py` static/vendor routes, and bump `CACHE_NAME` in `webui/sw.js`.
+- **Changing `/health` or capability flags**: keep `server.py` (`_health_payload`), `webui/src/Types.elm` + `webui/src/Codec.elm` (health decoder) + `webui/src/State.elm` (`serverCaps`), and `src/rkllm/monitor.py` in sync.
+- **Changing Elm ports or sandbox messages**: keep `webui/src/Ports.elm` (`port` declarations), `webui/app.js` (JS port bridge), and `webui/sandbox.html` (`postMessage` handlers) in sync.
+- **Adding/renaming WebUI static or vendor assets**: update `pkgs/webui.nix`, `server.py` static/vendor routes, and bump `CACHE_NAME` in `webui/sw.js` (including `/style.css` built by Vite).
 - **Editing `webui/elm.json`**: regenerate Nix Elm lock metadata:
   ```sh
   cd webui && elm2nix convert > elm-srcs.nix && nixfmt elm-srcs.nix && elm2nix snapshot

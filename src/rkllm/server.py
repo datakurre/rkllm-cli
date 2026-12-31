@@ -9647,6 +9647,10 @@ def create_app(
                 "application/javascript; charset=utf-8",
                 {"Cache-Control": "no-cache"},
             ),
+            "style.css": (
+                "text/css; charset=utf-8",
+                {"Cache-Control": "no-cache"},
+            ),
             "manifest.webmanifest": (
                 "application/manifest+json; charset=utf-8",
                 {"Cache-Control": "no-cache"},
@@ -9733,6 +9737,10 @@ def create_app(
         @app.get("/app.js", include_in_schema=False)
         async def webui_app_js():
             return _serve_asset("app.js")
+
+        @app.get("/style.css", include_in_schema=False)
+        async def webui_style_css():
+            return _serve_asset("style.css")
 
         @app.get("/manifest.webmanifest", include_in_schema=False)
         async def webui_manifest():

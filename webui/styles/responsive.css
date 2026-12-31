@@ -1,0 +1,208 @@
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media (max-width: 640px) {
+  .topbar {
+    padding: calc(6px + env(safe-area-inset-top)) 10px 6px;
+    gap: 6px;
+  }
+  .chat-tabs {
+    display: none;
+  }
+  .topbar-model-pill {
+    max-width: 100%;
+    flex: 0 1 auto;
+  }
+  .messages {
+    padding: 12px 10px 16px;
+    gap: 12px;
+  }
+  .messages-inner {
+    gap: 12px;
+  }
+  .msg.user .bubble {
+    padding: 9px 12px;
+    border-radius: 14px;
+  }
+  .msg.assistant .bubble {
+    padding: 10px 12px;
+  }
+  .msg.assistant .bubble.bubble-tool {
+    padding: 10px 12px;
+  }
+  .sheet-backdrop {
+    align-items: flex-end;
+    padding: 0;
+  }
+  .sheet-panel {
+    max-width: 100%;
+    max-height: 82dvh;
+    border-radius: 18px 18px 0 0;
+    border-left: none;
+    border-right: none;
+    border-bottom: none;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .sheet-grabber {
+    display: block;
+  }
+  .empty-state {
+    margin: 2vh auto 0;
+    padding: 10px 6px;
+  }
+  .empty-logo {
+    width: 38px;
+    height: 38px;
+  }
+  .empty-state h1 {
+    font-size: 17px;
+    margin: 8px 0 3px;
+  }
+  .empty-state p {
+    font-size: 12.5px;
+    margin-bottom: 10px;
+  }
+  .meta-chips {
+    margin-bottom: 12px;
+  }
+  .starter {
+    padding: 10px 12px;
+    font-size: 12.5px;
+  }
+  .composer-wrap {
+    padding: 6px 10px max(8px, env(safe-area-inset-bottom));
+  }
+  .toast-wrap {
+    bottom: calc(114px + env(safe-area-inset-bottom));
+  }
+  .batches-view {
+    padding: 10px 10px max(14px, env(safe-area-inset-bottom));
+  }
+  .batch-card {
+    padding: 12px;
+  }
+  .composer {
+    padding: 8px 10px 6px;
+    border-radius: 16px;
+  }
+  .composer-main {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: auto auto;
+    row-gap: 4px;
+  }
+  .composer-input-row {
+    grid-column: 1 / -1;
+    grid-row: 1;
+  }
+  .composer-toolbar-left {
+    grid-column: 1;
+    grid-row: 2;
+  }
+  .composer-toolbar-right {
+    grid-column: 2;
+    grid-row: 2;
+    justify-self: end;
+  }
+  .composer textarea {
+    min-height: 28px;
+    max-height: 38dvh;
+    padding: 4px 2px;
+  }
+  .batch-inline-card {
+    padding: 12px 13px;
+  }
+}
+
+@media (max-width: 420px) {
+  .topbar {
+    padding: calc(6px + env(safe-area-inset-top)) 8px 6px;
+    gap: 5px;
+  }
+  .topbar-left {
+    gap: 5px;
+  }
+  .topbar-right {
+    gap: 4px;
+  }
+  .topbar-model-pill {
+    padding: 0 9px;
+    font-size: 12px;
+  }
+  .queue-pill {
+    padding: 0 8px;
+    font-size: 11px;
+  }
+  .msg.user .bubble {
+    max-width: 90%;
+  }
+  .toggle-chip {
+    padding: 0 6px;
+    font-size: 12px;
+    gap: 4px;
+  }
+}
+
+:root.keyboard-open .composer-wrap {
+  padding-bottom: 6px;
+}
+
+:root.keyboard-open .composer textarea {
+  max-height: 28dvh;
+}
+
+:root.keyboard-open .toast-wrap {
+  bottom: 114px;
+}
+
+/* Prevent iOS Safari / mobile browser auto-zoom when focusing form controls */
+@media (pointer: coarse), (max-width: 780px) {
+  .composer textarea,
+  .user-edit-textarea,
+  .chat-search-input,
+  .sheet-rename-input,
+  .model-select,
+  .settings-model-select,
+  .composer-lang-select,
+  .composer-batch-select,
+  .composer-batch-input,
+  .batch-lang-select,
+  .batch-lang-custom,
+  .field input:not([type="checkbox"]),
+  .field textarea {
+    font-size: 16px;
+  }
+}
+
+/* Larger touch targets for coarse pointers (iPhone Mini >= 40-44px) */
+@media (pointer: coarse) {
+  .topbar { --topbar-control-height: 42px; }
+  .btn-icon { width: 44px; height: 44px; }
+  .btn-icon-sm { width: 40px; height: 40px; }
+  .btn-icon-xs { width: 34px; height: 34px; }
+  .btn-sm { min-height: 36px; }
+  .chat-tab-close { width: 28px; height: 28px; }
+  .chat-item { min-height: 46px; padding: 8px 10px; }
+  .chat-item-del,
+  .chat-item-more { width: 40px; height: 40px; }
+  .drawer-tab, .toggle-chip { height: 42px; }
+  .drawer-action-btn { min-height: 40px; }
+  .output-action-btn { min-height: 40px; padding: 6px 11px; }
+  .icon-action-btn { width: 42px; height: 42px; padding: 0; }
+  .output-actions.assistant-actions { margin-left: 0; }
+  .user-msg-actions { margin-right: -11.5px; }
+  .sheet-action-btn, .sheet-model-row, .sheet-toggle-row { min-height: 46px; }
+  .code-copy { width: 38px; height: 36px; }
+  .composer-send-wrap { width: 44px; height: 44px; }
+  .composer-send-btn, .composer-queue-btn { width: 40px; height: 40px; }
+  .composer-lang-select { height: 40px; padding: 0 10px; }
+  .batch-lang-select, .batch-lang-custom { height: 40px; }
+  .scroll-bottom-btn { width: 44px; height: 44px; }
+  .status-dot-btn { width: 40px; height: 40px; }
+  .setting-help-btn { width: 38px; height: 38px; }
+}

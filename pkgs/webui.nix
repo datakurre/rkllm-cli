@@ -2,6 +2,9 @@
   lib,
   stdenv,
   fetchurl,
+  fetchNpmDeps,
+  nodejs,
+  npmHooks,
   elmPackages,
   esbuild,
 }:
@@ -25,6 +28,18 @@ let
     url = "https://registry.npmjs.org/unpdf/-/unpdf-3.1.0.tgz";
     hash = "sha256-6tw5rkwgDZ+IVyykhio5JxHZtaFmokJoHHBHAC09d60=";
   };
+
+  npmDeps = fetchNpmDeps {
+    name = "rkllm-webui-npm-deps";
+    src = lib.fileset.toSource {
+      root = ../webui;
+      fileset = lib.fileset.unions [
+        ../webui/package.json
+        ../webui/package-lock.json
+      ];
+    };
+    hash = "sha256-ry5jc+7AZJ6wsISU38qv7Yx3dExUuw/NeJ7n0Ns6ai8=";
+  };
 in
 stdenv.mkDerivation {
   pname = "rkllm-webui";
@@ -35,6 +50,10 @@ stdenv.mkDerivation {
     fileset = lib.fileset.unions [
       ../webui/elm.json
       ../webui/src
+      ../webui/styles
+      ../webui/package.json
+      ../webui/package-lock.json
+      ../webui/vite.config.mjs
       ../webui/index.html
       ../webui/app.js
       ../webui/sandbox.html
@@ -51,19 +70,29 @@ stdenv.mkDerivation {
     ];
   };
 
+  inherit npmDeps;
+
   nativeBuildInputs = [
     elmPackages.elm
     esbuild
+    nodejs
+    npmHooks.npmConfigHook
   ];
 
-  configurePhase = elmPackages.fetchElmDeps {
-    elmPackages = import ../webui/elm-srcs.nix;
-    elmVersion = elmPackages.elm.version;
-    registryDat = ../webui/registry.dat;
-  };
+  configurePhase = ''
+    runHook preConfigure
+    ${elmPackages.fetchElmDeps {
+      elmPackages = import ../webui/elm-srcs.nix;
+      elmVersion = elmPackages.elm.version;
+      registryDat = ../webui/registry.dat;
+    }}
+    runHook postConfigure
+  '';
 
   buildPhase = ''
     runHook preBuild
+
+    npm run build:css
 
     elm make src/Main.elm --optimize --output=elm.js
 
@@ -91,6 +120,7 @@ stdenv.mkDerivation {
     runHook preInstall
     mkdir -p $out/vendor/pyodide $out/vendor/docs
     cp index.html app.js sandbox.html elm.js manifest.webmanifest sw.js icon.svg icon-maskable.svg favicon.ico apple-touch-icon.png icon-192.png icon-512.png icon-maskable-512.png $out/
+    cp dist/style.css $out/style.css
     cp vendor/pyodide/pyodide-lock.json $out/vendor/pyodide/
     cp vendor/docs/docs-parser.js $out/vendor/docs/
     runHook postInstall

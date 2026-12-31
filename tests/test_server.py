@@ -1191,6 +1191,7 @@ def test_stream_cancellation_aborts_npu_before_releasing_lock():
 
 def test_webui_static_serving(tmp_path):
     (tmp_path / "index.html").write_text("<html>RKLLM PWA</html>", encoding="utf-8")
+    (tmp_path / "style.css").write_text("body { margin: 0; }", encoding="utf-8")
     (tmp_path / "elm.js").write_text("console.log('elm');", encoding="utf-8")
     (tmp_path / "manifest.webmanifest").write_text('{"name":"RKLLM"}', encoding="utf-8")
     (tmp_path / "sw.js").write_text("// sw", encoding="utf-8")
@@ -1220,6 +1221,7 @@ def test_webui_static_serving(tmp_path):
         for path, expected_ct, snippet in [
             ("/", "text/html", b"RKLLM PWA"),
             ("/index.html", "text/html", b"RKLLM PWA"),
+            ("/style.css", "text/css", b"body"),
             ("/elm.js", "application/javascript", b"elm"),
             ("/manifest.webmanifest", "application/manifest+json", b"RKLLM"),
             ("/sw.js", "application/javascript", b"// sw"),

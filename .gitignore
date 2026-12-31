@@ -6,3 +6,5 @@ pi-session-*.html
 result
 rkllm-transcript-*.md
 session-*.md
+webui/node_modules/
+webui/dist/

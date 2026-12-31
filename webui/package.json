@@ -1,0 +1,12 @@
+{
+  "name": "rkllm-webui",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:css": "vite build",
+    "watch:css": "vite build --watch"
+  },
+  "devDependencies": {
+    "vite": "^8.4.6"
+  }
+}

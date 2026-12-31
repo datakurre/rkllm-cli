@@ -2568,8 +2568,15 @@ def test_playwright_interactive_elements_and_webui_tool_guards(tmp_path):
     assert "extractTargetQueries" in pw_src
 
     index_html = (repo_root / "webui" / "index.html").read_text(encoding="utf-8")
+    assert '<link rel="stylesheet" href="/style.css" />' in index_html
+    assert "<style>" not in index_html
     assert '<script src="/app.js"></script>' in index_html
     assert "<script>" not in index_html
+
+    all_css = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in sorted((repo_root / "webui" / "styles").glob("*.css"))
+    )
 
     app_js = (repo_root / "webui" / "app.js").read_text(encoding="utf-8")
     assert "!availList.includes(name)" in app_js
@@ -2581,7 +2588,10 @@ def test_playwright_interactive_elements_and_webui_tool_guards(tmp_path):
         'if (name === "web_search")'
     )
 
-    main_elm = (repo_root / "webui" / "src" / "Main.elm").read_text(encoding="utf-8")
+    main_elm = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in sorted((repo_root / "webui" / "src").rglob("*.elm"))
+    )
     assert "hasDuplicateToolCallInTurn" in main_elm
     assert "isEmptyAbortedAssistant" in main_elm
     assert '"web_browse"' in main_elm
@@ -2611,7 +2621,8 @@ def test_playwright_interactive_elements_and_webui_tool_guards(tmp_path):
     assert "acceptedItemEls" in pw_src
     assert "each web_browse call opens a fresh page" in pw_src
     assert "@media print" not in index_html
-    assert "msg-cancelled-badge" in index_html
+    assert "@media print" not in all_css
+    assert "msg-cancelled-badge" in all_css
     assert "PrintMessage" not in main_elm
     assert "create_pdf" in main_elm
     assert "markdown_to_pdf" in main_elm
