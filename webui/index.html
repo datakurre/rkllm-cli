@@ -28,7 +28,10 @@
       --accent-strong-hover: #0270ab;
       --toggle-active-text: #38bdf8;
       --danger: #f87171;
+      --danger-text: #f87171;
       --ok: #34d399;
+      --ok-text: #34d399;
+      --link-color: #38bdf8;
       --warn: #fbbf24;
       --code-bg: #0b0f14;
       --radius: 14px;
@@ -51,7 +54,10 @@
       --accent-strong-hover: #075985;
       --toggle-active-text: #0369a1;
       --danger: #dc2626;
+      --danger-text: #b91c1c;
       --ok: #059669;
+      --ok-text: #047857;
+      --link-color: #0369a1;
       --warn: #b45309;
       --code-bg: #eaeef2;
     }
@@ -131,6 +137,7 @@
 
     button, input, select, textarea, summary, label {
       touch-action: manipulation;
+      -webkit-tap-highlight-color: transparent;
     }
 
     .icon {
@@ -157,7 +164,7 @@
       display: flex;
       flex-direction: column;
       padding-top: env(safe-area-inset-top);
-      padding-bottom: calc(env(safe-area-inset-bottom) * 0.5);
+      padding-bottom: env(safe-area-inset-bottom);
       overscroll-behavior: contain;
       transform: translateX(-100%);
       visibility: hidden;
@@ -1277,6 +1284,9 @@
     .messages {
       flex: 1;
       overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+      overscroll-behavior-y: contain;
+      scrollbar-width: thin;
       padding: 16px 16px 20px;
       display: flex;
       flex-direction: column;
@@ -1780,6 +1790,26 @@
     .bookmarks-toolbar input[type="search"] {
       flex: 1;
       min-width: 0;
+      height: 30px;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0 10px;
+      font: inherit;
+      font-size: 13px;
+      outline: none;
+    }
+
+    .bookmarks-toolbar input[type="search"]:focus {
+      border-color: var(--accent);
+    }
+
+    .bookmarks-toolbar .btn-sm {
+      height: 30px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
     }
 
     .bookmarks-list {
@@ -1888,14 +1918,7 @@
       white-space: pre-wrap;
     }
 
-    .msg.assistant .bubble {
-      background: transparent;
-      border: none;
-      border-radius: 0;
-      padding: 2px 2px 4px;
-      width: 100%;
-    }
-
+    .msg.assistant .bubble,
     .msg.assistant .bubble.bubble-tool {
       background: var(--bg-elev);
       border: 1px solid var(--border);
@@ -1905,15 +1928,16 @@
     }
 
     .msg.assistant .bubble:not(.bubble-tool) > .thinking-box {
-      background: var(--bg-elev);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 6px 10px;
+      background: transparent;
+      border: none;
+      border-radius: 0;
+      padding: 0 0 8px 0;
       margin-bottom: 10px;
+      border-bottom: 1px solid var(--border);
     }
 
     .msg.assistant .bubble:not(.bubble-tool) > .thinking-box summary {
-      padding: 2px 4px;
+      padding: 2px 0;
       margin: 0;
     }
 
@@ -1939,8 +1963,8 @@
     }
 
     .thinking-box summary, .tool-card summary {
-      padding: 4px 6px;
-      margin: 0 -6px;
+      padding: 2px 0;
+      margin: 0;
       border-radius: 7px;
       font-size: 12.5px;
       color: var(--text-muted);
@@ -1952,6 +1976,18 @@
       justify-content: space-between;
       gap: 8px;
       transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .tool-card summary {
+      display: grid;
+      grid-template-columns: 1fr auto auto;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .tool-card summary .tool-badge {
+      min-width: 52px;
+      text-align: center;
     }
 
     .thinking-box summary:hover, .tool-card summary:hover {
@@ -1973,7 +2009,7 @@
 
     @keyframes rkllm-shimmer {
       0%, 100% { opacity: 1; }
-      50% { opacity: 0.52; }
+      50% { opacity: 0.72; }
     }
 
     .tool-badge {
@@ -1982,17 +2018,17 @@
       padding: 1px 7px;
       border-radius: 999px;
       background: rgba(56, 189, 248, 0.14);
-      color: var(--accent);
+      color: var(--link-color);
     }
 
     .tool-badge.err {
       background: rgba(248, 113, 113, 0.16);
-      color: var(--danger);
+      color: var(--danger-text);
     }
 
     .tool-badge.ok {
       background: rgba(52, 211, 153, 0.16);
-      color: var(--ok);
+      color: var(--ok-text);
     }
 
     .thinking-content, .tool-body {
@@ -2042,12 +2078,13 @@
     }
 
     .output-action-btn:disabled {
-      opacity: 0.45;
+      opacity: 0.55;
       cursor: not-allowed;
     }
 
     .output-actions.assistant-actions {
       margin-top: 6px;
+      margin-left: -7.5px;
       padding-top: 0;
       border-top: none;
       gap: 2px;
@@ -2068,6 +2105,7 @@
       justify-content: flex-end;
       gap: 2px;
       margin-top: 2px;
+      margin-right: -7.5px;
     }
 
     .user-edit-box {
@@ -2454,7 +2492,7 @@
     }
 
     .output-action-btn.copied {
-      color: var(--ok);
+      color: var(--ok-text);
       border-color: rgba(52, 211, 153, 0.4);
     }
 
@@ -2677,7 +2715,7 @@
       margin: 14px 0;
     }
     .md-link {
-      color: var(--accent);
+      color: var(--link-color);
       text-decoration: underline;
       text-underline-offset: 2px;
     }
@@ -2685,6 +2723,8 @@
     .md-table-wrap {
       width: 100%;
       overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      overscroll-behavior-x: contain;
       margin: 10px 0 12px;
     }
     .md-table {
@@ -2807,7 +2847,7 @@
     }
 
     .composer-wrap {
-      padding: 8px 16px calc(10px + env(safe-area-inset-bottom) * 0.5);
+      padding: 8px 16px max(10px, env(safe-area-inset-bottom));
       background: var(--bg);
       border-top: 1px solid var(--border);
       flex-shrink: 0;
@@ -3597,7 +3637,16 @@
         font-size: 12.5px;
       }
       .composer-wrap {
-        padding: 6px 10px calc(5px + env(safe-area-inset-bottom) * 0.5);
+        padding: 6px 10px max(8px, env(safe-area-inset-bottom));
+      }
+      .toast-wrap {
+        bottom: calc(114px + env(safe-area-inset-bottom));
+      }
+      .batches-view {
+        padding: 10px 10px max(14px, env(safe-area-inset-bottom));
+      }
+      .batch-card {
+        padding: 12px;
       }
       .composer {
         padding: 8px 10px 6px;
@@ -3631,8 +3680,40 @@
       }
     }
 
+    @media (max-width: 420px) {
+      .topbar {
+        padding: calc(6px + env(safe-area-inset-top)) 8px 6px;
+        gap: 5px;
+      }
+      .topbar-left {
+        gap: 5px;
+      }
+      .topbar-right {
+        gap: 4px;
+      }
+      .topbar-model-pill {
+        padding: 0 9px;
+        font-size: 12px;
+      }
+      .queue-pill {
+        padding: 0 8px;
+        font-size: 11px;
+      }
+      .msg.user .bubble {
+        max-width: 90%;
+      }
+    }
+
     :root.keyboard-open .composer-wrap {
       padding-bottom: 6px;
+    }
+
+    :root.keyboard-open .composer textarea {
+      max-height: 28dvh;
+    }
+
+    :root.keyboard-open .toast-wrap {
+      bottom: 114px;
     }
 
     /* Prevent iOS Safari / mobile browser auto-zoom when focusing form controls */
@@ -3642,33 +3723,43 @@
       .chat-search-input,
       .sheet-rename-input,
       .model-select,
+      .settings-model-select,
+      .composer-lang-select,
+      .composer-batch-select,
+      .composer-batch-input,
+      .batch-lang-select,
+      .batch-lang-custom,
       .field input:not([type="checkbox"]),
       .field textarea {
         font-size: 16px;
       }
     }
 
-    /* Larger touch targets for coarse pointers */
+    /* Larger touch targets for coarse pointers (iPhone Mini >= 40-44px) */
     @media (pointer: coarse) {
-      .topbar { --topbar-control-height: 38px; }
-      .btn-icon { width: 40px; height: 40px; }
-      .btn-icon-sm { width: 34px; height: 34px; }
-      .btn-icon-xs { width: 30px; height: 30px; }
-      .chat-tab-close { width: 26px; height: 26px; }
-      .chat-item { min-height: 44px; padding: 8px 10px; }
+      .topbar { --topbar-control-height: 42px; }
+      .btn-icon { width: 44px; height: 44px; }
+      .btn-icon-sm { width: 40px; height: 40px; }
+      .btn-icon-xs { width: 34px; height: 34px; }
+      .chat-tab-close { width: 28px; height: 28px; }
+      .chat-item { min-height: 46px; padding: 8px 10px; }
       .chat-item-del,
-      .chat-item-more { width: 34px; height: 34px; }
-      .drawer-tab, .toggle-chip { height: 38px; }
-      .output-action-btn { min-height: 34px; padding: 5px 10px; }
-      .icon-action-btn { width: 38px; height: 38px; padding: 0; }
+      .chat-item-more { width: 40px; height: 40px; }
+      .drawer-tab, .toggle-chip { height: 42px; }
+      .drawer-action-btn { min-height: 40px; }
+      .output-action-btn { min-height: 40px; padding: 6px 11px; }
+      .icon-action-btn { width: 42px; height: 42px; padding: 0; }
+      .output-actions.assistant-actions { margin-left: -11.5px; }
+      .user-msg-actions { margin-right: -11.5px; }
       .sheet-action-btn, .sheet-model-row, .sheet-toggle-row { min-height: 46px; }
-      .code-copy { width: 34px; height: 32px; }
-      .composer-send-wrap { width: 42px; height: 42px; }
-      .composer-send-btn, .composer-queue-btn { width: 34px; height: 34px; }
-      .composer-lang-select { height: 34px; padding: 0 10px; }
-      .scroll-bottom-btn { width: 42px; height: 42px; }
-      .status-dot-btn { width: 36px; height: 36px; }
-      .setting-help-btn { width: 32px; height: 32px; }
+      .code-copy { width: 38px; height: 36px; }
+      .composer-send-wrap { width: 44px; height: 44px; }
+      .composer-send-btn, .composer-queue-btn { width: 40px; height: 40px; }
+      .composer-lang-select { height: 40px; padding: 0 10px; }
+      .batch-lang-select, .batch-lang-custom { height: 40px; }
+      .scroll-bottom-btn { width: 44px; height: 44px; }
+      .status-dot-btn { width: 40px; height: 40px; }
+      .setting-help-btn { width: 38px; height: 38px; }
     }
 
     /* --- Batches Navigation Pill & Workspace --- */
