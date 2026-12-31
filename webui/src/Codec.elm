@@ -215,6 +215,7 @@ messageDecoder =
         |> andMap (optionalField "batchId" (Decode.nullable Decode.string) Nothing)
         |> andMap (optionalField "cancelled" Decode.bool False)
         |> andMap (optionalField "thinkingMs" Decode.int 0)
+        |> andMap (optionalField "model" (Decode.nullable Decode.string) Nothing)
 
 
 roleDecoder : Decoder Role
@@ -731,6 +732,7 @@ encodeTranscriptExport fmt conv model =
                 , ( "toolElapsedMs", Encode.int m.toolElapsedMs )
                 , ( "cancelled", Encode.bool m.cancelled )
                 , ( "thinkingMs", Encode.int m.thinkingMs )
+                , ( "model", Maybe.map Encode.string m.model |> Maybe.withDefault Encode.null )
                 , ( "imageCount", Encode.int (List.length m.images) )
                 , ( "stats"
                   , case m.stats of
@@ -980,6 +982,7 @@ encodeMessage m =
           )
         , ( "cancelled", Encode.bool m.cancelled )
         , ( "thinkingMs", Encode.int m.thinkingMs )
+        , ( "model", Maybe.map Encode.string m.model |> Maybe.withDefault Encode.null )
         , ( "stats"
           , case m.stats of
                 Just st ->

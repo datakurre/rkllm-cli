@@ -400,6 +400,11 @@ def list_available_web_search_services(
     return out
 
 
+_BROWSE_INSPECT_HINT = (
+    " To inspect [Interactive elements] on the page first, call web_browse with only 'url' (omit 'actions')."
+)
+
+
 def normalize_web_fetch_actions(
     actions: list[dict[str, Any]] | None,
 ) -> list[dict[str, Any]]:
@@ -407,7 +412,9 @@ def normalize_web_fetch_actions(
     if not actions:
         return []
     if not isinstance(actions, list):
-        raise WebFetchError("actions must be a JSON array.", status_code=400)
+        raise WebFetchError(
+            "actions must be a JSON array." + _BROWSE_INSPECT_HINT, status_code=400
+        )
     if len(actions) > MAX_WEB_FETCH_ACTIONS:
         raise WebFetchError(
             f"Too many actions ({len(actions)}); maximum allowed is {MAX_WEB_FETCH_ACTIONS}.",
@@ -417,19 +424,22 @@ def normalize_web_fetch_actions(
     for idx, raw in enumerate(actions):
         if not isinstance(raw, dict):
             raise WebFetchError(
-                f"Action #{idx + 1} must be an object.", status_code=400
+                f"Action #{idx + 1} must be an object." + _BROWSE_INSPECT_HINT,
+                status_code=400,
             )
         atype = str(raw.get("type") or "").strip().lower()
         if atype not in ALLOWED_WEB_FETCH_ACTIONS:
             raise WebFetchError(
-                f"Unsupported action type '{atype}' at step #{idx + 1}; expected one of: {', '.join(ALLOWED_WEB_FETCH_ACTIONS)}.",
+                f"Unsupported action type '{atype}' at step #{idx + 1}; expected one of: {', '.join(ALLOWED_WEB_FETCH_ACTIONS)}."
+                + _BROWSE_INSPECT_HINT,
                 status_code=400,
             )
         if atype in ("fill", "select"):
             target = str(raw.get("target") or "").strip()
             if not target:
                 raise WebFetchError(
-                    f"Action #{idx + 1} ('{atype}') requires a non-empty 'target'.",
+                    f"Action #{idx + 1} ('{atype}') requires a non-empty 'target'."
+                    + _BROWSE_INSPECT_HINT,
                     status_code=400,
                 )
             if len(target) > 200:
@@ -439,7 +449,8 @@ def normalize_web_fetch_actions(
                 )
             if raw.get("value") is None:
                 raise WebFetchError(
-                    f"Action #{idx + 1} ('{atype}') requires a 'value'.",
+                    f"Action #{idx + 1} ('{atype}') requires a 'value'."
+                    + _BROWSE_INSPECT_HINT,
                     status_code=400,
                 )
             value = str(raw.get("value"))
@@ -453,7 +464,8 @@ def normalize_web_fetch_actions(
             target = str(raw.get("target") or "").strip()
             if not target:
                 raise WebFetchError(
-                    f"Action #{idx + 1} ('click') requires a non-empty 'target'.",
+                    f"Action #{idx + 1} ('click') requires a non-empty 'target'."
+                    + _BROWSE_INSPECT_HINT,
                     status_code=400,
                 )
             if len(target) > 200:
@@ -1204,6 +1216,13 @@ class _ReadableHTMLParser(HTMLParser):
         self._nav_links: list[tuple[str, str]] = []
         self._title_parts: list[str] = []
         self._parts: list[str] = []
+        self._in_tr = False
+        self._tr_cell_count = 0
+
+    @staticmethod
+    def _ensure_part_space(parts: list[str]) -> None:
+        if parts and not parts[-1].endswith((" ", "\n", "\t")):
+            parts.append(" ")
 
     @staticmethod
     def _strip_fragment(url: str) -> str:
@@ -1236,6 +1255,28 @@ class _ReadableHTMLParser(HTMLParser):
                 self._nav_depth += 1
             return
         if self._skip_depth > 0:
+            if self._in_nav_link and t in (
+                "div",
+                "span",
+                "p",
+                "br",
+                "time",
+                "small",
+                "strong",
+                "em",
+                "b",
+                "i",
+                "h1",
+                "h2",
+                "h3",
+                "h4",
+                "h5",
+                "h6",
+                "li",
+                "td",
+                "th",
+            ):
+                self._ensure_part_space(self._nav_link_text_parts)
             if (
                 self._nav_depth > 0
                 and t == "a"
@@ -1254,6 +1295,9 @@ class _ReadableHTMLParser(HTMLParser):
                     self._nav_link_url = resolved
                     self._nav_link_text_parts = []
             return
+        if self._in_link and t != "a":
+            self._ensure_part_space(self._link_text_parts)
+            return
         if t == "title":
             self._in_title = True
         elif t == "a" and not self._in_link:
@@ -1270,6 +1314,18 @@ class _ReadableHTMLParser(HTMLParser):
             self._parts.append("\n")
         elif t == "li":
             self._parts.append("\n- ")
+        elif t == "tr":
+            self._in_tr = True
+            self._tr_cell_count = 0
+            self._parts.append("\n")
+        elif t in ("td", "th"):
+            if self._tr_cell_count > 0:
+                self._parts.append(" | ")
+            self._tr_cell_count += 1
+        elif t == "dt":
+            self._parts.append("\n")
+        elif t == "dd":
+            self._parts.append(": ")
         elif t == "pre":
             self._in_pre = True
             self._parts.append("\n\n```\n")
@@ -1311,6 +1367,9 @@ class _ReadableHTMLParser(HTMLParser):
                     self._seen_urls.add(link_url)
                     self._nav_links.append((link_text.replace("]", "\\]"), link_url))
             return
+        if self._in_link and t != "a":
+            self._ensure_part_space(self._link_text_parts)
+            return
         if t == "title":
             self._in_title = False
         elif t == "a" and self._in_link:
@@ -1330,6 +1389,12 @@ class _ReadableHTMLParser(HTMLParser):
                 self._seen_urls.add(link_url)
             elif link_text:
                 self._parts.append(link_text)
+        elif t == "tr":
+            self._in_tr = False
+            self._tr_cell_count = 0
+            self._parts.append("\n")
+        elif t in ("td", "th"):
+            pass
         elif t in ("h1", "h2", "h3", "h4", "h5", "h6"):
             self._parts.append("\n\n")
         elif t == "pre":
@@ -1370,9 +1435,32 @@ class _ReadableHTMLParser(HTMLParser):
     @property
     def markdown(self) -> str:
         raw = "".join(self._parts)
-        # Clean spaces around newlines, drop empty list bullets, and collapse blank lines
+        # Clean spaces around newlines, drop empty list bullets, and collapse repeated boilerplate placeholders
         lines = [line.rstrip() for line in raw.splitlines()]
-        cleaned = "\n".join(lines)
+        deduped: list[str] = []
+        placeholder_counts: dict[str, int] = {}
+        last_non_empty = ""
+        for line in lines:
+            stripped = line.strip()
+            if not stripped:
+                deduped.append("")
+                continue
+            is_boilerplate_candidate = (
+                len(stripped) >= 15
+                and not stripped.startswith(("#", "- ", "|", "`"))
+                and not any(ch.isdigit() for ch in stripped)
+                and any(ch.isalpha() for ch in stripped)
+            )
+            if is_boilerplate_candidate:
+                if stripped == last_non_empty:
+                    continue
+                cnt = placeholder_counts.get(stripped, 0) + 1
+                placeholder_counts[stripped] = cnt
+                if cnt > 2:
+                    continue
+            last_non_empty = stripped
+            deduped.append(line)
+        cleaned = "\n".join(deduped)
         cleaned = re.sub(r"(?m)^\s*-\s*$", "", cleaned)
         cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
         return cleaned.strip()
@@ -2764,16 +2852,52 @@ def safe_web_fetch(
             resolver=resolver,
         )
 
-    final_url, status, content_type, body = fetch_public_bytes(
-        url,
-        allowed_content_types=ALLOWED_CONTENT_TYPES,
-        max_bytes=max_bytes,
-        timeout=timeout,
-        max_redirects=max_redirects,
-        resolver=resolver,
-        connection_factory=connection_factory,
-        allowed_hosts=norm_allowed,
+    can_use_browser = browser_fetcher is not None or (
+        connection_factory is None and find_playwright_fetch_binary() is not None
     )
+    try:
+        final_url, status, content_type, body = fetch_public_bytes(
+            url,
+            allowed_content_types=ALLOWED_CONTENT_TYPES,
+            max_bytes=max_bytes,
+            timeout=timeout,
+            max_redirects=max_redirects,
+            resolver=resolver,
+            connection_factory=connection_factory,
+            allowed_hosts=norm_allowed,
+        )
+    except WebFetchError as exc:
+        if exc.status_code == 413 and eff_mode == "auto" and can_use_browser:
+            logger.info(
+                "HTTP fetch for %s exceeded size cap (%s); falling back to headless browser.",
+                url,
+                exc.message,
+            )
+            if browser_fetcher is not None:
+                return _invoke_browser_fetcher(
+                    browser_fetcher,
+                    url,
+                    max_chars=clamped_chars,
+                    max_bytes=max_bytes,
+                    timeout=max(timeout, DEFAULT_BROWSER_TIMEOUT_S),
+                    max_redirects=max_redirects,
+                    actions=[],
+                    query=query,
+                    allowed_hosts=norm_allowed,
+                    resolver=resolver,
+                )
+            return fetch_with_playwright(
+                url,
+                max_chars=clamped_chars,
+                max_bytes=max_bytes,
+                timeout=max(timeout, DEFAULT_BROWSER_TIMEOUT_S),
+                max_redirects=max_redirects,
+                actions=[],
+                query=query,
+                allowed_hosts=norm_allowed,
+                resolver=resolver,
+            )
+        raise
     mime = content_type.split(";", 1)[0].strip().lower()
     raw_text = _decode_body_text(body, content_type)
     nav_links: list[tuple[str, str]] = []
@@ -2791,9 +2915,6 @@ def safe_web_fetch(
         and mime in ("text/html", "application/xhtml+xml")
         and _needs_browser_render(raw_text, text)
     ):
-        can_use_browser = browser_fetcher is not None or (
-            connection_factory is None and find_playwright_fetch_binary() is not None
-        )
         if can_use_browser:
             try:
                 if browser_fetcher is not None:

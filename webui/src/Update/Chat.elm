@@ -142,6 +142,7 @@ sendPreparedPrompt forceScroll effectiveContent photos model =
             , batchId = Nothing
             , cancelled = False
             , thinkingMs = 0
+            , model = Nothing
             }
 
         assistantMsg =
@@ -407,12 +408,20 @@ launchAssistantStream forceScroll placeholderId model =
                 , offline = False
                 }
 
+            maybeModelName =
+                if String.isEmpty modelName then
+                    Nothing
+
+                else
+                    Just modelName
+
             updatedModel =
                 { model
                     | streaming = False
                     , nextConvSeq = model.nextConvSeq + 1
                     , statusNotice = trimNotice
                 }
+                    |> updateConvMessage conv.id placeholderId (\m -> { m | model = maybeModelName })
                     |> setConvPendingJob conv.id (Just pending)
 
             jobPayload =
@@ -429,8 +438,16 @@ launchAssistantStream forceScroll placeholderId model =
 
     else
         let
+            maybeModelName =
+                if String.isEmpty modelName then
+                    Nothing
+
+                else
+                    Just modelName
+
             updatedModel =
                 { model | streaming = True, statusNotice = trimNotice }
+                    |> updateConvMessage conv.id placeholderId (\m -> { m | model = maybeModelName })
         in
         ( updatedModel
         , Cmd.batch [ persist updatedModel, startStream streamReq, scrollBottom forceScroll ]
@@ -484,6 +501,7 @@ applyServerToolTurn convId seq turn model =
                             , batchId = Nothing
                             , cancelled = False
                             , thinkingMs = 0
+                            , model = Nothing
                             }
                         )
                         turn.toolResults
@@ -491,8 +509,23 @@ applyServerToolTurn convId seq turn model =
                 nextAssistantId =
                     model.nextMsgId + List.length toolMsgs
 
-                nextAssistantMsg =
+                activeModelTag =
+                    case model.health of
+                        HealthOk h ->
+                            if String.isEmpty h.model then
+                                Nothing
+
+                            else
+                                Just h.model
+
+                        _ ->
+                            Nothing
+
+                nextAssistantBase =
                     emptyAssistantMessage nextAssistantId
+
+                nextAssistantMsg =
+                    { nextAssistantBase | model = activeModelTag }
 
                 updatedModel =
                     { model
@@ -1238,6 +1271,7 @@ appendToolResultMessage res model =
             , batchId = Nothing
             , cancelled = False
             , thinkingMs = 0
+            , model = Nothing
             }
 
         updatedConvs =

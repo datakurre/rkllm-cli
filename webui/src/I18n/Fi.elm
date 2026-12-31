@@ -684,6 +684,13 @@ translations =
     , batchComposerPlaceholder = "Valinnainen ohje kohdetta kohden…"
     , batchStartBtnTitle = "Lähetä tiedostot ja käynnistä eräajo"
     , batchUrlHint = \n -> String.fromInt n ++ " URL-osoitetta havaittu"
+    , parallelChatQueueWarning =
+        \n ->
+            if n == 1 then
+                "Toinen keskustelu on käynnissä NPU:lla — rinnakkainen keskustelu jää jonoon ja tyhjentää KV-välimuistin."
+
+            else
+                String.fromInt n ++ " muuta keskustelua on käynnissä NPU:lla — rinnakkainen keskustelu jää jonoon ja tyhjentää KV-välimuistin."
     , batchRunUrlsBtn = "Aja URL-eräajo"
     , batchImagesZipBtn = "Kuvat ZIP"
     , batchImagesZipTitle = "Lataa alkuperäiset kuvat päivitetyillä EXIF/XMP-metatiedoilla"

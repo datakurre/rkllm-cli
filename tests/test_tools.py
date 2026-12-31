@@ -3389,3 +3389,101 @@ def test_server_web_search_services_ordering_and_params(tmp_path):
     assert captured_calls[0]["topic"] == "news"
     assert captured_calls[0]["region"] == "fi-fi"
     assert captured_calls[0]["services"] == ["bing_web", "ddg"]
+
+
+def test_html_table_cells_link_spacing_and_placeholder_dedup():
+    from rkllm.web_fetch import extract_readable_text
+
+    html = (
+        "<html><head><title>Aikataulut</title></head><body>"
+        "<table>"
+        "<tr><th>Aika</th><th>Juna</th><th>Päätepiste</th><th>Raide</th></tr>"
+        "<tr><td>09:14</td><td>IC21</td><td>Oulu</td><td>1</td></tr>"
+        "<tr><td>12:53</td><td>S33</td><td>Oulu</td><td>1</td></tr>"
+        "</table>"
+        '<a href="https://example.com/news"><span>Lukijan mielipide</span><span>Asuminen</span><time>10:15</time></a>'
+        + "".join("<p>Tietoa ei ole vielä lähdetty hakemaan</p>" for _ in range(20))
+        + "</body></html>"
+    ).encode("utf-8")
+    title, md = extract_readable_text(html, "text/html; charset=utf-8")
+    assert title == "Aikataulut"
+    assert "Aika | Juna | Päätepiste | Raide" in md
+    assert "09:14 | IC21 | Oulu | 1" in md
+    assert "12:53 | S33 | Oulu | 1" in md
+    assert "[Lukijan mielipide Asuminen 10:15](https://example.com/news)" in md
+    assert md.count("Tietoa ei ole vielä lähdetty hakemaan") <= 2
+
+
+def test_web_browse_action_validation_includes_inspect_hint():
+    from rkllm.web_fetch import normalize_web_fetch_actions
+    from rkllm.web_fetch import WebFetchError
+
+    with pytest.raises(WebFetchError) as exc_info:
+        normalize_web_fetch_actions([{"type": "fill", "target": "", "value": "Ylivieska"}])
+    assert "only 'url'" in exc_info.value.message
+    assert "[Interactive elements]" in exc_info.value.message
+
+
+def test_web_fetch_413_auto_falls_back_to_browser():
+    from rkllm.web_fetch import safe_web_fetch
+    from rkllm.web_fetch import WebFetchResult
+
+    oversized_body = b"<html><body>" + (b"x" * 2048) + b"</body></html>"
+
+    class _HugeResp:
+        status = 200
+
+        def __init__(self):
+            self._offset = 0
+
+        def getheader(self, name, default=None):
+            if name.lower() == "content-type":
+                return "text/html; charset=utf-8"
+            return default
+
+        def read(self, n=-1):
+            if self._offset >= len(oversized_body):
+                return b""
+            end = len(oversized_body) if n < 0 else self._offset + n
+            chunk = oversized_body[self._offset : end]
+            self._offset = end
+            return chunk
+
+    class _FakeConn:
+        sock = None
+
+        def request(self, *args, **kwargs):
+            pass
+
+        def getresponse(self):
+            return _HugeResp()
+
+        def close(self):
+            pass
+
+    browser_calls = []
+
+    def fake_browser(url, **_kwargs):
+        browser_calls.append(url)
+        return WebFetchResult(
+            url=url,
+            final_url=url,
+            status=200,
+            content_type="text/html",
+            title="Uusimmat",
+            content="Headline 1",
+            truncated=False,
+            rendered_with="browser",
+        )
+
+    res = safe_web_fetch(
+        "https://example.com/uusimmat/",
+        mode="auto",
+        max_bytes=512,
+        resolver=lambda host, port, *a, **kw: [(2, 1, 6, "", ("93.184.216.34", port))],
+        connection_factory=lambda *a, **kw: _FakeConn(),
+        browser_fetcher=fake_browser,
+    )
+    assert browser_calls == ["https://example.com/uusimmat/"]
+    assert res.rendered_with == "browser"
+    assert res.content == "Headline 1"

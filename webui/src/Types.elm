@@ -238,6 +238,7 @@ type alias ChatMessage =
     , batchId : Maybe String
     , cancelled : Bool
     , thinkingMs : Int
+    , model : Maybe String
     }
 
 

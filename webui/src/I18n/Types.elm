@@ -448,6 +448,7 @@ type alias Translations =
     , batchComposerPlaceholder : String
     , batchStartBtnTitle : String
     , batchUrlHint : Int -> String
+    , parallelChatQueueWarning : Int -> String
     , batchRunUrlsBtn : String
     , batchImagesZipBtn : String
     , batchImagesZipTitle : String

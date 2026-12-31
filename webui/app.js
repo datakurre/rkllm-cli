@@ -2007,7 +2007,8 @@
             return;
           }
 
-          lines.push("### " + num + ". " + (L.assistant || "Assistant"));
+          const modelSuffix = m.model ? " (`" + m.model + "`)" : "";
+          lines.push("### " + num + ". " + (L.assistant || "Assistant") + modelSuffix);
           lines.push("");
           if (m.reasoning && m.reasoning.trim()) {
             lines.push("<details>");
@@ -3460,8 +3461,12 @@
         activeJobStreams.delete(convId);
       }
 
-      async function attachJobStream({ convId, messageId, jobId, afterSeq, apiKey, retryDelayMs }) {
+      async function attachJobStream({ convId, messageId, jobId, afterSeq, apiKey, retryDelayMs, force }) {
         if (!convId || !jobId) return;
+        const existing = activeJobStreams.get(convId);
+        if (!force && existing && existing.jobId === jobId && !existing.closed && !existing.retryTimer) {
+          return;
+        }
         closeLocalJobStream(convId);
 
         const controller = new AbortController();
@@ -3656,6 +3661,7 @@
             app.ports.onJobEvent.send({ type: "disconnected", convId, messageId, jobId });
             const nextDelay = Math.min(12000, Math.round(state.retryDelayMs * 1.5));
             state.retryTimer = setTimeout(() => {
+              state.retryTimer = null;
               if (state.closed || activeJobStreams.get(convId) !== state) return;
               if (document.visibilityState === "hidden" || navigator.onLine === false) return;
               attachJobStream({
@@ -3664,7 +3670,8 @@
                 jobId,
                 afterSeq: state.lastSeq,
                 apiKey: state.apiKey,
-                retryDelayMs: nextDelay
+                retryDelayMs: nextDelay,
+                force: true
               });
             }, state.retryDelayMs);
           }
@@ -3959,12 +3966,24 @@
         }, delay);
       }
 
+      let reconnectDebounceTimer = null;
+      function emitReconnectDebounced() {
+        if (!app.ports.onReconnect) return;
+        if (reconnectDebounceTimer) return;
+        reconnectDebounceTimer = setTimeout(() => {
+          reconnectDebounceTimer = null;
+          if (app.ports.onReconnect) {
+            app.ports.onReconnect.send(null);
+          }
+        }, 400);
+      }
+
       if ("serviceWorker" in navigator) {
         navigator.serviceWorker.addEventListener("message", (event) => {
           if (event.data && event.data.type === "rkllm-outbox-sync") {
             pollHealthOnce().then((ok) => {
-              if (ok && app.ports.onReconnect) {
-                app.ports.onReconnect.send(null);
+              if (ok) {
+                emitReconnectDebounced();
               }
             });
           }
@@ -3975,9 +3994,7 @@
         if (document.visibilityState === "visible") {
           emitClockTick();
           pollHealthOnce().then(() => scheduleHealthPoll(false));
-          if (app.ports.onReconnect) {
-            app.ports.onReconnect.send(null);
-          }
+          emitReconnectDebounced();
         } else if (healthPollTimer) {
           clearTimeout(healthPollTimer);
           healthPollTimer = null;
@@ -3987,9 +4004,7 @@
       window.addEventListener("online", () => {
         log("browser online; refreshing health and reattaching jobs");
         pollHealthOnce().then(() => scheduleHealthPoll(true));
-        if (app.ports.onReconnect) {
-          app.ports.onReconnect.send(null);
-        }
+        emitReconnectDebounced();
       });
 
       window.addEventListener("offline", () => {

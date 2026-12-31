@@ -817,3 +817,27 @@ def test_private_mode_bookmark_allowlist_and_enforcement(tmp_path):
             assert nw_tr1["ok"] is False and "no-web" in nw_tr1["output"].lower()
 
     asyncio.run(server_scenario())
+
+
+def test_bookmark_store_ignores_weak_description_only_matches(tmp_path):
+    store = BookmarkStore(bookmarks_dir=tmp_path / "bm", persist_to_disk=False)
+    vr, _ = store.upsert(
+        url="https://junalahdot.fi",
+        title="VR Train Departures",
+        description="This service displays the next scheduled train departures from specific Finnish railway stations, including track numbers and destination directions.",
+        tags=[
+            "junalahdot",
+            "vr trains",
+            "train schedule",
+            "ylivieska",
+            "finland railways",
+            "departure times",
+        ],
+    )
+
+    # Unrelated FMI weather query sharing only generic words ("Finnish", "services") must not match
+    assert store.search("fmi.fi Finnish Meteorological Institute services") == []
+
+    # Relevant train schedule query for Ylivieska still matches strongly
+    hits = store.search("Ylivieska rautatieasema junat aikataulut")
+    assert hits and hits[0].bookmark.id == vr.id

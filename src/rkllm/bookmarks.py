@@ -39,6 +39,8 @@ _STOPWORDS = frozenset(
         "fi",
         "for",
         "from",
+        "home",
+        "homepage",
         "how",
         "http",
         "https",
@@ -49,11 +51,15 @@ _STOPWORDS = frozenset(
         "ja",
         "net",
         "of",
+        "official",
         "on",
+        "online",
         "or",
         "org",
         "page",
         "se",
+        "service",
+        "services",
         "site",
         "tai",
         "the",
@@ -669,11 +675,14 @@ class BookmarkStore:
 
             lexical_num = 0.0
             matched_q_tokens = 0
+            matched_primary_tokens = 0
             for qt in set(q_tokens):
                 t_m = _field_token_match(qt, entry.title_tokens)
                 g_m = _field_token_match(qt, entry.tag_tokens)
                 u_m = _field_token_match(qt, entry.url_tokens)
                 d_m = _field_token_match(qt, entry.desc_tokens)
+                if max(t_m, g_m, u_m) > 0.0:
+                    matched_primary_tokens += 1
                 best_weighted = max(3.0 * t_m, 2.6 * g_m, 2.0 * u_m, 1.4 * d_m)
                 if best_weighted > 0.0:
                     matched_q_tokens += 1
@@ -683,14 +692,27 @@ class BookmarkStore:
                         best_weighted + 0.15 * (field_sum - best_weighted)
                     )
 
+            coverage = (
+                (matched_q_tokens / len(set(q_tokens))) if q_tokens else 0.0
+            )
             lexical_score = (lexical_num / idf_denom) if q_tokens else 0.0
             if q_tokens and matched_q_tokens > 0:
-                coverage = matched_q_tokens / len(set(q_tokens))
-                lexical_score *= 0.65 + 0.35 * coverage
+                lexical_score *= 0.55 + 0.45 * coverage
 
             tri_sim = _cosine_counter(
                 q_trigrams, q_tri_norm, entry.trigrams, entry.trigram_norm
             )
+
+            # Avoid weak description-only false positives on multi-token queries
+            # (e.g. a shared country adjective like "Finnish" in a description).
+            if (
+                host_bonus == 0.0
+                and matched_primary_tokens == 0
+                and len(set(q_tokens)) >= 2
+                and coverage < 0.5
+                and tri_sim < 0.35
+            ):
+                continue
 
             # Require either some lexical/host signal or decent trigram similarity
             score = lexical_score + 0.85 * tri_sim + host_bonus

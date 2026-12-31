@@ -684,6 +684,13 @@ translations =
     , batchComposerPlaceholder = "Optional instructions per item…"
     , batchStartBtnTitle = "Upload files and start batch"
     , batchUrlHint = \n -> String.fromInt n ++ " URLs detected"
+    , parallelChatQueueWarning =
+        \n ->
+            if n == 1 then
+                "Another chat is running on the NPU — starting a parallel chat will queue and evict KV cache."
+
+            else
+                String.fromInt n ++ " other chats are running on the NPU — starting a parallel chat will queue and evict KV cache."
     , batchRunUrlsBtn = "Run URL batch"
     , batchImagesZipBtn = "Images ZIP"
     , batchImagesZipTitle = "Download original images with updated EXIF/XMP metadata"

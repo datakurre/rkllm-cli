@@ -211,6 +211,7 @@ openBatchInChat batchId model =
                     , batchId = Just batchId
                     , cancelled = False
                     , thinkingMs = 0
+                    , model = Nothing
                     }
 
                 newConv =
@@ -344,6 +345,7 @@ handleBatchEvent rawVal model =
                             , batchId = Nothing
                             , cancelled = False
                             , thinkingMs = 0
+                            , model = Nothing
                             }
 
                         batchMsg =
@@ -364,6 +366,7 @@ handleBatchEvent rawVal model =
                             , batchId = Just detail.summary.batchId
                             , cancelled = False
                             , thinkingMs = 0
+                            , model = Nothing
                             }
 
                         updatedConvs =

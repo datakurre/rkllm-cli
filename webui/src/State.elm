@@ -151,6 +151,13 @@ isAnyConvPending model =
     List.any (\c -> c.pendingJob /= Nothing) model.conversations
 
 
+otherPendingChatCount : Model -> Int
+otherPendingChatCount model =
+    model.conversations
+        |> List.filter (\c -> c.id /= model.activeId && c.pendingJob /= Nothing)
+        |> List.length
+
+
 defaultPhotoPromptFor : Model -> String
 defaultPhotoPromptFor model =
     case model.settings.promptLanguage of
@@ -206,6 +213,7 @@ emptyAssistantMessage msgId =
     , batchId = Nothing
     , cancelled = False
     , thinkingMs = 0
+    , model = Nothing
     }
 
 

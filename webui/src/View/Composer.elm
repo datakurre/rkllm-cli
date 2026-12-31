@@ -9,7 +9,7 @@ import I18n
 import Icons
 import Msg exposing (Msg(..))
 import Shortcuts exposing (armedShortcutBlockedReason)
-import State exposing (activeConversation, activeLang, activeTranslations, activePendingJob, allModelCapabilities, canUseChatForStaged, detectBareUrls, effectiveBatchLanguage, hasActiveCapabilities, inferPresetForStaged, isBatchModeActive, isBatchesEnabled, isBusy, preferredModelForBatch, preferredVisionModel, serverCaps)
+import State exposing (activeConversation, activeLang, activeTranslations, activePendingJob, allModelCapabilities, canUseChatForStaged, detectBareUrls, effectiveBatchLanguage, hasActiveCapabilities, inferPresetForStaged, isBatchModeActive, isBatchesEnabled, isBusy, otherPendingChatCount, preferredModelForBatch, preferredVisionModel, serverCaps)
 import Types exposing (..)
 import View.Common exposing (onEnterSend, onQueuedEditKeyDown)
 import View.Modals exposing (viewArmedShortcutBar)
@@ -42,6 +42,9 @@ viewComposer model =
 
             else
                 []
+
+        otherPendingCount =
+            otherPendingChatCount model
 
         composerPlaceholder =
             if batchMode then
@@ -79,6 +82,18 @@ viewComposer model =
 
             Nothing ->
                 text ""
+        , if not (isBusy model) && otherPendingCount > 0 then
+            div
+                [ Attr.class "status-notice"
+                , Attr.attribute "role" "status"
+                , Attr.attribute "aria-live" "polite"
+                ]
+                [ Icons.info 13
+                , span [ Attr.class "status-notice-text" ] [ text (t.parallelChatQueueWarning otherPendingCount) ]
+                ]
+
+          else
+            text ""
         , viewQueuedPromptsBar model
         , viewArmedShortcutBar model
         , if not (List.isEmpty detectedUrls) then
