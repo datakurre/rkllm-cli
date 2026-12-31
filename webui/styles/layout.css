@@ -81,6 +81,7 @@
 .toggle-chip {
   flex: 1 1 0;
   min-width: 0;
+  overflow: hidden;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -97,6 +98,15 @@
   font-weight: 500;
   cursor: pointer;
   transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.toggle-chip > svg {
+  flex-shrink: 0;
+}
+
+.toggle-chip > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .toggle-chip:hover {
@@ -471,10 +481,6 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-}
-
-.sidebar-footer-pills .topbar-model-pill {
-  max-width: 100%;
 }
 
 .drawer-status {

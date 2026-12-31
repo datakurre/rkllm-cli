@@ -12,7 +12,7 @@ import Set
 import State exposing (activeConversation, activeLang, activeTranslations, allModelCapabilities, canSwitchChat, conversationTitle, effectiveSearchServices, interactiveModelEntries, isAllowAllTools, isAnyConvPending, isApiKeyRequired, isBatchesEnabled, isBusy, serverCaps, sidebarBrandTitle)
 import Types exposing (..)
 import View.Batch exposing (viewDrawerBatches)
-import View.Topbar exposing (viewContextBadge, viewModelPill, viewQueuePill)
+import View.Topbar exposing (viewContextBadge, viewQueuePill)
 
 
 viewStatusDotButton : Model -> Html Msg
@@ -137,29 +137,6 @@ viewSidebar model =
 
               else
                 text ""
-            , if caps.webFetch || caps.webSearch then
-                let
-                    ( pmodeLabel, pmodeTip ) =
-                        case model.settings.privateMode of
-                            "bookmarks" ->
-                                ( t.privateModeBookmarksShort, t.privateModeBookmarksHint )
-
-                            "no_web" ->
-                                ( t.privateModeNoWebShort, t.privateModeNoWebHint )
-
-                            _ ->
-                                ( t.privateModeShort, t.privateModeOffHint )
-                in
-                viewToggleChip
-                    { label = pmodeLabel
-                    , title = pmodeTip
-                    , active = model.settings.privateMode /= "off"
-                    , icon = Icons.lock 14
-                    , msg = TogglePrivateMode
-                    }
-
-              else
-                text ""
             , if caps.pyodide then
                 viewToggleChip
                     { label = t.pythonLabel
@@ -253,19 +230,6 @@ viewSidebar model =
 
                       else
                         text ""
-                    , div [ Attr.class "field" ]
-                        [ button
-                            [ Attr.type_ "button"
-                            , Attr.class "btn btn-sm"
-                            , Attr.title t.clearKvTitle
-                            , Attr.attribute "aria-label" t.clearKvAria
-                            , Attr.disabled (isBusy model)
-                            , Events.onClick ClearKvCache
-                            ]
-                            [ Icons.rotateCcw 14
-                            , span [] [ text t.clearKvTitle ]
-                            ]
-                        ]
                     ]
 
               else
@@ -335,35 +299,60 @@ viewSidebar model =
 
             _ ->
                 text ""
-        , div [ Attr.class "sidebar-footer" ]
-            [ div [ Attr.class "sidebar-footer-pills" ]
-                [ viewModelPill model
-                , viewContextBadge model
-                , viewQueuePill model
-                ]
-            , div [ Attr.class "drawer-status" ]
-                [ case model.health of
-                    HealthOk h ->
-                        span []
-                            [ text (t.ctxSummary h.maxContextLen h.chatTemplate h.checkpoint) ]
-
-                    HealthLoading ->
-                        span [] [ text t.connectingToRkllm ]
-
-                    HealthError errKind ->
-                        span []
-                            [ text
-                                (case errKind of
-                                    HealthDisconnected ->
-                                        t.healthDisconnected
-
-                                    HealthOffline ->
-                                        t.healthOffline
-                                )
-                            ]
-                ]
-            ]
+        , viewSidebarFooter model
         ]
+
+
+viewSidebarFooter : Model -> Html Msg
+viewSidebarFooter model =
+    let
+        t =
+            activeTranslations model
+
+        conv =
+            activeConversation model
+    in
+    case model.health of
+        HealthOk h ->
+            let
+                hasContextBadge =
+                    not (List.isEmpty conv.messages) && h.maxContextLen > 0
+
+                hasQueuePill =
+                    max h.queued h.queue.depth > 0 || h.busy || h.queue.busy || model.queuePanelOpen
+            in
+            if hasContextBadge || hasQueuePill then
+                div [ Attr.class "sidebar-footer" ]
+                    [ div [ Attr.class "sidebar-footer-pills" ]
+                        [ viewContextBadge model
+                        , viewQueuePill model
+                        ]
+                    ]
+
+            else
+                text ""
+
+        HealthLoading ->
+            div [ Attr.class "sidebar-footer" ]
+                [ div [ Attr.class "drawer-status" ]
+                    [ span [] [ text t.connectingToRkllm ] ]
+                ]
+
+        HealthError errKind ->
+            div [ Attr.class "sidebar-footer" ]
+                [ div [ Attr.class "drawer-status" ]
+                    [ span []
+                        [ text
+                            (case errKind of
+                                HealthDisconnected ->
+                                    t.healthDisconnected
+
+                                HealthOffline ->
+                                    t.healthOffline
+                            )
+                        ]
+                    ]
+                ]
 
 
 viewToggleChip : { label : String, title : String, active : Bool, icon : Html Msg, msg : Msg } -> Html Msg
