@@ -113,4 +113,9 @@ final: prev: {
       final."sherpa-onnx-core"
     ];
   });
+  "ptts" = prev."ptts".overrideAttrs (old: {
+    buildInputs = (old.buildInputs or [ ]) ++ [
+      pkgs.stdenv.cc.cc.lib
+    ];
+  });
 }

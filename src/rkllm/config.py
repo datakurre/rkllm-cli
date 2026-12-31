@@ -243,6 +243,14 @@ class ServeFileConfig:
     asr_command: str | None = None
     asr_model: str | None = None
     asr_timeout_seconds: int | None = None
+    tts_backend: str | None = None
+    tts_models: dict[str, str] = field(default_factory=dict)
+    tts_default_lang: str | None = None
+    tts_quant: str | None = None
+    tts_default_voice: str | None = None
+    tts_voices: dict[str, str] = field(default_factory=dict)
+    tts_max_concurrent: int | None = None
+    tts_max_chars: int | None = None
     offline: bool | None = None
     tls_cert: str | None = None
     tls_key: str | None = None
@@ -748,6 +756,70 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
         bool(raw_trust_remote) if raw_trust_remote is not None else None
     )
 
+    def _resolve_model_or_hf(raw_val: Any) -> str | None:
+        if raw_val is None:
+            return None
+        s = str(raw_val).strip()
+        if not s:
+            return None
+        if s.startswith("hf://"):
+            return s
+        return _resolve_path_value(s, base_dir)
+
+    raw_tts_backend = server_sec.get("tts_backend")
+    eff_tts_backend: str | None = None
+    if raw_tts_backend is not None and str(raw_tts_backend).strip():
+        eff_tts_backend = str(raw_tts_backend).strip().lower()
+        if eff_tts_backend not in ("auto", "phonon", "none"):
+            raise ConfigError(
+                f"Invalid server.tts_backend '{raw_tts_backend}'; expected auto, phonon, or none."
+            )
+
+    raw_tts_quant = server_sec.get("tts_quant")
+    eff_tts_quant: str | None = None
+    if raw_tts_quant is not None and str(raw_tts_quant).strip():
+        eff_tts_quant = str(raw_tts_quant).strip().lower()
+        if eff_tts_quant not in ("q8", "f16"):
+            raise ConfigError(
+                f"Invalid server.tts_quant '{raw_tts_quant}'; expected q8 or f16."
+            )
+
+    eff_tts_models: dict[str, str] = {}
+    raw_tts_models = server_sec.get("tts_models")
+    if raw_tts_models is not None:
+        if not isinstance(raw_tts_models, dict):
+            raise ConfigError("server.tts_models must be a mapping of language -> URI/path.")
+        for k, v in raw_tts_models.items():
+            lang_key = str(k).strip().lower()
+            resolved_src = _resolve_model_or_hf(v)
+            if not lang_key or not resolved_src:
+                raise ConfigError("server.tts_models entries must have non-empty language and model source.")
+            eff_tts_models[lang_key] = resolved_src
+
+    eff_tts_voices: dict[str, str] = {}
+    raw_tts_voices = server_sec.get("tts_voices")
+    if raw_tts_voices is not None:
+        if not isinstance(raw_tts_voices, dict):
+            raise ConfigError("server.tts_voices must be a mapping of voice_name -> path.")
+        for k, v in raw_tts_voices.items():
+            v_key = str(k).strip()
+            resolved_voice = _resolve_path_value(v, base_dir)
+            if not v_key or not resolved_voice:
+                raise ConfigError("server.tts_voices entries must have non-empty voice name and path.")
+            eff_tts_voices[v_key] = resolved_voice
+
+    eff_tts_max_concurrent: int | None = None
+    if "tts_max_concurrent" in server_sec:
+        eff_tts_max_concurrent = int(server_sec["tts_max_concurrent"])
+        if eff_tts_max_concurrent < 1:
+            raise ConfigError("server.tts_max_concurrent must be >= 1.")
+
+    eff_tts_max_chars: int | None = None
+    if "tts_max_chars" in server_sec:
+        eff_tts_max_chars = int(server_sec["tts_max_chars"])
+        if eff_tts_max_chars < 1:
+            raise ConfigError("server.tts_max_chars must be >= 1.")
+
     return ServeFileConfig(
         config_path=cfg_path,
         models=models,
@@ -886,6 +958,24 @@ def load_serve_config(path: str | Path) -> ServeFileConfig:
             if "asr_timeout_seconds" in server_sec
             else None
         ),
+        tts_backend=eff_tts_backend,
+        tts_models=eff_tts_models,
+        tts_default_lang=(
+            str(server_sec["tts_default_lang"]).strip().lower()
+            if server_sec.get("tts_default_lang") is not None
+            and str(server_sec["tts_default_lang"]).strip()
+            else None
+        ),
+        tts_quant=eff_tts_quant,
+        tts_default_voice=(
+            str(server_sec["tts_default_voice"]).strip()
+            if server_sec.get("tts_default_voice") is not None
+            and str(server_sec["tts_default_voice"]).strip()
+            else None
+        ),
+        tts_voices=eff_tts_voices,
+        tts_max_concurrent=eff_tts_max_concurrent,
+        tts_max_chars=eff_tts_max_chars,
         offline=bool(server_sec["offline"]) if "offline" in server_sec else None,
         tls_cert=_resolve_path_value(server_sec.get("tls_cert"), base_dir),
         tls_key=_resolve_path_value(server_sec.get("tls_key"), base_dir),

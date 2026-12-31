@@ -3781,6 +3781,26 @@
               emitBatchEvent({ type: "export_done", filename: dlName });
               return;
             }
+            if (req.action === "download_item_audio") {
+              const resp = await fetchWithHarnessAuth(
+                "/v1/batches/" + encodeURIComponent(req.batchId) + "/items/" + encodeURIComponent(req.itemId) + "/audio",
+                { cache: "no-store" },
+                apiKey
+              );
+              if (!resp.ok) {
+                const errData = await resp.json().catch(() => null);
+                const msg = (errData && errData.error && errData.error.message) || ("HTTP " + resp.status);
+                throw new Error(msg);
+              }
+              const blob = await resp.blob();
+              const dlName = parseContentDispositionFilename(
+                resp.headers.get("content-disposition"),
+                (req.filename ? req.filename.replace(/\.[^.]+$/, "") : req.itemId) + ".ogg"
+              );
+              triggerBlobDownload(blob, dlName);
+              emitBatchEvent({ type: "export_done", filename: dlName });
+              return;
+            }
             if (req.action === "export") {
               const fmt = req.format || "json";
               const resp = await fetchWithHarnessAuth(
@@ -3800,7 +3820,8 @@
                 csv: ".csv",
                 markdown: ".md",
                 "xmp-zip": "-xmp.zip",
-                "images-zip": "-images.zip"
+                "images-zip": "-images.zip",
+                "audio-zip": "-audio.zip"
               };
               const fallbackName = req.batchId + (suffixMap[fmt] || ".dat");
               const filename = parseContentDispositionFilename(resp.headers.get("content-disposition"), fallbackName);
@@ -4073,6 +4094,34 @@
         });
       }
 
+      let activeSpeakAudio = null;
+      let activeSpeakUrl = "";
+      let activeSpeakAbort = null;
+      const radioBlobUrls = new Map();
+
+      function stopActiveSpeech(emitEnded) {
+        if (activeSpeakAbort) {
+          try { activeSpeakAbort.abort(); } catch (_) {}
+          activeSpeakAbort = null;
+        }
+        if (activeSpeakAudio) {
+          try {
+            activeSpeakAudio.onended = null;
+            activeSpeakAudio.onerror = null;
+            activeSpeakAudio.pause();
+            activeSpeakAudio.src = "";
+          } catch (_) {}
+          activeSpeakAudio = null;
+        }
+        if (activeSpeakUrl) {
+          try { URL.revokeObjectURL(activeSpeakUrl); } catch (_) {}
+          activeSpeakUrl = "";
+        }
+        if (emitEnded) {
+          emitAudioEvent({ type: "speak_ended" });
+        }
+      }
+
       if (app.ports.audioAction) {
         app.ports.audioAction.subscribe(async (req) => {
           if (!req || !req.action) return;
@@ -4082,6 +4131,148 @@
           }
           if (req.action === "start") {
             await startMicRecording(req.apiKey || currentApiKey, false);
+            return;
+          }
+          if (req.action === "stop_speak") {
+            stopActiveSpeech(true);
+            return;
+          }
+          if (req.action === "speak") {
+            stopActiveSpeech(false);
+            const ctrl = new AbortController();
+            activeSpeakAbort = ctrl;
+            try {
+              const payload = {
+                input: String(req.text || ""),
+                response_format: "wav",
+                strip_reasoning: true
+              };
+              if (req.language && req.language !== "auto") {
+                payload.language = String(req.language);
+              }
+              const resp = await fetchWithHarnessAuth(
+                "/v1/audio/speech",
+                {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify(payload),
+                  signal: ctrl.signal
+                },
+                req.apiKey || currentApiKey
+              );
+              if (!resp.ok) {
+                const errData = await resp.json().catch(() => null);
+                const msg = (errData && errData.error && errData.error.message) || ("HTTP " + resp.status);
+                throw new Error(msg);
+              }
+              const blob = await resp.blob();
+              if (ctrl.signal.aborted) return;
+              const objUrl = URL.createObjectURL(blob);
+              activeSpeakUrl = objUrl;
+              const audioEl = new Audio(objUrl);
+              activeSpeakAudio = audioEl;
+              audioEl.onended = () => stopActiveSpeech(true);
+              audioEl.onerror = () => stopActiveSpeech(true);
+              await audioEl.play();
+              emitAudioEvent({ type: "speak_started", messageId: req.messageId });
+            } catch (err) {
+              if (ctrl.signal.aborted) return;
+              stopActiveSpeech(false);
+              emitAudioEvent({
+                type: "speak_error",
+                messageId: req.messageId,
+                message: (err && err.message) ? err.message : String(err)
+              });
+            } finally {
+              if (activeSpeakAbort === ctrl) activeSpeakAbort = null;
+            }
+            return;
+          }
+          if (req.action === "radio") {
+            try {
+              const srcText = String(req.text || "");
+              const fmt = req.format || "ogg";
+              const payload = {
+                input: srcText,
+                preset: req.preset || "am_night",
+                response_format: fmt,
+                use_llm_rewrite: true,
+                background: srcText.length > 3000
+              };
+              if (req.language && req.language !== "auto") {
+                payload.language = String(req.language);
+              }
+              let resp = await fetchWithHarnessAuth(
+                "/v1/audio/radio",
+                {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify(payload)
+                },
+                req.apiKey || currentApiKey
+              );
+              let title = "AM Broadcast";
+              if (resp.status === 202) {
+                const jobInfo = await resp.json();
+                const jobId = jobInfo.job_id;
+                if (jobInfo.title) title = String(jobInfo.title);
+                const deadline = Date.now() + 600000;
+                while (true) {
+                  if (Date.now() > deadline) {
+                    throw new Error("Timed out waiting for radio broadcast.");
+                  }
+                  await new Promise((r) => setTimeout(r, 1500));
+                  const stResp = await fetchWithHarnessAuth(
+                    "/v1/audio/radio/jobs/" + encodeURIComponent(jobId),
+                    { cache: "no-store" },
+                    req.apiKey || currentApiKey
+                  );
+                  if (!stResp.ok) {
+                    throw new Error("Radio job poll failed: HTTP " + stResp.status);
+                  }
+                  const st = await stResp.json();
+                  if (st.title) title = String(st.title);
+                  if (st.status === "completed") break;
+                  if (st.status === "failed" || st.status === "cancelled") {
+                    throw new Error(st.error || ("Radio job " + st.status));
+                  }
+                }
+                resp = await fetchWithHarnessAuth(
+                  "/v1/audio/radio/jobs/" + encodeURIComponent(jobId) + "/audio",
+                  { cache: "no-store" },
+                  req.apiKey || currentApiKey
+                );
+              }
+              if (!resp.ok) {
+                const errData = await resp.json().catch(() => null);
+                const msg = (errData && errData.error && errData.error.message) || ("HTTP " + resp.status);
+                throw new Error(msg);
+              }
+              const cdTitle = parseContentDispositionFilename(resp.headers.get("content-disposition"), "");
+              if (cdTitle && title === "AM Broadcast") {
+                title = cdTitle.replace(/\.[^.]+$/, "");
+              }
+              const blob = await resp.blob();
+              const prevUrl = radioBlobUrls.get(req.messageId);
+              if (prevUrl) {
+                try { URL.revokeObjectURL(prevUrl); } catch (_) {}
+              }
+              const objUrl = URL.createObjectURL(blob);
+              radioBlobUrls.set(req.messageId, objUrl);
+              emitAudioEvent({
+                type: "radio_ready",
+                messageId: req.messageId,
+                url: objUrl,
+                format: fmt,
+                title
+              });
+            } catch (err) {
+              emitAudioEvent({
+                type: "radio_error",
+                messageId: req.messageId,
+                message: (err && err.message) ? err.message : String(err)
+              });
+            }
           }
         });
       }

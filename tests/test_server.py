@@ -257,6 +257,7 @@ async def asgi_request(
     json_body: dict | None = None,
     headers: dict[str, str] | None = None,
     disconnect_after_chunks: int | None = None,
+    client: tuple[str, int] = ("127.0.0.1", 12345),
 ) -> tuple[int, dict[str, str], bytes]:
     raw_headers: list[tuple[bytes, bytes]] = []
     body = b""
@@ -277,7 +278,7 @@ async def asgi_request(
         "raw_path": path_only.encode("ascii"),
         "query_string": query.encode("ascii"),
         "headers": raw_headers,
-        "client": ("127.0.0.1", 12345),
+        "client": client,
         "server": ("127.0.0.1", 8080),
     }
 

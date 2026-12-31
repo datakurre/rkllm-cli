@@ -32,6 +32,34 @@ def parse_cpu_order(value: str | None) -> list[int] | None:
     return cpus
 
 
+def _parse_kv_mappings(
+    items: list[str] | None,
+    *,
+    option_name: str,
+    lowercase_keys: bool = False,
+) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not items:
+        return out
+    for raw in items:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        if "=" not in s:
+            raise typer.BadParameter(
+                f"{option_name} entries must use KEY=VALUE format (got '{s}')."
+            )
+        key, val = s.split("=", 1)
+        key = key.strip().lower() if lowercase_keys else key.strip()
+        val = val.strip()
+        if not key or not val:
+            raise typer.BadParameter(
+                f"{option_name} entries must have non-empty key and value (got '{s}')."
+            )
+        out[key] = val
+    return out
+
+
 def resolve_model_path(
     model: str, model_file: str | None = None, *, offline: bool = False
 ) -> tuple[str, bool]:
@@ -887,6 +915,63 @@ def serve(
         int,
         typer.Option(help="Timeout in seconds for external ASR commands."),
     ] = 600,
+    tts_backend: Annotated[
+        str,
+        typer.Option(
+            envvar="RKLLM_TTS_BACKEND",
+            help="Text-to-speech backend: auto, phonon, or none.",
+        ),
+    ] = "auto",
+    tts_model: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--tts-model",
+            envvar="RKLLM_TTS_MODEL",
+            help="Phonon TTS model mapping LANG=SOURCE (repeatable, e.g. 'en=hf://Gradium/Phonon-EN-US-0.4').",
+        ),
+    ] = None,
+    tts_default_lang: Annotated[
+        str,
+        typer.Option(
+            envvar="RKLLM_TTS_DEFAULT_LANG",
+            help="Default Phonon TTS language key when auto-detection falls back.",
+        ),
+    ] = "en",
+    tts_quant: Annotated[
+        str,
+        typer.Option(
+            envvar="RKLLM_TTS_QUANT",
+            help="Phonon weight quantization: q8 or f16.",
+        ),
+    ] = "q8",
+    tts_default_voice: Annotated[
+        str,
+        typer.Option(
+            envvar="RKLLM_TTS_DEFAULT_VOICE",
+            help="Default Phonon voice name.",
+        ),
+    ] = "en-us-0",
+    tts_voice: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--tts-voice",
+            help="Custom Phonon voice mapping NAME=PATH (repeatable, .safetensors files).",
+        ),
+    ] = None,
+    tts_max_concurrent: Annotated[
+        int,
+        typer.Option(
+            envvar="RKLLM_TTS_MAX_CONCURRENT",
+            help="Maximum concurrent CPU TTS/radio synthesis operations.",
+        ),
+    ] = 1,
+    tts_max_chars: Annotated[
+        int,
+        typer.Option(
+            envvar="RKLLM_TTS_MAX_CHARS",
+            help="Maximum text length per /v1/audio/speech request.",
+        ),
+    ] = 4096,
     offline: Annotated[
         bool,
         typer.Option(
@@ -1297,6 +1382,51 @@ def serve(
             )
             else file_cfg.asr_timeout_seconds
         )
+        eff_tts_backend = (
+            tts_backend
+            if (_from_cli("tts_backend") or file_cfg.tts_backend is None)
+            else file_cfg.tts_backend
+        )
+        eff_tts_models = dict(file_cfg.tts_models)
+        eff_tts_models.update(
+            _parse_kv_mappings(
+                tts_model, option_name="--tts-model", lowercase_keys=True
+            )
+        )
+        eff_tts_default_lang = (
+            tts_default_lang
+            if (_from_cli("tts_default_lang") or file_cfg.tts_default_lang is None)
+            else file_cfg.tts_default_lang
+        )
+        eff_tts_quant = (
+            tts_quant
+            if (_from_cli("tts_quant") or file_cfg.tts_quant is None)
+            else file_cfg.tts_quant
+        )
+        eff_tts_default_voice = (
+            tts_default_voice
+            if (_from_cli("tts_default_voice") or file_cfg.tts_default_voice is None)
+            else file_cfg.tts_default_voice
+        )
+        eff_tts_voices = dict(file_cfg.tts_voices)
+        eff_tts_voices.update(
+            _parse_kv_mappings(
+                tts_voice, option_name="--tts-voice", lowercase_keys=False
+            )
+        )
+        eff_tts_max_concurrent = (
+            tts_max_concurrent
+            if (
+                _from_cli("tts_max_concurrent")
+                or file_cfg.tts_max_concurrent is None
+            )
+            else file_cfg.tts_max_concurrent
+        )
+        eff_tts_max_chars = (
+            tts_max_chars
+            if (_from_cli("tts_max_chars") or file_cfg.tts_max_chars is None)
+            else file_cfg.tts_max_chars
+        )
         eff_offline = (
             offline
             if (_from_cli("offline") or file_cfg.offline is None)
@@ -1431,6 +1561,14 @@ def serve(
             asr_command=eff_asr_command,
             asr_model=eff_asr_model,
             asr_timeout_seconds=eff_asr_timeout_seconds,
+            tts_backend=eff_tts_backend,
+            tts_models=eff_tts_models,
+            tts_default_lang=eff_tts_default_lang,
+            tts_quant=eff_tts_quant,
+            tts_default_voice=eff_tts_default_voice,
+            tts_voices=eff_tts_voices,
+            tts_max_concurrent=eff_tts_max_concurrent,
+            tts_max_chars=eff_tts_max_chars,
             api_key=eff_api_key,
             trusted_proxies=eff_trusted_proxies,
             trust_remote_code=eff_trust_remote_code or selected_profile.trust_remote_code,
@@ -1500,6 +1638,13 @@ def serve(
         eff_cli_vision_mode = normalize_vision_mode(vision_mode)
     except ConfigError as exc:
         raise typer.BadParameter(str(exc)) from exc
+
+    cli_tts_models = _parse_kv_mappings(
+        tts_model, option_name="--tts-model", lowercase_keys=True
+    )
+    cli_tts_voices = _parse_kv_mappings(
+        tts_voice, option_name="--tts-voice", lowercase_keys=False
+    )
 
     if not model and models_dir:
         try:
@@ -1575,6 +1720,14 @@ def serve(
             asr_command=asr_command,
             asr_model=asr_model,
             asr_timeout_seconds=asr_timeout_seconds,
+            tts_backend=tts_backend,
+            tts_models=cli_tts_models,
+            tts_default_lang=tts_default_lang,
+            tts_quant=tts_quant,
+            tts_default_voice=tts_default_voice,
+            tts_voices=cli_tts_voices,
+            tts_max_concurrent=tts_max_concurrent,
+            tts_max_chars=tts_max_chars,
             image_start=image_start,
             image_end=image_end,
             image_content=image_content,
@@ -1695,6 +1848,14 @@ def serve(
         asr_command=asr_command,
         asr_model=asr_model,
         asr_timeout_seconds=asr_timeout_seconds,
+        tts_backend=tts_backend,
+        tts_models=cli_tts_models,
+        tts_default_lang=tts_default_lang,
+        tts_quant=tts_quant,
+        tts_default_voice=tts_default_voice,
+        tts_voices=cli_tts_voices,
+        tts_max_concurrent=tts_max_concurrent,
+        tts_max_chars=tts_max_chars,
         image_start=image_start,
         image_end=image_end,
         image_content=image_content,
@@ -2890,6 +3051,21 @@ def prefetch(
         int,
         typer.Option(help="Maximum disk quota (MiB) for the Pyodide cache."),
     ] = 500,
+    tts_model: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--tts-model",
+            envvar="RKLLM_TTS_MODEL",
+            help="Phonon TTS model mapping LANG=SOURCE (repeatable) to prefetch into Hugging Face cache.",
+        ),
+    ] = None,
+    tts_quant: Annotated[
+        str,
+        typer.Option(
+            envvar="RKLLM_TTS_QUANT",
+            help="Phonon weight quantization to prefetch (q8 or f16).",
+        ),
+    ] = "q8",
     trust_remote_code: Annotated[
         bool,
         typer.Option(
@@ -2912,11 +3088,15 @@ def prefetch(
     from rkllm.pyodide_cache import PyodideCacheError
     import json
 
-    if not config and not model and not models_dir and not pyodide:
-        raise typer.BadParameter("Provide --config, MODEL, --models-dir, or --pyodide.")
+    if not config and not model and not models_dir and not pyodide and not tts_model:
+        raise typer.BadParameter(
+            "Provide --config, MODEL, --models-dir, --pyodide, or --tts-model."
+        )
 
     eff_pyodide_dir = pyodide_cache_dir
     eff_pyodide_max_mb = pyodide_max_cache_mb
+    eff_tts_models: dict[str, str] = {}
+    eff_tts_quant = tts_quant
     profiles = []
 
     if config:
@@ -2930,6 +3110,9 @@ def prefetch(
             eff_pyodide_dir = file_cfg.pyodide_cache_dir
         if file_cfg.pyodide_max_cache_mb is not None:
             eff_pyodide_max_mb = file_cfg.pyodide_max_cache_mb
+        eff_tts_models.update(file_cfg.tts_models)
+        if file_cfg.tts_quant:
+            eff_tts_quant = file_cfg.tts_quant
     elif models_dir:
         try:
             profiles.extend(discover_models_dir(models_dir).values())
@@ -3000,10 +3183,43 @@ def prefetch(
             print(f"[error] Pyodide prefetch failed: {exc.message}", file=sys.stderr)
             raise typer.Exit(code=1) from exc
 
+    if tts_model:
+        for idx, item in enumerate(tts_model):
+            raw = str(item or "").strip()
+            if not raw:
+                continue
+            if "=" in raw:
+                k, v = raw.split("=", 1)
+                eff_tts_models[k.strip().lower() or f"tts{idx}"] = v.strip()
+            else:
+                eff_tts_models[f"tts{idx}"] = raw
+
+    tts_summary: dict | None = None
+    if eff_tts_models:
+        from rkllm.tts import PhononTTSBackend
+        from rkllm.tts import TTSError
+
+        tts_backend_obj = PhononTTSBackend(
+            models=eff_tts_models,
+            quant=eff_tts_quant,
+            offline=False,
+        )
+        try:
+            tts_backend_obj.load_all()
+            tts_summary = {
+                "languages": tts_backend_obj.configured_languages,
+                "quant": tts_backend_obj.quant,
+                "voices": tts_backend_obj.list_voices(),
+            }
+        except TTSError as exc:
+            print(f"[error] TTS prefetch failed: {exc.message}", file=sys.stderr)
+            raise typer.Exit(code=1) from exc
+
     summary = {
         "models": prefetched_models,
         "tokenizers": prefetched_tokenizers,
         "pyodide": pyodide_summary,
+        "tts": tts_summary,
     }
     if json_output:
         print(json.dumps(summary, indent=2))
@@ -3022,6 +3238,327 @@ def prefetch(
                     f"[warn] Packages not in pyodide-lock.json: {', '.join(pyodide_summary['missing'])}",
                     file=sys.stderr,
                 )
+        if tts_summary is not None:
+            print(
+                f"Phonon TTS ({tts_summary['quant']}) prefetched for: "
+                f"{', '.join(tts_summary['languages'])} "
+                f"({len(tts_summary['voices'])} voices)."
+            )
+
+
+@cli.command(name="radio", no_args_is_help=True)
+def radio(
+    text: Annotated[
+        str | None,
+        typer.Argument(
+            help="Text to broadcast, or '-' to read stdin (omit when using --input-file or --topic)."
+        ),
+    ] = None,
+    input_file: Annotated[
+        str | None,
+        typer.Option(
+            "-i",
+            "--input-file",
+            help="Read broadcast source text from a UTF-8 file.",
+        ),
+    ] = None,
+    topic: Annotated[
+        str | None,
+        typer.Option(
+            "-t",
+            "--topic",
+            help="Generate a short radio program from a topic prompt (requires --rewrite).",
+        ),
+    ] = None,
+    output: Annotated[
+        str | None,
+        typer.Option(
+            "-o",
+            "--output",
+            help="Output audio file path (defaults to broadcast.<format>, or '-' for stdout).",
+        ),
+    ] = None,
+    preset: Annotated[
+        str,
+        typer.Option(
+            "-p",
+            "--preset",
+            help="AM broadcast preset: am_day (1950s local 5 kHz) or am_night (1960s 3.5 kHz DX fade + QRN).",
+        ),
+    ] = "am_night",
+    output_format: Annotated[
+        str,
+        typer.Option(
+            "-f",
+            "--format",
+            help="Output format: ogg, mp3, or wav.",
+        ),
+    ] = "ogg",
+    language: Annotated[
+        str,
+        typer.Option(
+            "-l",
+            "--language",
+            help="Language hint ('auto', 'en', 'fi', ...).",
+        ),
+    ] = "auto",
+    style: Annotated[
+        str,
+        typer.Option(
+            help="Broadcast style hint (e.g. news_bulletin, fireside, maritime, bulletin).",
+        ),
+    ] = "news_bulletin",
+    title: Annotated[
+        str | None,
+        typer.Option(help="Program title for the opening announcement."),
+    ] = None,
+    station_name: Annotated[
+        str | None,
+        typer.Option(help="Station ID label (e.g. 'WKLLM Medium Wave')."),
+    ] = None,
+    voice: Annotated[
+        str | None,
+        typer.Option(help="Announcer voice override."),
+    ] = None,
+    cohost_voice: Annotated[
+        str | None,
+        typer.Option(help="Optional co-host voice override for dialogue lines."),
+    ] = None,
+    rewrite: Annotated[
+        bool,
+        typer.Option(
+            "--rewrite/--no-rewrite",
+            help="Let the active LLM rewrite input into a broadcast script before synthesis.",
+        ),
+    ] = True,
+    pips: Annotated[
+        bool,
+        typer.Option(
+            "--pips/--no-pips",
+            help="Include Greenwich-style 1 kHz time pips before the broadcast.",
+        ),
+    ] = True,
+    tuning: Annotated[
+        bool,
+        typer.Option(
+            "--tuning/--no-tuning",
+            help="Include a brief AM dial tuning sweep intro.",
+        ),
+    ] = True,
+    model: Annotated[
+        str | None,
+        typer.Option(
+            "-m",
+            "--model",
+            envvar="RKLLM_MODEL",
+            help="Model ID to use for script rewriting.",
+        ),
+    ] = None,
+    url: Annotated[
+        str,
+        typer.Option(
+            "-u",
+            "--url",
+            envvar="RKLLM_URL",
+            help="RKLLM server base URL.",
+        ),
+    ] = "http://127.0.0.1:8080",
+    api_key: Annotated[
+        str | None,
+        typer.Option(
+            envvar="RKLLM_API_KEY",
+            help="Optional Bearer API key for the RKLLM server.",
+        ),
+    ] = None,
+    background: Annotated[
+        bool | None,
+        typer.Option(
+            "--background/--no-background",
+            help="Use async job queue & polling (defaults to auto for inputs > 3000 chars).",
+        ),
+    ] = None,
+    timeout: Annotated[
+        float,
+        typer.Option(help="HTTP request timeout in seconds."),
+    ] = 600.0,
+):
+    """Render text or a topic as a 1950s-60s AM medium-wave radio broadcast via rkllm serve."""
+    from urllib.parse import urlparse
+    import json
+    import time
+    import urllib.error
+    import urllib.request
+
+    source_text = ""
+    if text is not None:
+        if text == "-":
+            source_text = sys.stdin.read()
+        else:
+            source_text = text
+    elif input_file is not None:
+        p = Path(os.path.expanduser(input_file))
+        if not p.is_file():
+            raise typer.BadParameter(f"Input file not found: '{p}'")
+        source_text = p.read_text(encoding="utf-8", errors="replace")
+
+    source_text = source_text.strip()
+    topic_str = (topic or "").strip()
+    if not source_text and not topic_str:
+        raise typer.BadParameter("Provide TEXT, '-', --input-file, or --topic.")
+
+    base = url.rstrip("/")
+    parsed_url = urlparse(base)
+    if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+        raise typer.BadParameter(f"Invalid server URL: {url!r}")
+
+    fmt_clean = output_format.strip().lower()
+    if fmt_clean not in ("ogg", "mp3", "wav"):
+        raise typer.BadParameter("Format must be one of: ogg, mp3, wav.")
+
+    use_bg = background if background is not None else (len(source_text) > 3000)
+
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    if api_key and api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+        host = (parsed_url.hostname or "").lower()
+        if parsed_url.scheme == "http" and host not in ("127.0.0.1", "localhost", "::1"):
+            print(
+                f"[warn] Sending API credentials over unencrypted HTTP to '{parsed_url.netloc}'.",
+                file=sys.stderr,
+            )
+
+    class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+            old_p = urlparse(req.full_url)
+            new_p = urlparse(newurl)
+            if (
+                new_p.scheme not in ("http", "https")
+                or (old_p.scheme == "https" and new_p.scheme == "http")
+                or old_p.scheme != new_p.scheme
+                or old_p.netloc.lower() != new_p.netloc.lower()
+            ):
+                raise urllib.error.HTTPError(
+                    newurl,
+                    code,
+                    "Blocked cross-origin or insecure HTTP redirect.",
+                    hdrs,
+                    fp,
+                )
+            new_req = super().redirect_request(req, fp, code, msg, hdrs, newurl)
+            if new_req is not None:
+                for hmap in (new_req.headers, new_req.unredirected_hdrs):
+                    for k in list(hmap.keys()):
+                        if k.lower() in ("authorization", "x-rkllm-harness-token"):
+                            del hmap[k]
+            return new_req
+
+    opener = urllib.request.build_opener(_SafeRedirect())
+
+    def _call(
+        method: str,
+        endpoint: str,
+        payload_obj: dict | None = None,
+    ) -> tuple[int, bytes]:
+        body = (
+            json.dumps(payload_obj, ensure_ascii=False).encode("utf-8")
+            if payload_obj is not None
+            else None
+        )
+        req_headers = dict(headers)
+        if body is None:
+            req_headers.pop("Content-Type", None)
+        req = urllib.request.Request(
+            f"{base}{endpoint}",
+            data=body,
+            headers=req_headers,
+            method=method,
+        )
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                data = resp.read(128 * 1024 * 1024)
+                return int(resp.status), data
+        except urllib.error.HTTPError as exc:
+            return int(exc.code), exc.read(1024 * 1024)
+
+    payload = {
+        "input": source_text or None,
+        "topic": topic_str or None,
+        "style": style,
+        "preset": preset,
+        "response_format": fmt_clean,
+        "language": language,
+        "title": title,
+        "station_name": station_name,
+        "announcer_voice": voice,
+        "cohost_voice": cohost_voice,
+        "use_llm_rewrite": rewrite,
+        "model": model,
+        "include_pips": pips,
+        "include_tuning": tuning,
+        "background": use_bg,
+    }
+
+    try:
+        status, resp_bytes = _call("POST", "/v1/audio/radio", payload)
+    except Exception as exc:
+        print(f"[error] Failed to connect to {base}: {exc}", file=sys.stderr)
+        raise typer.Exit(code=1) from exc
+
+    if status == 202:
+        try:
+            job_info = json.loads(resp_bytes.decode("utf-8"))
+            job_id = str(job_info["job_id"])
+        except Exception as exc:
+            print(f"[error] Invalid 202 job response: {exc}", file=sys.stderr)
+            raise typer.Exit(code=1) from exc
+
+        print(f"Queued radio job {job_id}...", file=sys.stderr)
+        deadline = time.monotonic() + max(10.0, float(timeout))
+        while True:
+            st_code, st_bytes = _call("GET", f"/v1/audio/radio/jobs/{job_id}")
+            if st_code != 200:
+                print(
+                    f"[error] Job poll failed ({st_code}): {st_bytes.decode('utf-8', errors='replace')}",
+                    file=sys.stderr,
+                )
+                raise typer.Exit(code=1)
+            job_state = json.loads(st_bytes.decode("utf-8"))
+            j_status = str(job_state.get("status") or "")
+            if j_status == "completed":
+                break
+            if j_status in ("failed", "cancelled"):
+                print(
+                    f"[error] Radio job {job_id} {j_status}: {job_state.get('error') or 'unknown error'}",
+                    file=sys.stderr,
+                )
+                raise typer.Exit(code=1)
+            if time.monotonic() >= deadline:
+                print(f"[error] Timed out waiting for radio job {job_id}.", file=sys.stderr)
+                raise typer.Exit(code=1)
+            time.sleep(1.5)
+
+        au_code, resp_bytes = _call("GET", f"/v1/audio/radio/jobs/{job_id}/audio")
+        if au_code != 200:
+            print(
+                f"[error] Failed to download job audio ({au_code}): {resp_bytes.decode('utf-8', errors='replace')}",
+                file=sys.stderr,
+            )
+            raise typer.Exit(code=1)
+    elif status != 200:
+        print(
+            f"[error] Radio synthesis failed ({status}): {resp_bytes.decode('utf-8', errors='replace')}",
+            file=sys.stderr,
+        )
+        raise typer.Exit(code=1)
+
+    if output == "-":
+        sys.stdout.buffer.write(resp_bytes)
+        sys.stdout.buffer.flush()
+    else:
+        out_path = Path(os.path.expanduser(output or f"broadcast.{fmt_clean}"))
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(resp_bytes)
+        print(f"Wrote {out_path} ({len(resp_bytes)} bytes)")
 
 
 def main():

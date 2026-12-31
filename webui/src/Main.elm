@@ -2,7 +2,7 @@ port module Main exposing (main)
 
 import Browser
 import Dict exposing (Dict)
-import Html exposing (Html, a, aside, blockquote, br, button, code, del, details, div, em, footer, h1, h2, h3, h4, header, hr, img, input, label, li, main_, ol, option, p, pre, select, span, strong, summary, table, tbody, td, text, textarea, th, thead, tr, ul)
+import Html exposing (Html, a, aside, audio, blockquote, br, button, code, del, details, div, em, footer, h1, h2, h3, h4, header, hr, img, input, label, li, main_, ol, option, p, pre, select, span, strong, summary, table, tbody, td, text, textarea, th, thead, tr, ul)
 import Html.Attributes as Attr
 import Html.Events as Events
 import Html.Keyed
@@ -270,6 +270,7 @@ type alias Settings =
     , theme : String
     , language : String
     , promptLanguage : String
+    , autoReadback : Bool
     }
 
 
@@ -594,6 +595,11 @@ type alias HealthInfo =
     , audio : Bool
     , asr : Bool
     , asrBackend : String
+    , tts : Bool
+    , ttsBackend : String
+    , ttsLanguages : List String
+    , ttsVoices : List String
+    , radio : Bool
     , apiKeyRequired : Bool
     , webuiTitle : String
     }
@@ -629,6 +635,13 @@ type alias DeletedChatUndo =
     , index : Int
     , wasActive : Bool
     , replacedPlaceholderId : Maybe String
+    }
+
+
+type alias RadioAudioClip =
+    { url : String
+    , format : String
+    , title : String
     }
 
 
@@ -675,6 +688,9 @@ type alias Model =
     , expandedBatchIds : Set String
     , batchLoading : Bool
     , audioState : AudioInputState
+    , speakingMessageId : Maybe Int
+    , radioLoadingMessageId : Maybe Int
+    , radioAudios : Dict Int RadioAudioClip
     , customShortcuts : Maybe (List Shortcut)
     , shortcutsEditMode : Bool
     , armedShortcut : Maybe Shortcut
@@ -707,6 +723,7 @@ defaultSettings =
     , theme = "auto"
     , language = "auto"
     , promptLanguage = "auto"
+    , autoReadback = False
     }
 
 
@@ -907,6 +924,9 @@ init rawFlags =
             , expandedBatchIds = Set.empty
             , batchLoading = False
             , audioState = AudioIdle
+            , speakingMessageId = Nothing
+            , radioLoadingMessageId = Nothing
+            , radioAudios = Dict.empty
             , customShortcuts = initState.shortcuts
             , shortcutsEditMode = False
             , armedShortcut = Nothing
@@ -1067,6 +1087,10 @@ type Msg
     | ToggleBatchDeleteInputs
     | TriggerBatchAction String String
     | ExportBatch String String
+    | DownloadBatchItemAudio String String String
+    | ToggleAutoReadback
+    | SpeakMessage Int String
+    | RenderRadioMessage Int String
     | ToggleVoiceInput
     | AudioEventReceived Encode.Value
     | NoOp
@@ -2354,8 +2378,12 @@ update msg model =
                         launchAssistantStream False synthAssistant.id synthModel
 
                     else
-                        maybeRunNextQueued updated
-                            (Cmd.batch [ persist updated, fetchHealth (effectiveApiKey updated), scrollBottom False ])
+                        let
+                            ( rbModel, rbCmd ) =
+                                maybeAutoReadbackCmd updated
+                        in
+                        maybeRunNextQueued rbModel
+                            (Cmd.batch [ persist rbModel, fetchHealth (effectiveApiKey rbModel), scrollBottom False, rbCmd ])
 
                 Ok (StreamAborted elapsedMs) ->
                     let
@@ -3658,6 +3686,9 @@ update msg model =
         ToggleAutoTrimContext ->
             updateSettings (\s -> { s | autoTrimContext = not s.autoTrimContext }) model
 
+        ToggleAutoReadback ->
+            updateSettings (\s -> { s | autoReadback = not s.autoReadback }) model
+
         TrimConversationContext ->
             if isBusy model then
                 ( model, Cmd.none )
@@ -4021,6 +4052,64 @@ update msg model =
                 )
             )
 
+        DownloadBatchItemAudio batchId itemId filename ->
+            ( model
+            , batchAction
+                (Encode.object
+                    [ ( "action", Encode.string "download_item_audio" )
+                    , ( "batchId", Encode.string batchId )
+                    , ( "itemId", Encode.string itemId )
+                    , ( "filename", Encode.string filename )
+                    , ( "apiKey", Encode.string model.settings.apiKey )
+                    ]
+                )
+            )
+
+        SpeakMessage msgId content ->
+            if model.speakingMessageId == Just msgId then
+                ( { model
+                    | speakingMessageId = Nothing
+                    , statusNotice = Nothing
+                  }
+                , audioAction (Encode.object [ ( "action", Encode.string "stop_speak" ) ])
+                )
+
+            else
+                ( { model
+                    | speakingMessageId = Just msgId
+                    , statusNotice = Just t.speakingNotice
+                    , errorBanner = Nothing
+                  }
+                , audioAction
+                    (Encode.object
+                        [ ( "action", Encode.string "speak" )
+                        , ( "messageId", Encode.int msgId )
+                        , ( "text", Encode.string content )
+                        , ( "apiKey", Encode.string (effectiveApiKey model) )
+                        , ( "language", Encode.string model.settings.promptLanguage )
+                        ]
+                    )
+                )
+
+        RenderRadioMessage msgId content ->
+            ( { model
+                | radioLoadingMessageId = Just msgId
+                , statusNotice = Just t.retroRadioRendering
+                , errorBanner = Nothing
+              }
+            , audioAction
+                (Encode.object
+                    [ ( "action", Encode.string "radio" )
+                    , ( "messageId", Encode.int msgId )
+                    , ( "text", Encode.string content )
+                    , ( "apiKey", Encode.string (effectiveApiKey model) )
+                    , ( "language", Encode.string model.settings.promptLanguage )
+                    , ( "preset", Encode.string "am_night" )
+                    , ( "format", Encode.string "ogg" )
+                    ]
+                )
+            )
+
         BatchEventReceived rawVal ->
             handleBatchEvent rawVal model
 
@@ -4242,6 +4331,109 @@ update msg model =
                         , voiceTargetShortcutField = Nothing
                         , errorBanner = Just errMsg
                         , statusNotice = Nothing
+                      }
+                    , Cmd.none
+                    )
+
+                Ok "speak_started" ->
+                    let
+                        msgId =
+                            Decode.decodeValue (Decode.field "messageId" Decode.int) rawVal
+                                |> Result.toMaybe
+                    in
+                    ( { model
+                        | speakingMessageId =
+                            case msgId of
+                                Just _ ->
+                                    msgId
+
+                                Nothing ->
+                                    model.speakingMessageId
+                        , statusNotice = Just t.speakingNotice
+                      }
+                    , Cmd.none
+                    )
+
+                Ok "speak_ended" ->
+                    ( { model
+                        | speakingMessageId = Nothing
+                        , statusNotice =
+                            if model.statusNotice == Just t.speakingNotice then
+                                Nothing
+
+                            else
+                                model.statusNotice
+                      }
+                    , Cmd.none
+                    )
+
+                Ok "speak_error" ->
+                    let
+                        errMsg =
+                            Decode.decodeValue (Decode.field "message" Decode.string) rawVal
+                                |> Result.withDefault "Speech synthesis failed."
+                    in
+                    ( { model
+                        | speakingMessageId = Nothing
+                        , statusNotice = Nothing
+                        , errorBanner = Just errMsg
+                      }
+                    , Cmd.none
+                    )
+
+                Ok "radio_ready" ->
+                    let
+                        maybeMsgId =
+                            Decode.decodeValue (Decode.field "messageId" Decode.int) rawVal
+                                |> Result.toMaybe
+
+                        clipUrl =
+                            Decode.decodeValue (Decode.field "url" Decode.string) rawVal
+                                |> Result.withDefault ""
+
+                        clipFmt =
+                            Decode.decodeValue (Decode.field "format" Decode.string) rawVal
+                                |> Result.withDefault "ogg"
+
+                        clipTitle =
+                            Decode.decodeValue (Decode.field "title" Decode.string) rawVal
+                                |> Result.withDefault "AM Broadcast"
+
+                        nextAudios =
+                            case maybeMsgId of
+                                Just mid ->
+                                    if not (String.isEmpty clipUrl) then
+                                        Dict.insert mid { url = clipUrl, format = clipFmt, title = clipTitle } model.radioAudios
+
+                                    else
+                                        model.radioAudios
+
+                                Nothing ->
+                                    model.radioAudios
+                    in
+                    ( { model
+                        | radioLoadingMessageId = Nothing
+                        , radioAudios = nextAudios
+                        , statusNotice =
+                            if model.statusNotice == Just t.retroRadioRendering then
+                                Nothing
+
+                            else
+                                model.statusNotice
+                      }
+                    , Cmd.none
+                    )
+
+                Ok "radio_error" ->
+                    let
+                        errMsg =
+                            Decode.decodeValue (Decode.field "message" Decode.string) rawVal
+                                |> Result.withDefault "Radio broadcast rendering failed."
+                    in
+                    ( { model
+                        | radioLoadingMessageId = Nothing
+                        , statusNotice = Nothing
+                        , errorBanner = Just errMsg
                       }
                     , Cmd.none
                     )
@@ -5331,8 +5523,12 @@ finishAsyncConversationTurn convId msgId stats model =
             launchAssistantStream False synthAssistant.id synthModel
 
         else
-            maybeRunNextQueued updated
-                (Cmd.batch [ persist updated, fetchHealth (effectiveApiKey updated), scrollBottom False ])
+            let
+                ( rbModel, rbCmd ) =
+                    maybeAutoReadbackCmd updated
+            in
+            maybeRunNextQueued rbModel
+                (Cmd.batch [ persist rbModel, fetchHealth (effectiveApiKey rbModel), scrollBottom False, rbCmd ])
 
     else
         let
@@ -6992,6 +7188,8 @@ type alias ServerCaps =
     , vision : Bool
     , anyVision : Bool
     , asr : Bool
+    , tts : Bool
+    , radio : Bool
     }
 
 
@@ -7011,6 +7209,8 @@ serverCaps model =
             , vision = h.vision
             , anyVision = preferredVisionModel model /= Nothing
             , asr = h.asr
+            , tts = h.tts
+            , radio = h.radio
             }
 
         _ ->
@@ -7026,6 +7226,8 @@ serverCaps model =
             , vision = False
             , anyVision = False
             , asr = False
+            , tts = False
+            , radio = False
             }
 
 
@@ -7685,6 +7887,25 @@ viewDrawerSettings model caps =
                                 , viewSettingHelpButton model "enableJsSandbox" t.enableJsSandboxLabel
                                 ]
                             , viewSettingHelpBox model "enableJsSandbox" t.helpEnableJsSandbox
+                            ]
+
+                      else
+                        text ""
+                    , if caps.tts then
+                        div [ Attr.class "field" ]
+                            [ div [ Attr.class "field-header" ]
+                                [ label [ Attr.class "toggle-pill" ]
+                                    [ input
+                                        [ Attr.type_ "checkbox"
+                                        , Attr.checked model.settings.autoReadback
+                                        , Events.onClick ToggleAutoReadback
+                                        ]
+                                        []
+                                    , span [] [ text t.autoReadbackLabel ]
+                                    ]
+                                , viewSettingHelpButton model "autoReadback" t.autoReadbackLabel
+                                ]
+                            , viewSettingHelpBox model "autoReadback" t.helpAutoReadback
                             ]
 
                       else
@@ -8731,6 +8952,11 @@ viewMessages model conv =
                                         (canRetryToolAt idx m)
                                         msgPendingJob
                                         prevWritablePhotos
+                                        { ttsEnabled = (serverCaps model).tts
+                                        , isSpeaking = model.speakingMessageId == Just m.id
+                                        , isRadioLoading = model.radioLoadingMessageId == Just m.id
+                                        , radioClip = Dict.get m.id model.radioAudios
+                                        }
                                         m
                         )
                         msgList
@@ -9157,8 +9383,50 @@ viewShortcutCard t caps batchesEnabled editMode idx total sc =
             ]
 
 
-viewMessage : I18n.Lang -> Maybe String -> Bool -> Bool -> Bool -> Bool -> Bool -> Maybe PendingJob -> List ChatPhotoRef -> ChatMessage -> Html Msg
-viewMessage lang copiedBlockId isActiveStream canSaveAsShortcut canBookmarkService canInteract canRetryTool maybePendingJob prevWritablePhotos message =
+type alias MessageAudioMeta =
+    { ttsEnabled : Bool
+    , isSpeaking : Bool
+    , isRadioLoading : Bool
+    , radioClip : Maybe RadioAudioClip
+    }
+
+
+maybeAutoReadbackCmd : Model -> ( Model, Cmd Msg )
+maybeAutoReadbackCmd model =
+    if not model.settings.autoReadback || not (serverCaps model).tts then
+        ( model, Cmd.none )
+
+    else
+        let
+            lastMsg =
+                (activeConversation model).messages
+                    |> List.reverse
+                    |> List.head
+        in
+        case lastMsg of
+            Just m ->
+                if m.role == AssistantRole && List.isEmpty m.toolCalls && not (String.isEmpty (String.trim m.content)) then
+                    ( { model | speakingMessageId = Just m.id }
+                    , audioAction
+                        (Encode.object
+                            [ ( "action", Encode.string "speak" )
+                            , ( "messageId", Encode.int m.id )
+                            , ( "text", Encode.string m.content )
+                            , ( "apiKey", Encode.string (effectiveApiKey model) )
+                            , ( "language", Encode.string model.settings.promptLanguage )
+                            ]
+                        )
+                    )
+
+                else
+                    ( model, Cmd.none )
+
+            Nothing ->
+                ( model, Cmd.none )
+
+
+viewMessage : I18n.Lang -> Maybe String -> Bool -> Bool -> Bool -> Bool -> Bool -> Maybe PendingJob -> List ChatPhotoRef -> MessageAudioMeta -> ChatMessage -> Html Msg
+viewMessage lang copiedBlockId isActiveStream canSaveAsShortcut canBookmarkService canInteract canRetryTool maybePendingJob prevWritablePhotos audioMeta message =
     let
         t =
             I18n.translations lang
@@ -9583,6 +9851,49 @@ viewMessage lang copiedBlockId isActiveStream canSaveAsShortcut canBookmarkServi
                                     , span [] [ text t.downloadMarkdown ]
                                     ]
                                 ]
+                                    ++ (if audioMeta.ttsEnabled then
+                                            [ button
+                                                [ Attr.type_ "button"
+                                                , Attr.classList [ ( "output-action-btn", True ), ( "copied", audioMeta.isSpeaking ) ]
+                                                , Attr.title
+                                                    (if audioMeta.isSpeaking then
+                                                        t.stopSpeakingBtn
+
+                                                     else
+                                                        t.speakBtn
+                                                    )
+                                                , Events.onClick (SpeakMessage message.id message.content)
+                                                ]
+                                                [ if audioMeta.isSpeaking then
+                                                    Icons.stopSquare 13
+
+                                                  else
+                                                    Icons.volume2 13
+                                                , span []
+                                                    [ text
+                                                        (if audioMeta.isSpeaking then
+                                                            t.stopSpeakingBtn
+
+                                                         else
+                                                            t.speakBtn
+                                                        )
+                                                    ]
+                                                ]
+                                            , button
+                                                [ Attr.type_ "button"
+                                                , Attr.class "output-action-btn"
+                                                , Attr.title t.retroRadioBtn
+                                                , Attr.disabled audioMeta.isRadioLoading
+                                                , Events.onClick (RenderRadioMessage message.id message.content)
+                                                ]
+                                                [ Icons.radio 13
+                                                , span [] [ text t.retroRadioBtn ]
+                                                ]
+                                            ]
+
+                                        else
+                                            []
+                                       )
 
                               else
                                 []
@@ -9663,6 +9974,32 @@ viewMessage lang copiedBlockId isActiveStream canSaveAsShortcut canBookmarkServi
 
                       else
                         text ""
+                    , case audioMeta.radioClip of
+                        Just clip ->
+                            div [ Attr.class "radio-player-card" ]
+                                [ div [ Attr.class "radio-player-head" ]
+                                    [ span [ Attr.class "radio-player-title" ]
+                                        [ Icons.radio 13
+                                        , span [] [ text clip.title ]
+                                        ]
+                                    , a
+                                        [ Attr.class "output-action-btn"
+                                        , Attr.href clip.url
+                                        , Attr.download ("broadcast-" ++ String.fromInt message.id ++ "." ++ clip.format)
+                                        ]
+                                        [ Icons.download 13
+                                        , span [] [ text t.retroRadioDownload ]
+                                        ]
+                                    ]
+                                , audio
+                                    [ Attr.controls True
+                                    , Attr.src clip.url
+                                    ]
+                                    []
+                                ]
+
+                        Nothing ->
+                            text ""
                     ]
                 , case message.stats of
                     Just st ->
@@ -10190,6 +10527,7 @@ viewComposerStagedArea model =
                                 , option [ Attr.value "summarize_docs" ] [ text (t.batchPresetOption "summarize_docs") ]
                                 , option [ Attr.value "extract_table" ] [ text (t.batchPresetOption "extract_table") ]
                                 , option [ Attr.value "transcribe_audio" ] [ text (t.batchPresetOption "transcribe_audio") ]
+                                , option [ Attr.value "radio_program" ] [ text (t.batchPresetOption "radio_program") ]
                                 , option [ Attr.value "custom" ] [ text (t.batchPresetOption "custom") ]
                                 ]
                             , select
@@ -11440,6 +11778,7 @@ settingsDecoder =
         |> andMap (optionalField "theme" Decode.string defaultSettings.theme)
         |> andMap (optionalField "language" Decode.string defaultSettings.language)
         |> andMap (optionalField "promptLanguage" Decode.string defaultSettings.promptLanguage)
+        |> andMap (optionalField "autoReadback" Decode.bool defaultSettings.autoReadback)
 
 
 skippedFileDecoder : Decoder ( String, SkippedFileReason )
@@ -11672,6 +12011,11 @@ healthDecoder =
         |> andMap (optionalField "audio" Decode.bool False)
         |> andMap (optionalField "asr" Decode.bool False)
         |> andMap (optionalField "asr_backend" Decode.string "none")
+        |> andMap (optionalField "tts" Decode.bool False)
+        |> andMap (optionalField "tts_backend" Decode.string "none")
+        |> andMap (optionalField "tts_languages" (Decode.list Decode.string) [])
+        |> andMap (optionalField "tts_voices" (Decode.list Decode.string) [])
+        |> andMap (optionalField "radio" Decode.bool False)
         |> andMap (optionalField "api_key_required" Decode.bool False)
         |> andMap (optionalField "webui_title" Decode.string "RKLLM Chat")
 
@@ -12127,6 +12471,7 @@ encodeSettings s =
         , ( "theme", Encode.string s.theme )
         , ( "language", Encode.string s.language )
         , ( "promptLanguage", Encode.string s.promptLanguage )
+        , ( "autoReadback", Encode.bool s.autoReadback )
         ]
 
 
@@ -13855,6 +14200,18 @@ viewInlineBatchCard model batchId =
                                 else
                                     []
                                )
+                            ++ (if s.preset == "radio_program" && s.counts.completed > 0 then
+                                    [ button
+                                        [ Attr.type_ "button"
+                                        , Attr.class "btn btn-sm btn-primary"
+                                        , Events.onClick (ExportBatch s.batchId "audio-zip")
+                                        ]
+                                        [ Icons.download 13, span [] [ text t.batchAudioZipBtn ] ]
+                                    ]
+
+                                else
+                                    []
+                               )
                             ++ (if hasAnyImageItems then
                                     [ button [ Attr.type_ "button", Attr.class "btn btn-sm", Events.onClick (ExportBatch s.batchId "xmp-zip") ]
                                         [ Icons.download 13, span [] [ text "XMP ZIP" ] ]
@@ -14083,8 +14440,23 @@ viewBatchInlineItem t copiedBlockId batchId preset apiKeyRequired it =
                             [ span [ Attr.class "batch-item-meta-hint" ] [ text hintText ] ]
                        )
 
+        radioAudioActions =
+            if preset == "radio_program" && it.status == "completed" then
+                [ button
+                    [ Attr.type_ "button"
+                    , Attr.class "output-action-btn"
+                    , Events.onClick (DownloadBatchItemAudio batchId it.itemId it.filename)
+                    ]
+                    [ Icons.download 13
+                    , span [] [ text t.downloadAudioBtn ]
+                    ]
+                ]
+
+            else
+                []
+
         allActions =
-            rawActions ++ imageActions
+            rawActions ++ imageActions ++ radioAudioActions
     in
     details [ Attr.class "batch-item-card", Attr.attribute "open" "" ]
         [ summary [ Attr.class "batch-item-summary" ]

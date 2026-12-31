@@ -88,7 +88,24 @@ from rkllm.prompt_cache import PromptCacheMatch
 from rkllm.prompt_cache import PromptCacheQuotaError
 from rkllm.pyodide_cache import PyodideAssetCache
 from rkllm.pyodide_cache import PyodideCacheError
+from rkllm.radio import build_fallback_radio_script
+from rkllm.radio import master_am_broadcast
+from rkllm.radio import normalize_radio_format
+from rkllm.radio import normalize_radio_preset
+from rkllm.radio import parse_radio_script
+from rkllm.radio import RADIO_EDITOR_SYSTEM_PROMPT
+from rkllm.radio import RADIO_MEDIA_TYPES
+from rkllm.radio import RadioConfig
+from rkllm.radio import RadioError
+from rkllm.radio import stitch_clean_program
 from rkllm.RKLLM import RKLLM
+from rkllm.tts import DEFAULT_TTS_MAX_CHARS
+from rkllm.tts import DEFAULT_TTS_MAX_CONCURRENT
+from rkllm.tts import DEFAULT_TTS_SAMPLE_RATE
+from rkllm.tts import PhononTTSBackend
+from rkllm.tts import SUPPORTED_TTS_FORMATS
+from rkllm.tts import TTS_MEDIA_TYPES
+from rkllm.tts import TTSError
 from rkllm.types import LLMCallState
 from rkllm.types import RKLLMCheckpointParam
 from rkllm.types import RKLLMSamplingParam
@@ -204,6 +221,14 @@ class ServerConfig:
     asr_command: str | None = None
     asr_model: str | None = None
     asr_timeout_seconds: int = DEFAULT_ASR_TIMEOUT_SECONDS
+    tts_backend: str = "auto"
+    tts_models: dict[str, str] = field(default_factory=dict)
+    tts_default_lang: str = "en"
+    tts_quant: str = "q8"
+    tts_default_voice: str = "en-us-0"
+    tts_voices: dict[str, str] = field(default_factory=dict)
+    tts_max_concurrent: int = DEFAULT_TTS_MAX_CONCURRENT
+    tts_max_chars: int = DEFAULT_TTS_MAX_CHARS
     api_key: str | None = None
     bind_host: str = ""
     trusted_proxies: list[str] = field(default_factory=list)
@@ -495,6 +520,37 @@ class CreateBatchRequest(BaseModel):
     delete_inputs_on_complete: bool = False
 
 
+class AudioSpeechRequest(BaseModel):
+    input: str
+    model: str | None = None
+    voice: str | None = None
+    language: str | None = None
+    response_format: str = "wav"
+    speed: float = 1.0
+    duration_delta: float = 0.0
+    strip_reasoning: bool = True
+
+
+class AudioRadioRequest(BaseModel):
+    input: str | None = None
+    topic: str | None = None
+    style: str = "news_bulletin"
+    preset: str = "am_night"
+    response_format: str = "ogg"
+    language: str = "auto"
+    title: str | None = None
+    station_name: str | None = None
+    announcer_voice: str | None = None
+    cohost_voice: str | None = None
+    use_llm_rewrite: bool = True
+    model: str | None = None
+    enable_thinking: bool = False
+    max_tokens: int = 1200
+    include_pips: bool = True
+    include_tuning: bool = True
+    background: bool = False
+
+
 def _normalize_stop(stop: str | list[str] | None) -> list[str]:
     if stop is None:
         return []
@@ -704,6 +760,8 @@ class RKLLMServerEngine:
         asr_backend: ExternalCommandASRBackend | None = None,
         parakeet_asr: ParakeetASRBackend | None = None,
         sherpa_module: Any = None,
+        phonon_tts: PhononTTSBackend | None = None,
+        ptts_module: Any = None,
         hf_tokenizer: Any = None,
         rkllm_lib: Any = None,
         rknn_lib: Any = None,
@@ -753,6 +811,29 @@ class RKLLMServerEngine:
             )
         self._asr_semaphore: asyncio.Semaphore | None = None
         self._asr_semaphore_loop: asyncio.AbstractEventLoop | None = None
+        self.phonon_tts: PhononTTSBackend | None = phonon_tts
+        if self.phonon_tts is None and config.tts_models:
+            self.phonon_tts = PhononTTSBackend(
+                models=config.tts_models,
+                default_lang=config.tts_default_lang,
+                quant=config.tts_quant,
+                default_voice=config.tts_default_voice,
+                custom_voices=config.tts_voices,
+                max_chars=config.tts_max_chars,
+                offline=config.offline,
+                ptts_module=ptts_module,
+            )
+        self._tts_semaphore: asyncio.Semaphore | None = None
+        self._tts_semaphore_loop: asyncio.AbstractEventLoop | None = None
+        self._radio_jobs_lock = threading.Lock()
+        self._radio_jobs: dict[str, dict[str, Any]] = {}
+        self._radio_tasks: dict[str, asyncio.Task[Any]] = {}
+        base_jobs = (
+            Path(config.jobs_dir)
+            if config.jobs_dir
+            else (Path.home() / ".cache" / "rkllm" / "jobs")
+        )
+        self._radio_jobs_dir = base_jobs / "radio"
         self.hf_tokenizer = hf_tokenizer
         self._rkllm_lib = rkllm_lib
         self._rknn_lib = rknn_lib
@@ -1072,6 +1153,462 @@ class RKLLMServerEngine:
                 )
             except Exception as exc:
                 logger.warning("Parakeet ASR preload failed: %s", exc)
+
+    @property
+    def effective_tts_backend_name(self) -> str:
+        req = (self.config.tts_backend or "auto").strip().lower()
+        if req == "none":
+            return "none"
+        if self.phonon_tts is not None and self.phonon_tts.configured_languages:
+            return "phonon"
+        return "none"
+
+    @property
+    def has_tts(self) -> bool:
+        return self.effective_tts_backend_name != "none"
+
+    def _get_tts_semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._tts_semaphore is None or self._tts_semaphore_loop is not loop:
+            self._tts_semaphore = asyncio.Semaphore(
+                max(1, int(self.config.tts_max_concurrent))
+            )
+            self._tts_semaphore_loop = loop
+        return self._tts_semaphore
+
+    async def start_tts(self) -> None:
+        """Optionally preload Phonon TTS weights at server startup."""
+        if self.effective_tts_backend_name == "phonon" and self.phonon_tts is not None:
+            try:
+                await asyncio.to_thread(self.phonon_tts.load_all)
+                logger.info(
+                    "Phonon TTS ready: languages=%s quant=%s",
+                    ",".join(self.phonon_tts.configured_languages),
+                    self.phonon_tts.quant,
+                )
+            except Exception as exc:
+                logger.warning("Phonon TTS preload failed: %s", exc)
+
+    def _require_tts(self) -> PhononTTSBackend:
+        if not self.has_tts or self.phonon_tts is None:
+            raise TTSError(
+                "Text-to-speech is not configured on this server (set --tts-model or server.tts_models).",
+                status_code=503,
+            )
+        return self.phonon_tts
+
+    async def complete_text(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        model: str | None = None,
+        enable_thinking: bool = False,
+        max_tokens: int = 1024,
+        temperature: float = 0.4,
+        slot_kind: str = "radio",
+    ) -> str:
+        """Run a single non-streaming completion turn under the FIFO NPU slot and release it cleanly."""
+        target = (model or "").strip() or self.active_model_name
+        if target not in self.model_profiles:
+            raise RuntimeError(f"Unknown model '{target}'.")
+        text, _stats = await self._run_batch_chat_turn(
+            model_name=target,
+            messages=messages,
+            enable_thinking=enable_thinking,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            slot_kind=slot_kind,
+        )
+        return text
+
+    async def synthesize_speech(
+        self,
+        text: str,
+        *,
+        language: str | None = None,
+        voice: str | None = None,
+        response_format: str = "wav",
+        speed: float = 1.0,
+        duration_delta: float = 0.0,
+        strip_reasoning: bool = True,
+    ) -> tuple[bytes, str, int]:
+        backend = self._require_tts()
+        async with self._get_tts_semaphore():
+            return await asyncio.to_thread(
+                backend.synthesize_bytes,
+                text,
+                language=language,
+                voice=voice,
+                response_format=response_format,
+                speed=speed,
+                duration_delta=duration_delta,
+                strip_reasoning=strip_reasoning,
+            )
+
+    async def synthesize_radio_program(
+        self,
+        req: AudioRadioRequest,
+        *,
+        slot_kind: str = "radio",
+    ) -> tuple[bytes, str, dict[str, Any]]:
+        """Generate a 1950s-60s AM broadcast: NPU script rewrite (releases slot) -> CPU TTS & AM mastering."""
+        backend = self._require_tts()
+        preset = normalize_radio_preset(req.preset)
+        fmt = normalize_radio_format(req.response_format)
+        source_text = (req.input or "").strip()
+        topic = (req.topic or "").strip()
+        if not source_text and not topic:
+            raise RadioError(
+                "Provide non-empty 'input' text or 'topic' for the radio broadcast.",
+                status_code=400,
+            )
+        if len(source_text) > 24000:
+            raise RadioError(
+                "Input text exceeds maximum 24000 characters for a single radio broadcast.",
+                status_code=400,
+            )
+
+        station_name = (
+            (req.station_name or "").strip() or "WKLLM Medium Wave"
+        )[:80]
+        raw_title = (req.title or "").strip()
+        fallback_title = raw_title or (topic[:80] if topic else "Broadcast")
+
+        # Stage 1 (optional NPU rewrite; slot released before Stage 2 audio rendering)
+        script: dict[str, Any]
+        if req.use_llm_rewrite:
+            lang_hint = (req.language or "auto").strip() or "auto"
+            style_hint = (req.style or "news_bulletin").strip() or "news_bulletin"
+            body_text = source_text or f"Write a short {style_hint} radio broadcast about: {topic}"
+            user_prompt = (
+                f"Station: {station_name}\n"
+                f"Style: {style_hint}\n"
+                f"Language: {lang_hint}\n"
+                f"Title: {fallback_title}\n\n"
+                f"Source material:\n{body_text}"
+            )
+            try:
+                raw_script = await self.complete_text(
+                    messages=[
+                        {"role": "system", "content": RADIO_EDITOR_SYSTEM_PROMPT},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    model=req.model,
+                    enable_thinking=req.enable_thinking,
+                    max_tokens=max(128, min(4096, int(req.max_tokens or 1200))),
+                    temperature=0.4,
+                    slot_kind=slot_kind,
+                )
+                script = parse_radio_script(raw_script)
+            except RadioError:
+                script = build_fallback_radio_script(
+                    source_text or topic,
+                    language=lang_hint,
+                    title=fallback_title,
+                )
+            except Exception as exc:
+                if source_text:
+                    logger.warning("Radio LLM rewrite failed (%s); falling back to verbatim script.", exc)
+                    script = build_fallback_radio_script(
+                        source_text,
+                        language=lang_hint,
+                        title=fallback_title,
+                    )
+                else:
+                    raise RadioError(f"Failed to generate radio script: {exc}", status_code=500) from exc
+        else:
+            script = build_fallback_radio_script(
+                source_text or topic,
+                language=req.language,
+                title=fallback_title,
+            )
+
+        if raw_title:
+            script["title"] = raw_title[:120]
+
+        if not req.include_pips or not req.include_tuning:
+            filtered = []
+            for seg in script.get("segments") or []:
+                st = str(seg.get("type", "")).strip().lower() if isinstance(seg, dict) else ""
+                if st == "pips" and not req.include_pips:
+                    continue
+                if st == "tuning" and not req.include_tuning:
+                    continue
+                filtered.append(seg)
+            if filtered:
+                script["segments"] = filtered
+
+        cfg = RadioConfig(
+            preset=preset,
+            output_format=fmt,
+            language=(req.language or "auto").strip() or "auto",
+            announcer_voice=(req.announcer_voice or self.config.tts_default_voice),
+            reader_voice=(req.cohost_voice or self.config.tts_default_voice),
+        )
+
+        # Stage 2: CPU TTS synthesis + procedural radio sound design + AM ffmpeg mastering
+        def _render_sync() -> tuple[bytes, str, float]:
+            def _synth(text: str, lang: str, voice: str | None, duration_delta: float):
+                return backend.synth_float32(
+                    text,
+                    language=lang,
+                    voice=voice,
+                    duration_delta=duration_delta,
+                    strip_reasoning=True,
+                )
+
+            clean_audio = stitch_clean_program(script, _synth, cfg)
+            audio_bytes, media_type = master_am_broadcast(
+                clean_audio,
+                preset=preset,
+                output_format=fmt,
+            )
+            dur = round(float(len(clean_audio)) / float(DEFAULT_TTS_SAMPLE_RATE), 2)
+            return audio_bytes, media_type, dur
+
+        async with self._get_tts_semaphore():
+            audio_bytes, media_type, duration_sec = await asyncio.to_thread(_render_sync)
+
+        meta = {
+            "title": str(script.get("title") or fallback_title),
+            "preset": preset,
+            "format": fmt,
+            "media_type": media_type,
+            "duration_sec": duration_sec,
+            "segments": len(script.get("segments") or []),
+            "script": script,
+        }
+        return audio_bytes, media_type, meta
+
+    def _cleanup_radio_jobs_locked(self, now: float | None = None) -> None:
+        ref = time.time() if now is None else float(now)
+        ttl = 3600.0
+        for jid in list(self._radio_jobs.keys()):
+            job = self._radio_jobs[jid]
+            if job.get("status") in ("completed", "failed", "cancelled"):
+                fin = float(job.get("finished_at") or job.get("created_at") or ref)
+                if ref - fin >= ttl:
+                    audio_path = job.get("audio_path")
+                    if audio_path:
+                        try:
+                            Path(audio_path).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    self._radio_jobs.pop(jid, None)
+        if len(self._radio_jobs) > 16:
+            terminal = [
+                (float(j.get("created_at") or 0.0), jid)
+                for jid, j in self._radio_jobs.items()
+                if j.get("status") in ("completed", "failed", "cancelled")
+            ]
+            terminal.sort()
+            while len(self._radio_jobs) > 16 and terminal:
+                _ts, old_id = terminal.pop(0)
+                old_job = self._radio_jobs.pop(old_id, None)
+                if old_job and old_job.get("audio_path"):
+                    try:
+                        Path(old_job["audio_path"]).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+    def create_radio_job(self, req: AudioRadioRequest) -> dict[str, Any]:
+        preset = normalize_radio_preset(req.preset)
+        fmt = normalize_radio_format(req.response_format)
+        source_text = (req.input or "").strip()
+        topic = (req.topic or "").strip()
+        if not source_text and not topic:
+            raise RadioError(
+                "Provide non-empty 'input' text or 'topic' for the radio broadcast.",
+                status_code=400,
+            )
+        if len(source_text) > 24000:
+            raise RadioError(
+                "Input text exceeds maximum 24000 characters for a single radio broadcast.",
+                status_code=400,
+            )
+        with self._radio_jobs_lock:
+            self._cleanup_radio_jobs_locked()
+            active_count = sum(
+                1
+                for j in self._radio_jobs.values()
+                if j.get("status") in ("queued", "running")
+            )
+            if active_count >= 4:
+                raise RadioError(
+                    "Too many active radio render jobs; retry shortly.",
+                    status_code=429,
+                )
+            job_id = f"radio_{uuid.uuid4().hex[:16]}"
+            now = round(time.time(), 3)
+            job_obj: dict[str, Any] = {
+                "job_id": job_id,
+                "status": "queued",
+                "preset": preset,
+                "format": fmt,
+                "media_type": RADIO_MEDIA_TYPES[fmt],
+                "title": (req.title or topic[:80] or "Broadcast").strip(),
+                "created_at": now,
+                "started_at": None,
+                "finished_at": None,
+                "duration_sec": None,
+                "error": None,
+                "audio_path": None,
+                "audio_bytes": None,
+            }
+            self._radio_jobs[job_id] = job_obj
+            task = asyncio.create_task(self._run_radio_job(job_id, req))
+            self._radio_tasks[job_id] = task
+            return self._public_radio_job(job_obj)
+
+    def _public_radio_job(self, job: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "job_id": job["job_id"],
+            "status": job["status"],
+            "preset": job["preset"],
+            "format": job["format"],
+            "media_type": job["media_type"],
+            "title": job.get("title"),
+            "created_at": job.get("created_at"),
+            "started_at": job.get("started_at"),
+            "finished_at": job.get("finished_at"),
+            "duration_sec": job.get("duration_sec"),
+            "error": job.get("error"),
+            "audio_ready": job["status"] == "completed"
+            and (bool(job.get("audio_path")) or job.get("audio_bytes") is not None),
+        }
+
+    async def _run_radio_job(self, job_id: str, req: AudioRadioRequest) -> None:
+        with self._radio_jobs_lock:
+            job = self._radio_jobs.get(job_id)
+            if job is None or job.get("status") == "cancelled":
+                self._radio_tasks.pop(job_id, None)
+                return
+            job["status"] = "running"
+            job["started_at"] = round(time.time(), 3)
+        try:
+            audio_bytes, media_type, meta = await self.synthesize_radio_program(
+                req, slot_kind="radio"
+            )
+            audio_path_str: str | None = None
+            stored_bytes: bytes | None = None
+            if self.config.persist_jobs:
+                self._radio_jobs_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.chmod(self._radio_jobs_dir, 0o700)
+                except OSError:
+                    pass
+                out_path = self._radio_jobs_dir / f"{job_id}.{meta['format']}"
+                await asyncio.to_thread(out_path.write_bytes, audio_bytes)
+                try:
+                    os.chmod(out_path, 0o600)
+                except OSError:
+                    pass
+                audio_path_str = str(out_path)
+            else:
+                stored_bytes = audio_bytes
+
+            with self._radio_jobs_lock:
+                job = self._radio_jobs.get(job_id)
+                if job is not None and job.get("status") != "cancelled":
+                    job["status"] = "completed"
+                    job["finished_at"] = round(time.time(), 3)
+                    job["duration_sec"] = meta.get("duration_sec")
+                    job["title"] = meta.get("title") or job.get("title")
+                    job["media_type"] = media_type
+                    job["audio_path"] = audio_path_str
+                    job["audio_bytes"] = stored_bytes
+                    job["error"] = None
+                elif audio_path_str:
+                    try:
+                        Path(audio_path_str).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        except asyncio.CancelledError:
+            with self._radio_jobs_lock:
+                job = self._radio_jobs.get(job_id)
+                if job is not None:
+                    job["status"] = "cancelled"
+                    job["finished_at"] = round(time.time(), 3)
+            raise
+        except Exception as exc:
+            logger.exception("Background radio job %s failed", job_id)
+            err_msg = exc.message if isinstance(exc, (RadioError, TTSError)) else str(exc)
+            with self._radio_jobs_lock:
+                job = self._radio_jobs.get(job_id)
+                if job is not None:
+                    job["status"] = "failed"
+                    job["finished_at"] = round(time.time(), 3)
+                    job["error"] = err_msg[:500]
+        finally:
+            self._radio_tasks.pop(job_id, None)
+
+    def get_radio_job(self, job_id: str) -> dict[str, Any] | None:
+        if not re.fullmatch(r"radio_[a-f0-9]{16}", job_id or ""):
+            return None
+        with self._radio_jobs_lock:
+            self._cleanup_radio_jobs_locked()
+            job = self._radio_jobs.get(job_id)
+            return self._public_radio_job(job) if job is not None else None
+
+    def get_radio_job_audio(self, job_id: str) -> tuple[Path | None, bytes | None, str, str]:
+        if not re.fullmatch(r"radio_[a-f0-9]{16}", job_id or ""):
+            raise RadioError(f"Invalid radio job ID '{job_id}'.", status_code=400)
+        with self._radio_jobs_lock:
+            job = self._radio_jobs.get(job_id)
+            if job is None:
+                raise RadioError(f"Radio job '{job_id}' not found.", status_code=404)
+            if job.get("status") != "completed":
+                raise RadioError(
+                    f"Radio job '{job_id}' is not completed (status='{job.get('status')}').",
+                    status_code=409,
+                )
+            audio_path = job.get("audio_path")
+            audio_bytes = job.get("audio_bytes")
+            fmt = str(job.get("format") or "ogg")
+            media_type = str(job.get("media_type") or RADIO_MEDIA_TYPES.get(fmt, "audio/ogg"))
+            p = Path(audio_path) if audio_path else None
+            if p is not None and not p.is_file():
+                p = None
+            if p is None and audio_bytes is None:
+                raise RadioError(
+                    f"Rendered audio for radio job '{job_id}' is no longer available.",
+                    status_code=404,
+                )
+            return p, audio_bytes, media_type, f"{job_id}.{fmt}"
+
+    def delete_radio_job(self, job_id: str) -> bool:
+        if not re.fullmatch(r"radio_[a-f0-9]{16}", job_id or ""):
+            raise RadioError(f"Invalid radio job ID '{job_id}'.", status_code=400)
+        task: asyncio.Task[Any] | None = None
+        with self._radio_jobs_lock:
+            job = self._radio_jobs.pop(job_id, None)
+            if job is None:
+                return False
+            job["status"] = "cancelled"
+            audio_path = job.get("audio_path")
+            if audio_path:
+                try:
+                    Path(audio_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            task = self._radio_tasks.pop(job_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+        return True
+
+    async def shutdown_radio_jobs(self) -> None:
+        tasks: list[asyncio.Task[Any]] = []
+        with self._radio_jobs_lock:
+            for jid, t in list(self._radio_tasks.items()):
+                if not t.done():
+                    t.cancel()
+                    tasks.append(t)
+                job = self._radio_jobs.get(jid)
+                if job is not None and job.get("status") in ("queued", "running"):
+                    job["status"] = "cancelled"
+            self._radio_tasks.clear()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def models_info(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -1992,6 +2529,59 @@ class RKLLMServerEngine:
                 raw_text=summary_text,
                 parsed={"summary": summary_text, "chunks": len(chunks)},
                 usage=usage_out,
+            )
+            return
+
+        if preset == "radio_program":
+            self._require_tts()
+            try:
+                doc_text = await asyncio.to_thread(
+                    extract_document_text_from_bytes,
+                    raw_bytes,
+                    filename=filename,
+                    mime_type=mime_type,
+                )
+            except Exception:
+                doc_text = raw_bytes.decode("utf-8", errors="replace")
+            doc_text = (doc_text or "").strip()
+            if not doc_text:
+                raise BatchError(
+                    f"No readable text extracted from '{filename}' for radio broadcast."
+                )
+            radio_req = AudioRadioRequest(
+                input=doc_text[:24000],
+                topic=custom_prompt or None,
+                preset="am_night",
+                response_format="ogg",
+                language=lang if lang and lang != "auto" else "auto",
+                title=Path(filename).stem or filename,
+                use_llm_rewrite=True,
+                model=model_id,
+                enable_thinking=enable_thinking,
+                max_tokens=max_tokens or 1200,
+            )
+            audio_bytes, media_type, meta = await self.synthesize_radio_program(
+                radio_req, slot_kind="batch"
+            )
+            audio_file = self.batch_manager.save_item_audio(
+                batch_id,
+                item_id,
+                audio_bytes,
+                ext=str(meta.get("format") or "ogg"),
+            )
+            self.batch_manager.complete_item(
+                batch_id,
+                item_id,
+                raw_text=json.dumps(meta.get("script") or {}, ensure_ascii=False),
+                parsed={
+                    "title": meta.get("title"),
+                    "preset": meta.get("preset"),
+                    "format": meta.get("format"),
+                    "media_type": media_type,
+                    "duration_sec": meta.get("duration_sec"),
+                    "segments": meta.get("segments"),
+                    "audio_file": audio_file,
+                },
             )
             return
 
@@ -3862,12 +4452,14 @@ def create_app(
     async def lifespan(_app: FastAPI):
         engine.start()
         await engine.start_asr()
+        await engine.start_tts()
         engine.start_batch_worker()
         try:
             yield
         finally:
             await engine.shutdown_batches()
             await engine.shutdown_jobs()
+            await engine.shutdown_radio_jobs()
             engine.stop()
 
     app = FastAPI(
@@ -3957,6 +4549,7 @@ def create_app(
         if (
             path == "/v1/bookmarks"
             or path.startswith("/v1/bookmarks/")
+            or path.startswith("/v1/audio/radio")
             or path
             in (
                 "/v1/models/select",
@@ -3965,6 +4558,7 @@ def create_app(
                 "/v1/kv_cache/clear",
                 "/v1/prompt_cache/clear",
                 "/v1/audio/stream/ticket",
+                "/v1/audio/speech",
             )
         ):
             return 1024 * 1024
@@ -4315,6 +4909,19 @@ def create_app(
             "asr_backend": engine.effective_asr_backend_name,
             "asr_model": engine.asr_model_name,
             "asr_stream": engine.asr_stream_available,
+            "tts": engine.has_tts,
+            "tts_backend": engine.effective_tts_backend_name,
+            "tts_languages": (
+                engine.phonon_tts.configured_languages
+                if engine.has_tts and engine.phonon_tts is not None
+                else []
+            ),
+            "tts_voices": (
+                engine.phonon_tts.list_voices()
+                if engine.has_tts and engine.phonon_tts is not None
+                else []
+            ),
+            "radio": engine.has_tts,
             "stats": engine.get_stats_snapshot(),
         }
 
@@ -4789,6 +5396,190 @@ def create_app(
                 except Exception:
                     pass
 
+    @app.post(
+        "/v1/audio/speech",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def audio_speech_route(req: AudioSpeechRequest, request: Request):
+        if not engine.has_tts or engine.phonon_tts is None:
+            return _openai_error(
+                503,
+                "Text-to-speech is not configured on this server.",
+            )
+        fmt = (req.response_format or "wav").strip().lower()
+        if fmt not in SUPPORTED_TTS_FORMATS:
+            return _openai_error(
+                400,
+                f"Unsupported TTS response_format '{req.response_format}'. "
+                f"Expected one of: {', '.join(SUPPORTED_TTS_FORMATS)}.",
+            )
+        backend = engine.phonon_tts
+
+        if fmt == "pcm":
+            try:
+                sample_rate, gen = backend.stream_pcm16(
+                    req.input,
+                    language=req.language,
+                    voice=req.voice,
+                    speed=req.speed,
+                    duration_delta=req.duration_delta,
+                    strip_reasoning=req.strip_reasoning,
+                )
+            except TTSError as exc:
+                return _openai_error(exc.status_code, exc.message)
+            except Exception:
+                logger.exception("TTS stream setup failed")
+                return _openai_error(500, "Speech synthesis failed.")
+
+            async def _pcm_stream() -> AsyncIterator[bytes]:
+                sentinel = object()
+                try:
+                    async with engine._get_tts_semaphore():
+                        while True:
+                            if await request.is_disconnected():
+                                break
+                            chunk = await asyncio.to_thread(next, gen, sentinel)
+                            if chunk is sentinel:
+                                break
+                            if chunk:
+                                yield chunk  # type: ignore[misc]
+                finally:
+                    try:
+                        gen.close()
+                    except Exception:
+                        pass
+
+            return StreamingResponse(
+                _pcm_stream(),
+                media_type=TTS_MEDIA_TYPES["pcm"],
+                headers={
+                    "X-Audio-Sample-Rate": str(sample_rate),
+                    "X-Audio-Channels": "1",
+                    "X-Audio-Format": "s16le",
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+
+        try:
+            audio_bytes, media_type, sample_rate = await engine.synthesize_speech(
+                req.input,
+                language=req.language,
+                voice=req.voice,
+                response_format=fmt,
+                speed=req.speed,
+                duration_delta=req.duration_delta,
+                strip_reasoning=req.strip_reasoning,
+            )
+        except TTSError as exc:
+            return _openai_error(exc.status_code, exc.message)
+        except Exception:
+            logger.exception("TTS synthesis failed")
+            return _openai_error(500, "Speech synthesis failed.")
+
+        return Response(
+            content=audio_bytes,
+            media_type=media_type,
+            headers={
+                "Content-Disposition": f'attachment; filename="speech.{fmt}"',
+                "X-Audio-Sample-Rate": str(sample_rate),
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @app.post(
+        "/v1/audio/radio",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def audio_radio_route(req: AudioRadioRequest):
+        if not engine.has_tts:
+            return _openai_error(
+                503,
+                "Radio broadcast requires TTS (--tts-model) to be configured.",
+            )
+        if req.background:
+            try:
+                job_info = engine.create_radio_job(req)
+            except (RadioError, TTSError) as exc:
+                return _openai_error(exc.status_code, exc.message)
+            except Exception:
+                logger.exception("Failed to schedule background radio job")
+                return _openai_error(500, "Failed to schedule radio job.")
+            return JSONResponse(status_code=202, content=job_info)
+
+        try:
+            audio_bytes, media_type, meta = await engine.synthesize_radio_program(
+                req, slot_kind="radio"
+            )
+        except (RadioError, TTSError) as exc:
+            return _openai_error(exc.status_code, exc.message)
+        except Exception:
+            logger.exception("Radio broadcast synthesis failed")
+            return _openai_error(500, "Radio broadcast synthesis failed.")
+
+        fmt = str(meta.get("format") or "ogg")
+        dl_name = _content_disposition_attachment(
+            f"{meta.get('title') or 'broadcast'}.{fmt}",
+            f"broadcast.{fmt}",
+        )
+        return Response(
+            content=audio_bytes,
+            media_type=media_type,
+            headers={
+                "Content-Disposition": dl_name,
+                "X-Radio-Preset": str(meta.get("preset") or "am_night"),
+                "X-Radio-Duration-Sec": str(meta.get("duration_sec") or 0),
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @app.get(
+        "/v1/audio/radio/jobs/{job_id}",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def get_audio_radio_job_route(job_id: str):
+        job = engine.get_radio_job(job_id)
+        if job is None:
+            return _openai_error(404, f"Radio job '{job_id}' not found.")
+        return job
+
+    @app.get(
+        "/v1/audio/radio/jobs/{job_id}/audio",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def get_audio_radio_job_audio_route(job_id: str):
+        try:
+            audio_path, audio_bytes, media_type, dl_name = engine.get_radio_job_audio(
+                job_id
+            )
+        except RadioError as exc:
+            return _openai_error(exc.status_code, exc.message)
+        headers = {
+            "Content-Disposition": _content_disposition_attachment(dl_name, "radio.ogg"),
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        }
+        if audio_path is not None:
+            return FileResponse(audio_path, media_type=media_type, headers=headers)
+        assert audio_bytes is not None
+        return Response(content=audio_bytes, media_type=media_type, headers=headers)
+
+    @app.delete(
+        "/v1/audio/radio/jobs/{job_id}",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def delete_audio_radio_job_route(job_id: str):
+        try:
+            deleted = engine.delete_radio_job(job_id)
+        except RadioError as exc:
+            return _openai_error(exc.status_code, exc.message)
+        if not deleted:
+            return _openai_error(404, f"Radio job '{job_id}' not found.")
+        return {"deleted": True, "job_id": job_id}
+
     # --- Server-side NVMe-backed batch queue endpoints ---
 
     def _require_batch_manager() -> BatchQueueManager:
@@ -5081,17 +5872,50 @@ def create_app(
         )
 
     @app.get(
+        "/v1/batches/{batch_id}/items/{item_id}/audio",
+        dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
+    )
+    async def get_batch_item_audio_route(batch_id: str, item_id: str):
+        mgr = _require_batch_manager()
+        try:
+            audio_path, media_type, dl_name = await asyncio.to_thread(
+                mgr.get_item_audio_path, batch_id, item_id
+            )
+        except BatchError as exc:
+            return _openai_error(exc.status_code, exc.message)
+        return FileResponse(
+            audio_path,
+            media_type=media_type,
+            headers={
+                "Content-Disposition": _content_disposition_attachment(
+                    dl_name, f"{item_id}.ogg"
+                ),
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'; sandbox",
+            },
+        )
+
+    @app.get(
         "/v1/batches/{batch_id}/export",
         dependencies=[Depends(verify_same_origin), Depends(verify_auth)],
     )
     async def export_batch_route(batch_id: str, format: str = "json"):
         mgr = _require_batch_manager()
         norm_fmt = (format or "json").strip().lower()
-        if norm_fmt in ("images-zip", "images_zip"):
+        if norm_fmt in ("images-zip", "images_zip", "audio-zip", "audio_zip"):
+            builder = (
+                mgr.export_batch_audio_zip_to_file
+                if norm_fmt in ("audio-zip", "audio_zip")
+                else mgr.export_batch_images_zip_to_file
+            )
+            fallback_zip = (
+                f"{batch_id}-audio.zip"
+                if norm_fmt in ("audio-zip", "audio_zip")
+                else f"{batch_id}-images.zip"
+            )
             try:
-                tmp_path, zip_name = await asyncio.to_thread(
-                    mgr.export_batch_images_zip_to_file, batch_id
-                )
+                tmp_path, zip_name = await asyncio.to_thread(builder, batch_id)
             except BatchError as exc:
                 return _openai_error(exc.status_code, exc.message)
             return FileResponse(
@@ -5099,7 +5923,7 @@ def create_app(
                 media_type="application/zip",
                 headers={
                     "Content-Disposition": _content_disposition_attachment(
-                        zip_name, f"{batch_id}-images.zip"
+                        zip_name, fallback_zip
                     ),
                     "Cache-Control": "no-store",
                     "X-Content-Type-Options": "nosniff",
@@ -8217,6 +9041,7 @@ def create_app(
             "script-src 'self'; "
             "style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data:; "
+            "media-src 'self' blob:; "
             "connect-src 'self'; "
             "frame-src 'self'; "
             "object-src 'none'; "

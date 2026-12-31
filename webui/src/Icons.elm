@@ -24,6 +24,7 @@ module Icons exposing
     , paperclip
     , pencil
     , plus
+    , radio
     , refresh
     , rotateCcw
     , shieldAlert
@@ -33,6 +34,7 @@ module Icons exposing
     , stopSquare
     , terminal
     , trash
+    , volume2
     , wrench
     )
 
@@ -388,6 +390,26 @@ mic size =
         [ path "M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"
         , path "M19 10v2a7 7 0 0 1-14 0v-2"
         , line "12" "19" "12" "22"
+        ]
+
+
+volume2 : Int -> Html msg
+volume2 size =
+    icon size
+        [ path "M11 5 6 9H2v6h4l5 4V5Z"
+        , path "M15.54 8.46a5 5 0 0 1 0 7.07"
+        , path "M19.07 4.93a10 10 0 0 1 0 14.14"
+        ]
+
+
+radio : Int -> Html msg
+radio size =
+    icon size
+        [ path "M4.9 19.1C1 15.2 1 8.8 4.9 4.9"
+        , path "M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"
+        , path "M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"
+        , path "M19.1 4.9C23 8.8 23 15.1 19.1 19"
+        , circle "12" "12" "2"
         ]
 
 

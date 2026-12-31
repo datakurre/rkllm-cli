@@ -26,6 +26,7 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 import threading
 import time
 import uuid
@@ -47,8 +48,16 @@ SUPPORTED_BATCH_PRESETS = (
     "extract_table",
     "url_digest",
     "transcribe_audio",
+    "radio_program",
     "custom",
 )
+
+_SAFE_AUDIO_EXTS = frozenset({"ogg", "mp3", "wav"})
+_AUDIO_EXT_MEDIA_TYPES = {
+    "ogg": "audio/ogg",
+    "mp3": "audio/mpeg",
+    "wav": "audio/wav",
+}
 
 TERMINAL_BATCH_STATUSES = frozenset({"completed", "failed", "cancelled"})
 TERMINAL_ITEM_STATUSES = frozenset({"completed", "failed", "cancelled"})
@@ -613,6 +622,95 @@ class BatchQueueManager:
             raise BatchError(f"Invalid item ID '{item_id}'.", status_code=400)
         idx_str = item_id[len("item_") :]
         return self._items_dir(batch_id) / f"{idx_str}_result.json"
+
+    def _item_audio_path(
+        self, batch_id: str, item_id: str, ext: str = "ogg"
+    ) -> Path:
+        if not _SAFE_ITEM_ID_RE.fullmatch(item_id):
+            raise BatchError(f"Invalid item ID '{item_id}'.", status_code=400)
+        norm_ext = ext.strip().lower().lstrip(".")
+        if norm_ext not in _SAFE_AUDIO_EXTS:
+            raise BatchError(
+                f"Unsupported audio extension '{ext}'.", status_code=400
+            )
+        idx_str = item_id[len("item_") :]
+        return self._items_dir(batch_id) / f"{idx_str}_audio.{norm_ext}"
+
+    def save_item_audio(
+        self,
+        batch_id: str,
+        item_id: str,
+        audio_bytes: bytes,
+        *,
+        ext: str,
+    ) -> str:
+        """Persist rendered radio/audio output for a batch item atomically."""
+        norm_ext = ext.strip().lower().lstrip(".")
+        if norm_ext not in _SAFE_AUDIO_EXTS:
+            raise BatchError(f"Unsupported audio extension '{ext}'.")
+        with self._lock:
+            self._load_manifest_locked(batch_id)
+            if _read_json(self._item_meta_path(batch_id, item_id)) is None:
+                raise BatchError(f"Item '{item_id}' not found.", status_code=404)
+            target = self._item_audio_path(batch_id, item_id, norm_ext)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                dir=target.parent, prefix=f".{target.name}."
+            )
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "wb") as fp:
+                    fp.write(audio_bytes)
+                _chmod_private_file(tmp_path)
+                os.replace(tmp_path, target)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
+            return target.name
+
+    def get_item_audio_path(
+        self, batch_id: str, item_id: str
+    ) -> tuple[Path, str, str]:
+        """Return (audio_path, media_type, download_filename) for a completed radio item."""
+        with self._lock:
+            self._load_manifest_locked(batch_id)
+            meta = _read_json(self._item_meta_path(batch_id, item_id))
+            if meta is None:
+                raise BatchError(f"Item '{item_id}' not found.", status_code=404)
+            if str(meta.get("status") or "") != "completed":
+                raise BatchError(
+                    f"Item '{item_id}' is not completed (status='{meta.get('status')}').",
+                    status_code=409,
+                )
+            res = _read_json(self._item_result_path(batch_id, item_id))
+            parsed = (
+                res.get("parsed")
+                if isinstance(res, dict) and isinstance(res.get("parsed"), dict)
+                else {}
+            )
+            ext_hint = str(parsed.get("format") or "").strip().lower().lstrip(".")
+            candidates = (
+                [ext_hint] if ext_hint in _SAFE_AUDIO_EXTS else []
+            ) + [e for e in ("ogg", "mp3", "wav") if e != ext_hint]
+            found_path: Path | None = None
+            found_ext = "ogg"
+            for cand_ext in candidates:
+                cand_path = self._item_audio_path(batch_id, item_id, cand_ext)
+                if cand_path.is_file():
+                    found_path = cand_path
+                    found_ext = cand_ext
+                    break
+            if found_path is None:
+                raise BatchError(
+                    f"Rendered audio for '{item_id}' was not found.",
+                    status_code=404,
+                )
+            base_name = _sanitize_filename(
+                str(meta.get("filename") or ""), fallback=item_id
+            )
+            stem = Path(base_name).stem or item_id
+            dl_name = f"{stem}.{found_ext}"
+            return found_path, _AUDIO_EXT_MEDIA_TYPES[found_ext], dl_name
 
     def _reduce_result_path(self, batch_id: str) -> Path:
         return self._batch_dir(batch_id) / "reduce_result.json"
@@ -1625,8 +1723,20 @@ class BatchQueueManager:
                 zip_name,
             )
 
+        if norm_fmt in ("audio-zip", "audio_zip"):
+            tmp_path, zip_name = self.export_batch_audio_zip_to_file(batch_id)
+            try:
+                content = tmp_path.read_bytes()
+            finally:
+                tmp_path.unlink(missing_ok=True)
+            return (
+                content,
+                "application/zip",
+                zip_name,
+            )
+
         raise BatchError(
-            f"Unsupported export format '{fmt}'. Expected one of: json, jsonl, csv, markdown, xmp-zip, images-zip."
+            f"Unsupported export format '{fmt}'. Expected one of: json, jsonl, csv, markdown, xmp-zip, images-zip, audio-zip."
         )
 
     def _build_image_description_result(
@@ -1851,6 +1961,72 @@ class BatchQueueManager:
                 raise
 
             return tmp_path, f"{batch_id}-images.zip"
+
+    def export_batch_audio_zip_to_file(self, batch_id: str) -> tuple[Path, str]:
+        """Build a ZIP_STORED archive of rendered audio broadcasts from a radio_program batch."""
+        batch = self.get_batch(batch_id, include_results=True)
+        items = batch.get("items") or []
+
+        with self._export_zip_sem:
+            with self._lock:
+                self.cleanup()
+                if _dir_size_bytes(self.batches_dir) >= self.max_bytes:
+                    raise BatchError(
+                        "Batch storage quota exceeded; cannot build audio ZIP export.",
+                        status_code=507,
+                    )
+
+            tmp_dir = self._exports_tmp_dir()
+            _ensure_private_dir(tmp_dir)
+            tmp_path = tmp_dir / f"{batch_id}-{uuid.uuid4().hex[:8]}-audio.zip"
+
+            included_audio = 0
+            used_names: set[str] = set()
+
+            def _unique_arcname(candidate: str) -> str:
+                if candidate not in used_names:
+                    used_names.add(candidate)
+                    return candidate
+                stem, dot, ext = candidate.rpartition(".")
+                if not dot:
+                    stem, ext = candidate, ""
+                idx = 2
+                while True:
+                    alt = f"{stem}_{idx}.{ext}" if ext else f"{stem}_{idx}"
+                    if alt not in used_names:
+                        used_names.add(alt)
+                        return alt
+                    idx += 1
+
+            try:
+                with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_STORED) as zf:
+                    for it in items:
+                        if str(it.get("status") or "") != "completed":
+                            continue
+                        item_id = str(it.get("item_id") or "")
+                        if not _SAFE_ITEM_ID_RE.fullmatch(item_id):
+                            continue
+                        try:
+                            audio_path, _mtype, dl_name = self.get_item_audio_path(
+                                batch_id, item_id
+                            )
+                        except BatchError:
+                            continue
+                        arc_name = _unique_arcname(dl_name)
+                        zf.write(audio_path, arcname=arc_name)
+                        included_audio += 1
+
+                    if included_audio == 0:
+                        raise BatchError(
+                            "No completed audio items available for audio ZIP export.",
+                            status_code=400,
+                        )
+                _chmod_private_file(tmp_path)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
+
+            return tmp_path, f"{batch_id}-audio.zip"
 
     def cleanup(self, *, now: float | None = None) -> dict[str, int]:
         """Reap expired uploads, expired paused/terminal batches, orphan dirs/exports, and enforce disk quota."""

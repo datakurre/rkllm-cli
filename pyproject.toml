@@ -10,6 +10,7 @@ dependencies = [
     "fastapi>=0.115.11",
     "huggingface-hub>=0.29.1",
     "pillow>=11.1.0",
+    "ptts>=0.4.1",
     "pydantic>=2.10.6",
     "sherpa-onnx>=2.0.0",
     "torchvision>=0.21.0",

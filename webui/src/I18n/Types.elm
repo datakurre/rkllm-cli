@@ -485,6 +485,16 @@ type alias Translations =
     , voicePttIdleTitle : String
     , voicePttIdleAria : String
     , voicePttRecordingNotice : String
+    , speakBtn : String
+    , stopSpeakingBtn : String
+    , speakingNotice : String
+    , autoReadbackLabel : String
+    , helpAutoReadback : String
+    , retroRadioBtn : String
+    , retroRadioRendering : String
+    , retroRadioDownload : String
+    , batchAudioZipBtn : String
+    , downloadAudioBtn : String
 
     -- Transcript Markdown export labels
     , exportMdTitlePrefix : String

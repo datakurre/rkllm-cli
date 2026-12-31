@@ -545,6 +545,9 @@ translations =
                 "transcribe_audio" ->
                     "Litteroi ääni (ASR)"
 
+                "radio_program" ->
+                    "Retro AM-radiolähetys"
+
                 _ ->
                     "Mukautettu kehote-eräajo"
     , batchPresetOption =
@@ -564,6 +567,9 @@ translations =
 
                 "transcribe_audio" ->
                     "Litteroi ääni (ASR)"
+
+                "radio_program" ->
+                    "Retro AM-radiolähetys (1950–60-luku → Ogg)"
 
                 _ ->
                     "Mukautettu kehote tiedostokohtaisesti"
@@ -737,6 +743,16 @@ translations =
     , voicePttIdleTitle = "Pidä pohjassa puhuaksesi ja lähetä automaattisesti"
     , voicePttIdleAria = "Pidä mikrofonipainiketta pohjassa puhuaksesi ja lähetä automaattisesti"
     , voicePttRecordingNotice = "Nauhoitetaan… vapauta mikrofoni litterointia ja lähetystä varten"
+    , speakBtn = "Lue ääneen"
+    , stopSpeakingBtn = "Pysäytä"
+    , speakingNotice = "Puhutaan…"
+    , autoReadbackLabel = "Lue vastaukset automaattisesti"
+    , helpAutoReadback = "Toistaa avustajan vastaukset automaattisesti ääneen niiden valmistuttua, kun palvelimen puhesynteesi (TTS) on käytössä."
+    , retroRadioBtn = "Retroradio"
+    , retroRadioRendering = "Luodaan AM-lähetystä…"
+    , retroRadioDownload = "Lataa lähetys"
+    , batchAudioZipBtn = "Ääni-ZIP"
+    , downloadAudioBtn = "Lataa ääni"
     , exportMdTitlePrefix = "RKLLM-keskusteluloki"
     , exportMdUntitled = "Nimetön"
     , exportMdExported = "Viety"

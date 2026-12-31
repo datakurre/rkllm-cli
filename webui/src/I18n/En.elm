@@ -545,6 +545,9 @@ translations =
                 "transcribe_audio" ->
                     "Transcribe Audio (ASR)"
 
+                "radio_program" ->
+                    "Retro AM Radio Broadcast"
+
                 _ ->
                     "Custom Prompt Batch"
     , batchPresetOption =
@@ -564,6 +567,9 @@ translations =
 
                 "transcribe_audio" ->
                     "Transcribe Audio (ASR)"
+
+                "radio_program" ->
+                    "Retro AM Radio Broadcast (1950s–60s → Ogg)"
 
                 _ ->
                     "Custom Prompt per File"
@@ -737,6 +743,16 @@ translations =
     , voicePttIdleTitle = "Hold to record voice & auto-send"
     , voicePttIdleAria = "Hold microphone to record voice and auto-send"
     , voicePttRecordingNotice = "Recording… release microphone to transcribe & send"
+    , speakBtn = "Speak"
+    , stopSpeakingBtn = "Stop"
+    , speakingNotice = "Speaking…"
+    , autoReadbackLabel = "Auto-readback replies"
+    , helpAutoReadback = "Automatically synthesize and play assistant replies aloud once finished when server TTS is enabled."
+    , retroRadioBtn = "Retro Radio"
+    , retroRadioRendering = "Rendering AM broadcast…"
+    , retroRadioDownload = "Download broadcast"
+    , batchAudioZipBtn = "Audio ZIP"
+    , downloadAudioBtn = "Download audio"
     , exportMdTitlePrefix = "RKLLM Chat Transcript"
     , exportMdUntitled = "Untitled"
     , exportMdExported = "Exported"
