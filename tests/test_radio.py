@@ -52,6 +52,9 @@ def test_radio_dsp_cues_and_script_parsing():
     assert fb["title"] == "Test"
     assert any(s.get("type") == "speech" for s in fb["segments"])
 
+    fb_auto = build_fallback_radio_script("Hyvää iltaa kuuntelijat.", language="auto")
+    assert fb_auto["language"] == "auto"
+
 
 def test_radio_stitch_and_ffmpeg_mastering():
     cfg = RadioConfig(preset="am_night", output_format="ogg", language="en")
@@ -422,3 +425,157 @@ def test_radio_sweeps_stale_files_on_startup(tmp_path):
         assert not stale_mp3.exists()
     finally:
         engine.stop()
+
+
+def test_radio_finnish_auto_fallback_and_batch_routing(tmp_path):
+    fake_mod = _FakePhononModule()
+    en_dir = tmp_path / "phonon-40m-en"
+    fi_dir = tmp_path / "phonon-40m-fi"
+    en_dir.mkdir()
+    fi_dir.mkdir()
+
+    # 1st LLM call: returns non-ISO "Finnish"; 2nd: invalid JSON (triggers fallback); 3rd: batch Finnish script
+    fi_script_finnish_label = json.dumps(
+        {
+            "title": "Iltauutiset",
+            "language": "Finnish",
+            "segments": [
+                {"type": "pips"},
+                {"type": "speech", "role": "announcer", "text": "Hyvää iltaa kuuntelijat."},
+            ],
+        }
+    ).encode("utf-8")
+    invalid_llm_output = b"not valid json at all"
+    batch_fi_script = json.dumps(
+        {
+            "title": "Säätiedotus",
+            "language": "fi-FI",
+            "segments": [
+                {"type": "speech", "role": "reader", "text": "Huomenna sataa lunta koko maassa."},
+            ],
+        }
+    ).encode("utf-8")
+
+    mock_lib = MockStreamingRKLLMLib(
+        [[fi_script_finnish_label], [invalid_llm_output], [batch_fi_script]]
+    )
+    cfg = ServerConfig(
+        model_path=str(tmp_path / "m.rkllm"),
+        model_name="demo",
+        tts_backend="phonon",
+        tts_default_lang="auto",
+        tts_models={"en": str(en_dir), "fi": str(fi_dir)},
+        batches_dir=str(tmp_path / "batches"),
+        persist_jobs=False,
+        persist_bookmarks=False,
+        enable_batches=True,
+    )
+    engine = RKLLMServerEngine(
+        cfg,
+        rkllm_lib=mock_lib,
+        model_resolver=lambda p, *_: (p, True),
+        ptts_module=fake_mod,
+    )
+    app = create_app(engine)
+
+    async def _exercise():
+        engine.start()
+        engine.start_batch_worker()
+        try:
+            # 1) Direct --no-rewrite with language="auto" on Finnish text -> must use fi engine
+            st, _, wav_bytes = await asgi_request(
+                app,
+                "POST",
+                "/v1/audio/radio",
+                json_body={
+                    "input": "Hyvää huomenta ja tervetuloa uutisiin!",
+                    "preset": "am_day",
+                    "response_format": "wav",
+                    "language": "auto",
+                    "use_llm_rewrite": False,
+                },
+            )
+            assert st == 200
+            assert wav_bytes[:4] == b"RIFF"
+
+            # 2) LLM rewrite returning "language": "Finnish" -> normalized to "fi"
+            st, _, wav_bytes2 = await asgi_request(
+                app,
+                "POST",
+                "/v1/audio/radio",
+                json_body={
+                    "input": "Myrskyvaroitus Itämerelle.",
+                    "preset": "am_night",
+                    "response_format": "wav",
+                    "language": "auto",
+                    "use_llm_rewrite": True,
+                },
+            )
+            assert st == 200
+            assert wav_bytes2[:4] == b"RIFF"
+
+            # 3) LLM rewrite returning invalid JSON -> falls back to verbatim Finnish with language="auto" -> fi engine
+            st, _, wav_bytes3 = await asgi_request(
+                app,
+                "POST",
+                "/v1/audio/radio",
+                json_body={
+                    "input": "Tervetuloa uutisiin. Suomi voitti kultaa.",
+                    "preset": "am_night",
+                    "response_format": "wav",
+                    "language": "auto",
+                    "use_llm_rewrite": True,
+                },
+            )
+            assert st == 200
+            assert wav_bytes3[:4] == b"RIFF"
+
+            # 4) radio_program batch without explicit language defaults to "auto" -> fi engine
+            st, _, body = await asgi_request(
+                app,
+                "POST",
+                "/v1/batches",
+                json_body={"preset": "radio_program", "title": "Suomalainen lähetys"},
+            )
+            assert st == 201
+            binfo = json.loads(body)
+            assert binfo["language"] == "auto"
+            batch_id = binfo["batch_id"]
+
+            from test_batches_asr import _asgi_raw_request
+            from test_batches_asr import _make_multipart
+
+            mp_body, mp_hdrs = _make_multipart(
+                {},
+                [("files", "saa.txt", "text/plain", "Huomenna sataa lunta koko maassa.".encode("utf-8"))],
+            )
+            st, _, _ = await _asgi_raw_request(
+                app,
+                "POST",
+                f"/v1/batches/{batch_id}/items",
+                headers=mp_hdrs,
+                raw_body=mp_body,
+            )
+            assert st in (200, 201)
+            st, _, _ = await asgi_request(app, "POST", f"/v1/batches/{batch_id}/start")
+            assert st in (200, 201, 202)
+
+            for _ in range(120):
+                st, _, gbody = await asgi_request(app, "GET", f"/v1/batches/{batch_id}")
+                assert st == 200
+                bdata = json.loads(gbody)
+                if bdata["status"] == "completed":
+                    break
+                assert bdata["status"] != "failed", bdata
+                await asyncio.sleep(0.05)
+            else:
+                pytest.fail("Finnish radio_program batch did not finish in time")
+
+            by_lang = {eng.lang: eng for eng in fake_mod.created}
+            assert set(by_lang.keys()) == {"fi"}, f"Expected only 'fi' engine to be used, got {list(by_lang.keys())}"
+            assert len(by_lang["fi"].calls) == 5
+        finally:
+            await engine.shutdown_batches()
+            engine.stop()
+
+    asyncio.run(_exercise())

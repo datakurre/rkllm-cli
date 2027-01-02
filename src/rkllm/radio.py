@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from rkllm.file_convert import FileConvertError
 from rkllm.file_convert import run_isolated_subprocess
+from rkllm.tts import normalize_tts_language
 from rkllm.tts import split_sentences
 from rkllm.tts import strip_for_speech
 from typing import Any
@@ -231,7 +232,7 @@ def build_fallback_radio_script(text: str, *, language: str = "auto", title: str
             {"type": "chime"},
         ]
     )
-    eff_lang = "en" if (language or "auto").strip().lower() == "auto" else language.strip().lower()
+    eff_lang = normalize_tts_language(language)
     return {"title": title, "language": eff_lang, "segments": segments}
 
 
@@ -263,9 +264,9 @@ def stitch_clean_program(
     normalize_radio_preset(cfg.preset)
     normalize_radio_format(cfg.output_format)
 
-    lang = (cfg.language or "auto").strip().lower()
+    lang = normalize_tts_language(cfg.language)
     if lang == "auto":
-        lang = str(script.get("language") or "auto").strip().lower() or "auto"
+        lang = normalize_tts_language(script.get("language"))
 
     segments = script.get("segments") or []
     if len(segments) > MAX_RADIO_SEGMENTS:

@@ -353,7 +353,16 @@ healthDecoder =
         |> andMap (optionalField "tts" Decode.bool False)
         |> andMap (optionalField "tts_backend" Decode.string "none")
         |> andMap (optionalField "tts_languages" (Decode.list Decode.string) [])
-        |> andMap (optionalField "tts_voices" (Decode.list Decode.string) [])
+        |> andMap
+            (optionalField "tts_voices"
+                (Decode.oneOf
+                    [ Decode.list Decode.string
+                    , Decode.dict (Decode.list Decode.string)
+                        |> Decode.map (Dict.values >> List.concat)
+                    ]
+                )
+                []
+            )
         |> andMap (optionalField "radio" Decode.bool False)
         |> andMap (optionalField "api_key_required" Decode.bool False)
         |> andMap (optionalField "webui_title" Decode.string "RKLLM Chat")

@@ -886,7 +886,7 @@ class BatchQueueManager:
         preset: str,
         model: str,
         title: str | None = None,
-        language: str = "en",
+        language: str | None = None,
         prompt: str | None = None,
         schema_fields: list[str] | None = None,
         reduce_prompt: str | None = None,
@@ -916,6 +916,7 @@ class BatchQueueManager:
 
         batch_id = f"batch_{uuid.uuid4().hex[:16]}"
         now = round(time.time(), 3)
+        default_lang = "auto" if norm_preset == "radio_program" else "en"
         manifest: dict[str, Any] = {
             "batch_id": batch_id,
             "title": (title or "").strip()
@@ -923,7 +924,7 @@ class BatchQueueManager:
             "preset": norm_preset,
             "model": model.strip(),
             "asr_model": (asr_model or "").strip() or None,
-            "language": (language or "en").strip() or "en",
+            "language": (language or default_lang).strip() or default_lang,
             "prompt": (prompt or "").strip() or None,
             "schema_fields": fields,
             "reduce_prompt": (reduce_prompt or "").strip() or None,

@@ -58,13 +58,62 @@ _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+|\n{2,}")
 
 _FI_CHARS_RE = re.compile(r"[äöåÄÖÅ]")
 _FI_WORDS_RE = re.compile(
-    r"\b(?:ja|on|ei|ole|tai|että|kuin|kun|niin|sekä|mutta|myös|hyvää|huomenta|kiitos)\b",
+    r"\b(?:ja|ei|ole|tai|että|kuin|kun|niin|sekä|mutta|myös|hyvää|huomenta|"
+    r"kiitos|kiitoksia|tervetuloa|suomi|suomen|suomea|iltaa|päivää|terve|"
+    r"hei|moi|oli|ovat|olla|vain|jos|nyt|vielä|miksi|miten|missä|kaikki|"
+    r"paljon|kanssa|ilman|ennen|vuonna|uusi|uusia|uutiset|uutisiin|kuka|"
+    r"olet|olen|minä|sinä|hän|tämä|tuo|tässä|sataa|lunta|vettä|huomenna|"
+    r"tänään|kello|hyvin|menee)\b",
     re.IGNORECASE,
 )
 _EN_WORDS_RE = re.compile(
-    r"\b(?:the|and|is|are|was|were|with|that|this|for|from|have|not|but|you|your)\b",
+    r"\b(?:the|and|is|are|was|were|with|that|this|for|from|have|not|but|"
+    r"you|your|hello|welcome|good|evening|morning|please|thanks|what|where|"
+    r"when|why|how|will|would|can|could)\b",
     re.IGNORECASE,
 )
+
+_TTS_LANG_ALIASES: dict[str, str] = {
+    "auto": "auto",
+    "fi": "fi",
+    "fin": "fi",
+    "finnish": "fi",
+    "suomi": "fi",
+    "en": "en",
+    "eng": "en",
+    "english": "en",
+    "sv": "sv",
+    "swe": "sv",
+    "swedish": "sv",
+    "svenska": "sv",
+    "de": "de",
+    "deu": "de",
+    "ger": "de",
+    "german": "de",
+    "deutsch": "de",
+    "fr": "fr",
+    "fra": "fr",
+    "fre": "fr",
+    "french": "fr",
+    "français": "fr",
+    "es": "es",
+    "spa": "es",
+    "spanish": "es",
+    "español": "es",
+}
+
+
+def normalize_tts_language(lang: str | None) -> str:
+    """Normalize a language hint (e.g. 'fi-FI', 'Finnish', 'suomi') to a short code or 'auto'."""
+    raw = str(lang or "").strip().lower()
+    if not raw or raw == "auto":
+        return "auto"
+    if raw in _TTS_LANG_ALIASES:
+        return _TTS_LANG_ALIASES[raw]
+    primary = re.split(r"[-_\s]+", raw, maxsplit=1)[0]
+    if primary in _TTS_LANG_ALIASES:
+        return _TTS_LANG_ALIASES[primary]
+    return primary or "auto"
 
 
 class TTSError(Exception):
@@ -327,10 +376,13 @@ class PhononTTSBackend:
         avail = self.configured_languages
         if not avail:
             raise TTSError("No Phonon TTS models are configured.", status_code=503)
-        req = (requested_lang or self.default_lang or "auto").strip().lower()
+        raw_req = requested_lang if (requested_lang is not None and str(requested_lang).strip()) else self.default_lang
+        req = normalize_tts_language(raw_req)
         if req == "auto":
             default_choice = (
-                self.default_lang if self.default_lang != "auto" else "en"
+                normalize_tts_language(self.default_lang)
+                if normalize_tts_language(self.default_lang) != "auto"
+                else "en"
             )
             return detect_tts_language(text, avail, default=default_choice)
         if req not in self.models:

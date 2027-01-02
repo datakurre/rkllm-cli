@@ -5,6 +5,7 @@ from rkllm.server import RKLLMServerEngine
 from rkllm.server import ServerConfig
 from rkllm.tts import DEFAULT_TTS_SAMPLE_RATE
 from rkllm.tts import detect_tts_language
+from rkllm.tts import normalize_tts_language
 from rkllm.tts import PhononTTSBackend
 from rkllm.tts import split_sentences
 from rkllm.tts import strip_for_speech
@@ -116,8 +117,49 @@ def test_strip_for_speech_and_sentences():
 
 def test_detect_tts_language():
     assert detect_tts_language("Hyvää huomenta ja tervetuloa!", ["en", "fi"]) == "fi"
+    assert detect_tts_language("Tervetuloa uutisiin. Suomi voitti kultaa.", ["en", "fi"]) == "fi"
+    assert detect_tts_language("Hei, kuka olet?", ["en", "fi"]) == "fi"
     assert detect_tts_language("The quick brown fox jumps over the lazy dog.", ["en", "fi"]) == "en"
+    assert detect_tts_language("Come on!", ["en", "fi"]) == "en"
+    assert detect_tts_language("Turn on the light.", ["en", "fi"]) == "en"
     assert detect_tts_language("12345", ["fi"], default="en") == "fi"
+
+    assert normalize_tts_language("fi-FI") == "fi"
+    assert normalize_tts_language("fi_FI") == "fi"
+    assert normalize_tts_language("Finnish") == "fi"
+    assert normalize_tts_language("suomi") == "fi"
+    assert normalize_tts_language("en-US") == "en"
+    assert normalize_tts_language("auto") == "auto"
+    assert normalize_tts_language(None) == "auto"
+
+
+def test_phonon_backend_finnish_and_english_auto_routing(tmp_path):
+    fake_mod = _FakePhononModule()
+    en_dir = tmp_path / "phonon-40m-en"
+    fi_dir = tmp_path / "phonon-40m-fi"
+    en_dir.mkdir()
+    fi_dir.mkdir()
+
+    be = PhononTTSBackend(
+        models={"en": str(en_dir), "fi": str(fi_dir)},
+        default_lang="auto",
+        quant="q8",
+        offline=True,
+        ptts_module=fake_mod,
+    )
+
+    be.synthesize_bytes("Hyvää iltaa ja tervetuloa lähetykseen!", response_format="wav")
+    be.synthesize_bytes("Tervetuloa uutisiin. Suomi voitti kultaa.", language="auto", response_format="wav")
+    be.synthesize_bytes("Kello on kaksitoista.", language="fi-FI", response_format="wav")
+    be.synthesize_bytes("Hyvää yötä.", language="Finnish", response_format="wav")
+    be.synthesize_bytes("Good evening and welcome to the broadcast.", response_format="wav")
+
+    by_lang = {eng.lang: eng for eng in fake_mod.created}
+    assert set(by_lang.keys()) == {"en", "fi"}
+    assert by_lang["fi"].model_ref == str(fi_dir)
+    assert by_lang["en"].model_ref == str(en_dir)
+    assert len(by_lang["fi"].calls) == 5
+    assert len(by_lang["en"].calls) == 1
 
 
 def test_phonon_backend_lazy_singleton_custom_voice_and_offline(tmp_path):

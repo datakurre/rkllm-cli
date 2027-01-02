@@ -810,6 +810,9 @@ effectiveBatchLanguage model =
     if bf.customLanguage && not (String.isEmpty trimmedCustom) then
         trimmedCustom
 
+    else if bf.preset == "radio_program" && model.settings.promptLanguage == "auto" then
+        "auto"
+
     else
         defaultBatchLanguageFor model.browserLanguages model.settings
 

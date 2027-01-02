@@ -117,6 +117,8 @@ from rkllm.shortcuts import ShortcutStore
 from rkllm.tts import DEFAULT_TTS_MAX_CHARS
 from rkllm.tts import DEFAULT_TTS_MAX_CONCURRENT
 from rkllm.tts import DEFAULT_TTS_SAMPLE_RATE
+from rkllm.tts import detect_tts_language
+from rkllm.tts import normalize_tts_language
 from rkllm.tts import PhononTTSBackend
 from rkllm.tts import SUPPORTED_TTS_FORMATS
 from rkllm.tts import TTS_MEDIA_TYPES
@@ -656,7 +658,7 @@ class CreateBatchRequest(BaseModel):
     model: str | None = None
     asr_model: str | None = None
     title: str | None = None
-    language: str = "en"
+    language: str | None = None
     prompt: str | None = None
     schema_fields: list[str] | None = None
     reduce_prompt: str | None = None
@@ -1651,14 +1653,28 @@ class RKLLMServerEngine:
                 status_code=400,
             )
 
-        station_name = ((req.station_name or "").strip() or "WKLLM Medium Wave")[:80]
+        req_lang = normalize_tts_language(req.language)
+        inferred_lang = (
+            req_lang
+            if req_lang != "auto"
+            else detect_tts_language(
+                source_text or topic,
+                backend.configured_languages,
+                default="en",
+            )
+        )
+        default_station = (
+            "Keskiaaltoradio" if inferred_lang == "fi" else "WKLLM Medium Wave"
+        )
+        default_title = "Lähetys" if inferred_lang == "fi" else "Broadcast"
+        station_name = ((req.station_name or "").strip() or default_station)[:80]
         raw_title = (req.title or "").strip()
-        fallback_title = raw_title or (topic[:80] if topic else "Broadcast")
+        fallback_title = raw_title or (topic[:80] if topic else default_title)
 
         # Stage 1 (optional NPU rewrite; slot released before Stage 2 audio rendering)
         script: dict[str, Any]
         if req.use_llm_rewrite:
-            lang_hint = (req.language or "auto").strip() or "auto"
+            lang_hint = req_lang
             style_hint = (req.style or "news_bulletin").strip() or "news_bulletin"
             body_text = (
                 source_text
@@ -1734,7 +1750,7 @@ class RKLLMServerEngine:
         cfg = RadioConfig(
             preset=preset,
             output_format=fmt,
-            language=(req.language or "auto").strip() or "auto",
+            language=req_lang,
             announcer_voice=(req.announcer_voice or self.config.tts_default_voice),
             reader_voice=(req.cohost_voice or self.config.tts_default_voice),
         )
@@ -1742,9 +1758,16 @@ class RKLLMServerEngine:
         # Stage 2: CPU TTS synthesis + procedural radio sound design + AM ffmpeg mastering
         def _render_sync() -> tuple[bytes, str, float]:
             def _synth(text: str, lang: str, voice: str | None, duration_delta: float):
+                eff_lang = normalize_tts_language(lang)
+                if (
+                    req_lang == "auto"
+                    and eff_lang != "auto"
+                    and eff_lang not in backend.models
+                ):
+                    eff_lang = "auto"
                 return backend.synth_float32(
                     text,
-                    language=lang,
+                    language=eff_lang,
                     voice=voice,
                     duration_delta=duration_delta,
                     strip_reasoning=True,
