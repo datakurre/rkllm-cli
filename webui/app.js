@@ -3154,6 +3154,32 @@
               return;
             }
 
+            if (name === "check_finnish") {
+              const text = typeof parsedArgs.text === "string" ? parsedArgs.text : "";
+              if (!text.trim()) {
+                sendToolResult(false, "check_finnish requires non-empty Finnish 'text'.", []);
+                return;
+              }
+              const checkGrammar = parsedArgs.check_grammar !== undefined ? Boolean(parsedArgs.check_grammar) : true;
+              const resp = await fetchWithHarnessAuth("/v1/tools/check-finnish", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ text, check_grammar: checkGrammar })
+              }, apiKey);
+              if (!resp.ok) {
+                let errMsg = "HTTP " + resp.status;
+                try {
+                  const errJson = await resp.json();
+                  if (errJson && errJson.error && errJson.error.message) errMsg = errJson.error.message;
+                } catch (_) {}
+                sendToolResult(false, "check_finnish failed: " + errMsg, []);
+                return;
+              }
+              const resJson = await resp.json();
+              sendToolResult(true, JSON.stringify(resJson), [], [], "voikko");
+              return;
+            }
+
             const availList = Array.isArray(availableTools)
               ? availableTools.filter((t) => typeof t === "string" && t)
               : [];
@@ -3702,6 +3728,7 @@
               fnName === "web_fetch" ||
               fnName === "web_browse" ||
               fnName === "render_pdf" ||
+              fnName === "check_finnish" ||
               fnName === "run_python" ||
               fnName === "read_document" ||
               fnName === "search_document"

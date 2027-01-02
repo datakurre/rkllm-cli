@@ -21,6 +21,8 @@ in
     pkgs.exiftool
     pkgs.imagemagick
     pkgs.libreoffice
+    pkgs.libvoikko
+    pkgs.voikko-fi
     playwrightFetch
     (pkgs.buildFHSEnv {
       name = "rkllm-dev-shell";
@@ -66,6 +68,8 @@ in
     export UV_NO_SYNC=1
     export UV_PYTHON_DOWNLOADS=never
     export REPO_ROOT=$(git rev-parse --show-toplevel)
+    export LIBVOIKKO_PATH="${pkgs.libvoikko}/lib/libvoikko.so"
+    export VOIKKO_DICTIONARY_PATH="${pkgs.voikko-fi}/share/voikko-fi"
   '';
 
   git-hooks.hooks.treefmt = {

@@ -131,6 +131,7 @@ buildEnabledToolNames model =
                     , search = h.webSearch && not h.offline
                     , py = h.pyodide
                     , serverPy = h.serverPyodide
+                    , voikko = h.voikko
                     }
 
                 _ ->
@@ -139,6 +140,7 @@ buildEnabledToolNames model =
                     , search = True
                     , py = True
                     , serverPy = False
+                    , voikko = False
                     }
     in
     (if model.settings.enableWebFetch && srv.search && model.settings.privateMode == "off" then
@@ -167,6 +169,12 @@ buildEnabledToolNames model =
            )
         ++ (if model.settings.enablePySandbox && srv.serverPy then
                 [ "render_pdf" ]
+
+            else
+                []
+           )
+        ++ (if srv.voikko then
+                [ "check_finnish" ]
 
             else
                 []
@@ -400,6 +408,7 @@ buildEnabledTools model =
                     , search = h.webSearch && not h.offline
                     , py = h.pyodide
                     , serverPy = h.serverPyodide
+                    , voikko = h.voikko
                     }
 
                 _ ->
@@ -408,6 +417,7 @@ buildEnabledTools model =
                     , search = True
                     , py = True
                     , serverPy = False
+                    , voikko = False
                     }
 
         webSearchTool =
@@ -801,8 +811,46 @@ buildEnabledTools model =
 
             else
                 []
+
+        voikkoTools =
+            if srv.voikko then
+                [ Encode.object
+                    [ ( "type", Encode.string "function" )
+                    , ( "function"
+                      , Encode.object
+                            [ ( "name", Encode.string "check_finnish" )
+                            , ( "description", Encode.string "Validate Finnish spelling and grammar using local libvoikko. Returns misspelled words with suggestions, grammar errors, and finnish_word_ratio." )
+                            , ( "parameters"
+                              , Encode.object
+                                    [ ( "type", Encode.string "object" )
+                                    , ( "properties"
+                                      , Encode.object
+                                            [ ( "text"
+                                              , Encode.object
+                                                    [ ( "type", Encode.string "string" )
+                                                    , ( "description", Encode.string "Finnish text to validate." )
+                                                    ]
+                                              )
+                                            , ( "check_grammar"
+                                              , Encode.object
+                                                    [ ( "type", Encode.string "boolean" )
+                                                    , ( "description", Encode.string "Whether to run Finnish grammar checks in addition to spellchecking (default true)." )
+                                                    ]
+                                              )
+                                            ]
+                                      )
+                                    , ( "required", Encode.list Encode.string [ "text" ] )
+                                    ]
+                              )
+                            ]
+                      )
+                    ]
+                ]
+
+            else
+                []
     in
-    docTools ++ webSearchTool ++ webFetchTool ++ webBrowseTool ++ pyTool ++ renderPdfTools
+    docTools ++ webSearchTool ++ webFetchTool ++ webBrowseTool ++ pyTool ++ renderPdfTools ++ voikkoTools
 
 
 imageExtFromDataUrl : String -> String

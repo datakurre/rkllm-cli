@@ -133,6 +133,9 @@ from rkllm.vision import estimate_rknn_mem_mb
 from rkllm.vision import MultiModalImageBatch
 from rkllm.vision import RKNNImageEncoder
 from rkllm.vision import RKNNVisionModelSpec
+from rkllm.voikko import get_voikko_validator
+from rkllm.voikko import VoikkoError
+from rkllm.voikko import VoikkoValidator
 from rkllm.vision import RKNNVisionPool
 from rkllm.vision import VisionError
 from rkllm.web_fetch import check_allowed_host
@@ -645,6 +648,15 @@ class RenderPdfRequest(BaseModel):
     title: str = "Document"
 
 
+class CheckFinnishRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    text: str
+    check_grammar: bool = True
+    description_lang: str = "fi"
+    max_suggestions: int = 5
+
+
 class SelectModelRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -928,6 +940,7 @@ class RKLLMServerEngine:
         bookmark_store: BookmarkStore | None = None,
         shortcut_store: ShortcutStore | None = None,
         chromium_sandbox: ChromiumSandboxManager | None = None,
+        voikko: VoikkoValidator | None = None,
         mem_available_mb_fn: Callable[[], int | None] | None = None,
     ):
         self.config = config
@@ -971,6 +984,7 @@ class RKLLMServerEngine:
         self._asr_semaphore: asyncio.Semaphore | None = None
         self._asr_semaphore_loop: asyncio.AbstractEventLoop | None = None
         self.phonon_tts: PhononTTSBackend | None = phonon_tts
+        self.voikko: VoikkoValidator = voikko or get_voikko_validator()
         if self.phonon_tts is None and config.tts_models:
             self.phonon_tts = PhononTTSBackend(
                 models=config.tts_models,
@@ -1492,6 +1506,10 @@ class RKLLMServerEngine:
     @property
     def server_pyodide_available(self) -> bool:
         return bool(self.chromium_sandbox.is_available)
+
+    @property
+    def has_voikko(self) -> bool:
+        return bool(self.voikko.is_available)
 
     def _get_tts_semaphore(self) -> asyncio.Semaphore:
         loop = asyncio.get_running_loop()
@@ -5495,6 +5513,7 @@ def create_app(
                 "/v1/tools/search",
                 "/v1/tools/fetch",
                 "/v1/tools/render-pdf",
+                "/v1/tools/check-finnish",
                 "/v1/kv_cache/clear",
                 "/v1/prompt_cache/clear",
                 "/v1/audio/stream/ticket",
@@ -5921,6 +5940,7 @@ def create_app(
                 else []
             ),
             "radio": engine.has_tts,
+            "voikko": engine.has_voikko,
             "stats": engine.get_stats_snapshot(),
         }
 
@@ -7604,6 +7624,28 @@ def create_app(
         )
 
     @app.post(
+        "/v1/tools/check-finnish",
+        dependencies=[Depends(verify_same_origin), Depends(verify_harness_auth)],
+    )
+    async def tools_check_finnish(req: CheckFinnishRequest):
+        if not engine.has_voikko:
+            return _openai_error(
+                503,
+                "Finnish language validator (libvoikko) is unavailable on this server.",
+            )
+        try:
+            result = await asyncio.to_thread(
+                engine.voikko.validate_text,
+                req.text,
+                check_grammar=bool(req.check_grammar),
+                description_lang=req.description_lang,
+                max_suggestions=req.max_suggestions,
+            )
+        except VoikkoError as exc:
+            return _openai_error(exc.status_code, exc.message)
+        return result
+
+    @app.post(
         "/v1/tools/embed-image-metadata",
         dependencies=[Depends(verify_harness_auth)],
     )
@@ -7860,7 +7902,9 @@ def create_app(
         {"run_python", "read_document", "search_document"}
     )
     _SERVER_SIDE_TOOLS = (
-        frozenset({"web_search", "web_fetch", "web_browse", "render_pdf"})
+        frozenset(
+            {"web_search", "web_fetch", "web_browse", "render_pdf", "check_finnish"}
+        )
         | _CLIENT_FAILOVER_TOOLS
     )
     _failover_tasks: dict[str, asyncio.Task[Any]] = {}
@@ -8366,6 +8410,45 @@ def create_app(
                     [],
                     [],
                 )
+
+        if name == "check_finnish":
+            if not engine.has_voikko:
+                return (
+                    False,
+                    "check_finnish is unavailable on this host (libvoikko not installed).",
+                    "voikko",
+                    [],
+                    [],
+                )
+            raw_text = str(args.get("text") or "")
+            if not raw_text.strip():
+                return (
+                    False,
+                    "check_finnish error: provide non-empty Finnish 'text'.",
+                    "voikko",
+                    [],
+                    [],
+                )
+            check_gram = args.get("check_grammar", True)
+            desc_lang = str(args.get("description_lang") or "fi")
+            try:
+                res = await asyncio.to_thread(
+                    engine.voikko.validate_text,
+                    raw_text,
+                    check_grammar=bool(check_gram),
+                    description_lang=desc_lang,
+                )
+                return (
+                    True,
+                    json.dumps(res, ensure_ascii=False),
+                    "voikko",
+                    [],
+                    [],
+                )
+            except VoikkoError as exc:
+                return (False, f"check_finnish error: {exc.message}", "voikko", [], [])
+            except Exception as exc:
+                return (False, f"check_finnish error: {exc}", "voikko", [], [])
 
         return (False, f"Tool '{name}' cannot be executed on the server.", "", [], [])
 

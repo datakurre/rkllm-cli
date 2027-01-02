@@ -484,6 +484,7 @@ type alias HealthInfo =
     , ttsLanguages : List String
     , ttsVoices : List String
     , radio : Bool
+    , voikko : Bool
     , apiKeyRequired : Bool
     , webuiTitle : String
     }
@@ -653,6 +654,7 @@ type alias ServerCaps =
     , asr : Bool
     , tts : Bool
     , radio : Bool
+    , voikko : Bool
     }
 
 type alias MessageAudioMeta =

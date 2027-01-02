@@ -443,6 +443,7 @@ serverCaps model =
             , asr = h.asr
             , tts = h.tts
             , radio = h.radio
+            , voikko = h.voikko
             }
 
         _ ->
@@ -461,6 +462,7 @@ serverCaps model =
             , asr = False
             , tts = False
             , radio = False
+            , voikko = False
             }
 
 

@@ -72,6 +72,8 @@
             pkgsAarch64.exiftool
             pkgsAarch64.imagemagick
             pkgsAarch64.libreoffice
+            pkgsAarch64.libvoikko
+            pkgsAarch64.voikko-fi
           ]
           ++ pkgsAarch64.lib.optionals (!offline) [ playwrightFetchAarch64 ];
           inherit (pkgsAarch64.callPackages pyproject-nix.build.util { }) mkApplication;
@@ -89,6 +91,8 @@
                 --prefix PATH : ${pkgsAarch64.lib.makeBinPath runtimeTools} \
                 --set-default LIBRKLLMRT_PATH ${librkllmrt}/lib/librkllmrt.so \
                 --set-default LIBRKNNRT_PATH ${librknnrt}/lib/librknnrt.so \
+                --set-default LIBVOIKKO_PATH ${pkgsAarch64.libvoikko}/lib/libvoikko.so \
+                --set-default VOIKKO_DICTIONARY_PATH ${pkgsAarch64.voikko-fi}/share/voikko-fi \
                 --set-default RKLLM_WEBUI_DIR ${webuiAarch64} \
                 ${pkgsAarch64.lib.optionalString offline "--set-default RKLLM_OFFLINE 1"}
             '';

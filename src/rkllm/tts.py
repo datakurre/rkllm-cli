@@ -200,6 +200,22 @@ def detect_tts_language(
 
     fi_score = len(_FI_CHARS_RE.findall(text)) * 2 + len(_FI_WORDS_RE.findall(text)) * 3
     en_score = len(_EN_WORDS_RE.findall(text)) * 3
+
+    if "fi" in norm_avail:
+        try:
+            from rkllm.voikko import get_voikko_validator
+
+            voikko_ratio = get_voikko_validator().finnish_word_ratio(text)
+        except Exception:
+            voikko_ratio = None
+        if voikko_ratio is not None:
+            if voikko_ratio >= 0.6 and en_score == 0:
+                return "fi"
+            if voikko_ratio >= 0.75 and fi_score >= en_score:
+                return "fi"
+            if voikko_ratio <= 0.15 and "en" in norm_avail and fi_score == 0:
+                return "en"
+
     if "fi" in norm_avail and fi_score > en_score and fi_score >= 2:
         return "fi"
     if "en" in norm_avail and en_score > fi_score and en_score >= 2:

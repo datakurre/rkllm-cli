@@ -364,6 +364,7 @@ healthDecoder =
                 []
             )
         |> andMap (optionalField "radio" Decode.bool False)
+        |> andMap (optionalField "voikko" Decode.bool False)
         |> andMap (optionalField "api_key_required" Decode.bool False)
         |> andMap (optionalField "webui_title" Decode.string "RKLLM Chat")
 
