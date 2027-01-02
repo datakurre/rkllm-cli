@@ -276,69 +276,7 @@ viewComposer model =
                         []
                     ]
                 , div [ Attr.class "composer-toolbar-right" ]
-                    [ if caps.webFetch || caps.webSearch then
-                        let
-                            pmode =
-                                model.settings.privateMode
-
-                            pmodeActive =
-                                pmode /= "off"
-
-                            ( pmodeLabel, pmodeTip ) =
-                                case pmode of
-                                    "bookmarks" ->
-                                        ( t.privateModeBookmarksShort, t.privateModeBookmarksHint )
-
-                                    "no_web" ->
-                                        ( t.privateModeNoWebShort, t.privateModeNoWebHint )
-
-                                    _ ->
-                                        ( t.privateModeShort, t.privateModeOffHint )
-                        in
-                        button
-                            [ Attr.id "composer-private-toggle"
-                            , Attr.type_ "button"
-                            , Attr.classList
-                                [ ( "composer-private-btn", True )
-                                , ( "is-active", pmodeActive )
-                                , ( "is-bookmarks", pmode == "bookmarks" )
-                                , ( "is-noweb", pmode == "no_web" )
-                                ]
-                            , Attr.attribute "aria-pressed"
-                                (if pmodeActive then
-                                    "true"
-
-                                 else
-                                    "false"
-                                )
-                            , Attr.title (pmodeTip ++ " (" ++ t.privateModeCycleHint ++ ")")
-                            , Attr.attribute "aria-label" (t.privateModeTitle ++ ": " ++ pmodeLabel)
-                            , Attr.disabled (model.switchingModel /= Nothing || model.batchForm.uploading)
-                            , Events.onClick TogglePrivateMode
-                            ]
-                            [ Icons.lock 13
-                            , span [ Attr.class "composer-private-label" ] [ text pmodeLabel ]
-                            ]
-
-                      else
-                        text ""
-                    , select
-                        [ Attr.id "composer-prompt-lang"
-                        , Attr.classList
-                            [ ( "composer-lang-select", True )
-                            , ( "is-fixed", model.settings.promptLanguage /= "auto" )
-                            ]
-                        , Attr.title t.promptLangTooltip
-                        , Attr.attribute "aria-label" t.promptLangLabel
-                        , Attr.value model.settings.promptLanguage
-                        , Attr.disabled (model.switchingModel /= Nothing || model.batchForm.uploading)
-                        , Events.onInput UpdatePromptLanguage
-                        ]
-                        [ option [ Attr.value "auto", Attr.selected (model.settings.promptLanguage == "auto") ] [ text t.promptLangAutoShort ]
-                        , option [ Attr.value "fi", Attr.selected (model.settings.promptLanguage == "fi") ] [ text "FI" ]
-                        , option [ Attr.value "en", Attr.selected (model.settings.promptLanguage == "en") ] [ text "EN" ]
-                        ]
-                    , viewComposerSendButton model
+                    [ viewComposerSendButton model
                     ]
                 ]
             ]

@@ -1100,6 +1100,42 @@ viewComposerToolsSheet model =
                             else
                                 []
                            )
+                        ++ [ let
+                                curLang =
+                                    model.settings.promptLanguage
+
+                                langBtn langId langLbl =
+                                    button
+                                        [ Attr.type_ "button"
+                                        , Attr.classList
+                                            [ ( "private-mode-seg-btn", True )
+                                            , ( "is-active", curLang == langId )
+                                            ]
+                                        , Attr.attribute "aria-pressed"
+                                            (if curLang == langId then
+                                                "true"
+
+                                             else
+                                                "false"
+                                            )
+                                        , Attr.disabled (model.switchingModel /= Nothing || model.batchForm.uploading)
+                                        , Events.onClick (UpdatePromptLanguage langId)
+                                        ]
+                                        [ text langLbl ]
+                             in
+                             div [ Attr.id "composer-prompt-lang", Attr.class "private-mode-picker" ]
+                                [ div [ Attr.class "private-mode-header" ]
+                                    [ Icons.globe 16
+                                    , span [ Attr.class "private-mode-title" ] [ text t.promptLangLabel ]
+                                    ]
+                                , div [ Attr.class "private-mode-seg", Attr.attribute "role" "group", Attr.attribute "aria-label" t.promptLangLabel ]
+                                    [ langBtn "auto" t.promptLangAutoShort
+                                    , langBtn "fi" "FI"
+                                    , langBtn "en" "EN"
+                                    ]
+                                , div [ Attr.class "private-mode-hint" ] [ text t.promptLangTooltip ]
+                                ]
+                           ]
                     )
                 ]
             ]

@@ -2791,7 +2791,7 @@ def test_playwright_interactive_elements_and_webui_tool_guards(tmp_path):
     assert "SetPrivateMode" in main_elm
     assert "private-mode-picker" in main_elm
     assert '"no_web"' in main_elm
-    assert "composer-private-toggle" in main_elm
+    assert "composer-prompt-lang" in main_elm
     assert "private_mode" in app_js
     assert '"no_web"' in app_js
     sandbox_html = (repo_root / "webui" / "sandbox.html").read_text(encoding="utf-8")

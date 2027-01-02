@@ -473,6 +473,7 @@ hasActiveCapabilities model =
     model.settings.enableThinking
         || (model.settings.enableWebFetch && (caps.webFetch || caps.webSearch) && model.settings.privateMode /= "no_web")
         || (model.settings.privateMode /= "off")
+        || (model.settings.promptLanguage /= "auto")
         || (model.settings.enablePySandbox && caps.pyodide)
 
 
